@@ -232,16 +232,21 @@ struct CreatePool: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
         .overlay {
             if model.choices.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "externaldrive").font(.title)
                     Text(model.working ? word("Suche nach Laufwerken …", "Looking for drives…", "Recherche de disques…", "Buscando unidades…") :
                         word("Keine verfügbaren Laufwerke", "No available drives", "Aucun disque disponible", "No hay unidades disponibles"))
-                }.foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
         .clipShape(RoundedRectangle(cornerRadius: 11))
         .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(Color.primary.opacity(0.10)).allowsHitTesting(false) }
