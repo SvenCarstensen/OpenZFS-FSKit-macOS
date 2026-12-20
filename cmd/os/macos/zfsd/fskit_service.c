@@ -6,6 +6,7 @@
  */
 #define FSKIT_NO_POSIX_WRAPPER
 #include <sys/zfs_context.h>
+#include <sys/avl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <errno.h>
@@ -36,69 +37,71 @@ terminate_service(int signo)
  * by root, lookup or create in the current connection. Never let an RPC
  * identify a ZAP or an arbitrary internal DMU object by guessing its ID. */
 struct handle {
+	avl_node_t node;
 	uint64_t id;
 	bool directory;
-	struct handle *next;
+	bool may_be_unlinked;
 };
 
-#define MAX_HANDLES 65536
-static struct handle *handles[1024];
-static size_t count;
-
-static struct handle **
-handle_slot(uint64_t obj)
+static int
+compare_handles(const void *a, const void *b)
 {
-	struct handle **slot = &handles[obj % ARRAY_SIZE(handles)];
-	while (*slot && (*slot)->id != obj)
-		slot = &(*slot)->next;
-	return (slot);
+	const struct handle *left = a, *right = b;
+	return (TREE_CMP(left->id, right->id));
 }
 
-static int
-remember(const char *pool, uint64_t obj, struct handle *h)
+static struct handle *
+find_handle(avl_tree_t *handles, uint64_t obj, avl_index_t *where)
 {
-	struct handle **slot = handle_slot(obj);
-	if (*slot) {
+	struct handle key = { .id = obj };
+	return (avl_find(handles, &key, where));
+}
+
+/* Creation supplies reserved storage and the type validated by the backend. */
+static int
+remember(const char *pool, avl_tree_t *handles, uint64_t obj,
+    struct handle *h, uint32_t mode)
+{
+	avl_index_t where;
+	if (find_handle(handles, obj, &where)) {
 		free(h);
 		return (0);
 	}
-	zfs_item_attrs_t attr;
-	int err = zfs_fskit_getattr(pool, obj, &attr);
-	if (err) {
-		free(h);
-		return (err);
+	bool may_be_unlinked = false;
+	if (!h) {
+		zfs_item_attrs_t attr;
+		int err = zfs_fskit_getattr(pool, obj, &attr);
+		if (err)
+			return (err);
+		h = malloc(sizeof (*h));
+		if (!h)
+			return (ENOMEM);
+		mode = attr.mode;
+		may_be_unlinked = attr.nlink == 0;
 	}
-	h->id = obj;
-	h->directory = S_ISDIR(attr.mode);
-	h->next = NULL;
-	*slot = h;
-	count++;
+	struct handle entry = {
+		.id = obj,
+		.directory = S_ISDIR(mode),
+		.may_be_unlinked = may_be_unlinked,
+	};
+	*h = entry;
+	avl_insert(handles, h, where);
 	return (0);
 }
 
-static void
-forget(struct handle **slot)
-{
-	struct handle *h = *slot;
-	*slot = h->next;
-	free(h);
-	count--;
-}
-
 static int
-release_handle(const char *pool, struct handle **slot)
+reclaim_handle(const char *pool, const struct handle *h)
 {
 	zfs_item_attrs_t attr;
-	int err = zfs_fskit_getattr(pool, (*slot)->id, &attr);
+	int err = zfs_fskit_getattr(pool, h->id, &attr);
 	if (!err && !read_only && !attr.nlink)
-		err = zfs_fskit_reclaim(pool, (*slot)->id);
-	if (!err)
-		forget(slot);
+		err = zfs_fskit_reclaim(pool, h->id);
 	return (err);
 }
 
 static int
-dispatch_request(const char *pool, fsr_request_t *q, fsr_reply_t *p, void *data)
+dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
+    fsr_reply_t *p, void *data)
 {
 	if (read_only) {
 		switch (q->op) {
@@ -118,39 +121,42 @@ dispatch_request(const char *pool, fsr_request_t *q, fsr_reply_t *p, void *data)
 		}
 	}
 	uint64_t *v = p->value;
-	struct handle **slot = handle_slot(q->obj);
-	bool directory = *slot && (*slot)->directory;
+	struct handle *h = find_handle(handles, q->obj, NULL);
+	bool directory = h && h->directory;
 	if (q->op != FSR_ROOT && q->op != FSR_STATFS && q->op != FSR_SYNC &&
-	    !*slot)
+	    !h)
 		return (ESTALE);
 	switch (q->op) {
 	case FSR_ROOT:
-	case FSR_CREATE:
-	case FSR_SYMLINK:
 	case FSR_LOOKUP: {
-		if (q->op != FSR_ROOT && !directory)
+		if (q->op == FSR_LOOKUP && !directory)
 			return (ENOTDIR);
-		if (count >= MAX_HANDLES)
-			return (EMFILE);
-		struct handle *h = malloc(sizeof (*h));
-		if (!h)
+		int err = q->op == FSR_ROOT ? zfs_fskit_root_obj(pool, v) :
+		    zfs_fskit_lookup(pool, q->obj, q->name, v);
+		return (err ? err : remember(pool, handles, *v, NULL, 0));
+	}
+	case FSR_CREATE:
+	case FSR_SYMLINK: {
+		if (!directory)
+			return (ENOTDIR);
+		struct handle *created = malloc(sizeof (*created));
+		if (!created)
 			return (ENOMEM);
+		uint32_t mode = q->flags & (S_IFMT | 0777);
 		int err;
-		if (q->op == FSR_ROOT)
-			err = zfs_fskit_root_obj(pool, v);
-		else if (q->op == FSR_LOOKUP)
-			err = zfs_fskit_lookup(pool, q->obj, q->name, v);
-		else if (q->op == FSR_SYMLINK)
+		if (q->op == FSR_SYMLINK) {
+			mode = S_IFLNK;
 			err = zfs_fskit_symlink(pool, q->obj, q->name, data,
 			    geteuid(), getegid(), v);
-		else
-			err = zfs_fskit_create(pool, q->obj, q->name,
-			    q->flags & (S_IFMT | 0777), geteuid(), getegid(), v);
+		} else {
+			err = zfs_fskit_create(pool, q->obj, q->name, mode,
+			    geteuid(), getegid(), v);
+		}
 		if (err) {
-			free(h);
+			free(created);
 			return (err);
 		}
-		return (remember(pool, *v, h));
+		return (remember(pool, handles, *v, created, mode));
 	}
 	case FSR_STATFS:
 		return (zfs_fskit_statfs(pool, v, v + 1, v + 2, v + 3));
@@ -179,7 +185,7 @@ dispatch_request(const char *pool, fsr_request_t *q, fsr_reply_t *p, void *data)
 		return (err);
 	}
 	case FSR_LINK: {
-		struct handle *dir = *handle_slot(q->value);
+		struct handle *dir = find_handle(handles, q->value, NULL);
 		if (!dir || !dir->directory)
 			return (ESTALE);
 		return (zfs_fskit_link(pool, q->obj, q->value, q->name));
@@ -197,22 +203,36 @@ dispatch_request(const char *pool, fsr_request_t *q, fsr_reply_t *p, void *data)
 		if (q->value > INT64_MAX)
 			return (EFBIG);
 		return (zfs_fskit_truncate(pool, q->obj, q->value));
-	case FSR_UNLINK:
-		if (!directory || !*handle_slot(q->value))
+	case FSR_UNLINK: {
+		struct handle *item = find_handle(handles, q->value, NULL);
+		if (!directory || !item)
 			return (ESTALE);
+		/* Sync can fail after commit. */
+		item->may_be_unlinked = true;
 		return (zfs_fskit_unlink(pool, q->obj, q->name, q->value,
 		    q->flags != 0));
+	}
 	case FSR_RENAME: {
-		struct handle *target = *handle_slot(q->target);
+		struct handle *target = find_handle(handles, q->target, NULL);
+		struct handle *replaced = find_handle(handles, q->expected,
+		    NULL);
 		if (!directory || !target || !target->directory ||
-		    !*handle_slot(q->value) ||
-		    (q->expected && !*handle_slot(q->expected)))
+		    !find_handle(handles, q->value, NULL) ||
+		    (q->expected && !replaced))
 			return (ESTALE);
+		if (replaced)
+			replaced->may_be_unlinked = true;
 		return (zfs_fskit_rename(pool, q->obj, q->name, q->value,
 		    q->target, q->other, q->expected, q->flags != 0));
 	}
-	case FSR_RECLAIM:
-		return (release_handle(pool, slot));
+	case FSR_RECLAIM: {
+		int err = reclaim_handle(pool, h);
+		if (!err) {
+			avl_remove(handles, h);
+			free(h);
+		}
+		return (err);
+	}
 	case FSR_SYNC:
 		return (zfs_fskit_sync(pool));
 	default:
@@ -229,7 +249,7 @@ valid_component(const char *s)
 /* Nonzero return tears down the stream. Never retry a mutation after
  * transport failure. A failed operation with intact framing returns errno. */
 static int
-process(int fd, const char *pool, void *data)
+process(int fd, const char *pool, avl_tree_t *handles, void *data)
 {
 	fsr_request_t q;
 	fsr_reply_t p = { .version = FSR_VERSION };
@@ -257,7 +277,7 @@ process(int fd, const char *pool, void *data)
 	    (q.op == FSR_RENAME && !valid_component(q.other)))
 		p.error = EINVAL;
 	else
-		p.error = dispatch_request(pool, &q, &p, data);
+		p.error = dispatch_request(pool, handles, &q, &p, data);
 	err = fsr_send(fd, &p, sizeof (p));
 	if (!err && !p.error && (q.op == FSR_READ || q.op == FSR_READLINK))
 		err = fsr_send(fd, data, p.value[0]);
@@ -290,20 +310,25 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy)
 }
 
 static int
-disconnect_volume(int fd, const char *pool)
+disconnect_volume(int fd, const char *pool, avl_tree_t *handles)
 {
 	close(fd);
 	int err = 0;
-	for (size_t i = 0; i < ARRAY_SIZE(handles); i++) {
-		while (handles[i]) {
-			int rc = release_handle(pool, &handles[i]);
-			if (rc) {
-				if (!err)
-					err = rc;
-				forget(&handles[i]);
-			}
+	void *cookie = NULL;
+	struct handle *h;
+	/*
+	 * Only unlink and rename over an item can remove its last link.
+	 * Marked handles may need reclamation. The rest can just be freed.
+	 */
+	while ((h = avl_destroy_nodes(handles, &cookie)) != NULL) {
+		if (!read_only && h->may_be_unlinked) {
+			int rc = reclaim_handle(pool, h);
+			if (!err)
+				err = rc;
 		}
+		free(h);
 	}
+	avl_destroy(handles);
 	return (err || read_only ? err : zfs_fskit_sync(pool));
 }
 
@@ -402,6 +427,7 @@ serve(const char *pool, uint64_t guid)
 	}
 	void *data = malloc(FSR_MAX_IO);
 	struct pollfd fds[2] = { {server, POLLIN, 0}, {-1, POLLIN, 0} };
+	avl_tree_t handles;
 	if (!data || listen(server, 4)) {
 		err = data ? errno : ENOMEM;
 		goto out;
@@ -431,8 +457,9 @@ serve(const char *pool, uint64_t guid)
 			err = errno;
 			break;
 		}
-		if (fds[1].revents && process(fds[1].fd, pool, data)) {
-			err = disconnect_volume(fds[1].fd, pool);
+		if (fds[1].revents &&
+		    process(fds[1].fd, pool, &handles, data)) {
+			err = disconnect_volume(fds[1].fd, pool, &handles);
 			fds[1].fd = -1;
 			if (err)
 				break;
@@ -445,15 +472,19 @@ serve(const char *pool, uint64_t guid)
 				err = errno;
 				break;
 			}
-			if (handshake(fd, pool, guid, fds[1].fd >= 0) < 0)
+			if (handshake(fd, pool, guid, fds[1].fd >= 0) < 0) {
 				close(fd);
-			else
+			} else {
+				avl_create(&handles, compare_handles,
+				    sizeof (struct handle),
+				    offsetof(struct handle, node));
 				fds[1].fd = fd;
+			}
 		}
 	}
 out:
 	if (fds[1].fd >= 0) {
-		int close_err = disconnect_volume(fds[1].fd, pool);
+		int close_err = disconnect_volume(fds[1].fd, pool, &handles);
 		if (!err)
 			err = close_err;
 	}

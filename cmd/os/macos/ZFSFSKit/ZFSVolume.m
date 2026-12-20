@@ -391,8 +391,10 @@ static const FSDirectoryCookie after_dotdot = 2;
 			st.availableBytes = avail;
 			st.freeBytes = avail;
 			st.totalBytes = avail + MIN(used, UINT64_MAX - avail);
-			st.freeFiles = availObjs;
-			st.totalFiles = availObjs + MIN(usedObjs, UINT64_MAX - availObjs);
+			/* Like native ZFS statfs, estimate file slots from free blocks. */
+			uint64_t freeFiles = MIN(availObjs, avail / (uint64_t)st.blockSize);
+			st.freeFiles = freeFiles;
+			st.totalFiles = freeFiles + MIN(usedObjs, UINT64_MAX - freeFiles);
 		}
 	}
 	return (st);

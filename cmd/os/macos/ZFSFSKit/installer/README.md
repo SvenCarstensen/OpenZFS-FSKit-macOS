@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (build 2422) runs on Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (build 2423) runs on Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 

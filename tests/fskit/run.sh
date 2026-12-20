@@ -1,9 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: CDDL-1.0
 # Run from the build directory, without sudo. Only create fresh fixtures.
+# Pass handles to run the large-copy RPC regression on its own.
 set -eu
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
+mode=${1:-}
 suite=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p .local-build
 work=$(mktemp -d "$PWD/.local-build/z.XXXXXX")
@@ -37,17 +39,19 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
-mkdir "$work/pool" "$work/fs" "$work/disks"
-./fskit-frontend-test
-./fskit-activator-test "$work"
-python3 "$suite/test_ssds.py"
-python3 "$suite/test_disks.py"
-python3 "$suite/test_local.py"
-python3 "$suite/test_sized.py"
-"$suite/test_package.sh" "$PWD"
-./fskit-pool-test "$work/pool"
-./fskit-disk-pool-test "$work/disks"
-./fskit-mutations-test "$work/fs"
+if [ "$mode" != handles ]; then
+    mkdir "$work/pool" "$work/fs" "$work/disks"
+    ./fskit-frontend-test
+    ./fskit-activator-test "$work"
+    python3 "$suite/test_ssds.py"
+    python3 "$suite/test_disks.py"
+    python3 "$suite/test_local.py"
+    python3 "$suite/test_sized.py"
+    "$suite/test_package.sh" "$PWD"
+    ./fskit-pool-test "$work/pool"
+    ./fskit-disk-pool-test "$work/disks"
+    ./fskit-mutations-test "$work/fs"
+fi
 
 export ZFS_FSKIT_SOCKET="$work/s"
 start_service() {
@@ -67,6 +71,12 @@ start_service() {
 
 set -- "$work/1" "$work/2" "$work/3" "$work/4"
 ./zfs-fskit-pool create fskit_lab "$@"
+if [ "$mode" = handles ]; then
+    start_service "$@"
+    ./fskit-remote-test handles
+    stop_service
+    exit 0
+fi
 if ./zfs-fskit-pool create fskit_lab "$@" 2>"$work/overwrite.log"; then
     echo "Unexpected overwrite of existing pool" >&2
     exit 1

@@ -8,6 +8,14 @@ signing identity.
 Run `./scripts/fskit-build.sh` and `make check-fskit` at the repository root.
 The second command creates fresh data under `.local-build/` on each run.
 
+For the large-copy regression, run `./tests/fskit/run.sh handles` after building.
+It creates a separate four-image RAIDZ1 pool and keeps 65,793 directory handles
+live on a single connection. The old service returned `EMFILE` at 65,536 handles,
+which caused Finder to wait for an operating-system file descriptor. The service
+now tracks authorized IDs in a per-connection AVL tree. The test verifies lookup,
+reclaim, replacement, cleanup of unlinked items and rejection of stale handles
+after reconnecting. It runs without a Finder mount.
+
 | Test | Result | What was verified |
 | --- | --- | --- |
 | [Pool](test_pool.c) | Passed | RAIDZ1 with four file leaves, snapshots, clean scrub, replacement and reimport in a new process |

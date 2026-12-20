@@ -155,6 +155,110 @@ test_handshake(uint64_t guid)
 	}
 }
 
+static uint64_t
+create_directory(zfs_fskit_remote_t *r, uint64_t parent, const char *name)
+{
+	uint64_t object;
+	int rc = zfs_fskit_remote_create(r, parent, name, S_IFDIR | 0700,
+	    getuid(), getgid(), &object);
+	if (rc != 0) {
+		fprintf(stderr, "mkdir %llu/%s returned %d (%s)\n",
+		    (unsigned long long)parent, name, rc, strerror(rc));
+		exit(1);
+	}
+	REQUIRE(object != 0);
+	return (object);
+}
+
+static int
+test_handles(void)
+{
+	const unsigned groups = 256, directories = 256;
+	const char *socket_path = getenv("ZFS_FSKIT_SOCKET");
+	REQUIRE(socket_path != NULL && *socket_path != '\0');
+
+	zfs_fskit_remote_t *r;
+	uint64_t guid, root, first_group = 0, first = 0, last = 0, object;
+	zfs_item_attrs_t attr;
+	EXPECT(zfs_fskit_remote_probe(pool, &guid), 0);
+	EXPECT(zfs_fskit_remote_open(pool, guid, &r), 0);
+	EXPECT(zfs_fskit_remote_root_obj(r, &root), 0);
+
+	/* Keep each issued handle live, as it can be during a large copy.
+	 * The 65,536 leaves alone fill the former per-connection table. */
+	for (unsigned i = 0; i < groups; i++) {
+		char group_name[32];
+		(void) snprintf(group_name, sizeof (group_name), "group-%u", i);
+		uint64_t group = create_directory(r, root, group_name);
+		if (i == 0)
+			first_group = group;
+		for (unsigned j = 0; j < directories; j++) {
+			char name[32];
+			(void) snprintf(name, sizeof (name), "dir-%u", j);
+			last = create_directory(r, group, name);
+			if (i == 0 && j == 0)
+				first = last;
+		}
+	}
+
+	EXPECT(zfs_fskit_remote_getattr(r, first, &attr), 0);
+	REQUIRE(S_ISDIR(attr.mode) && attr.obj_id == first);
+	EXPECT(zfs_fskit_remote_getattr(r, last, &attr), 0);
+	REQUIRE(S_ISDIR(attr.mode) && attr.obj_id == last);
+	EXPECT(zfs_fskit_remote_root_obj(r, &object), 0);
+	REQUIRE(object == root);
+	EXPECT(zfs_fskit_remote_lookup(r, first_group, "dir-0", &object), 0);
+	REQUIRE(object == first);
+	EXPECT(zfs_fskit_remote_lookup(r, first_group, "absent", &object), ENOENT);
+	EXPECT(zfs_fskit_remote_getattr(r, UINT64_MAX, &attr), ESTALE);
+
+	/* Reclaim drops authorization while leaving the linked directory intact. */
+	EXPECT(zfs_fskit_remote_reclaim(r, first), 0);
+	EXPECT(zfs_fskit_remote_getattr(r, first, &attr), ESTALE);
+	EXPECT(zfs_fskit_remote_reclaim(r, first), ESTALE);
+	EXPECT(zfs_fskit_remote_lookup(r, first_group, "dir-0", &object), 0);
+	REQUIRE(object == first);
+	EXPECT(zfs_fskit_remote_getattr(r, object, &attr), 0);
+	REQUIRE(S_ISDIR(attr.mode) && attr.nlink != 0);
+	(void) create_directory(r, object, "after-reclaim");
+
+	/* Leave an unlinked directory and a replaced directory open until close. */
+	uint64_t removed = create_directory(r, first, "removed");
+	uint64_t source = create_directory(r, first, "source");
+	uint64_t replaced = create_directory(r, first, "replaced");
+	EXPECT(zfs_fskit_remote_unlink(r, first, "removed", removed, true), 0);
+	EXPECT(zfs_fskit_remote_rename(r, first, "source", source, first,
+	    "replaced", replaced, true), 0);
+	EXPECT(zfs_fskit_remote_getattr(r, removed, &attr), 0);
+	REQUIRE(attr.nlink == 0);
+	EXPECT(zfs_fskit_remote_getattr(r, replaced, &attr), 0);
+	REQUIRE(attr.nlink == 0);
+	uint64_t available, used, available_objects, before, after;
+	EXPECT(zfs_fskit_remote_sync(r), 0);
+	EXPECT(zfs_fskit_remote_statfs(r, &available, &used, &available_objects,
+	    &before), 0);
+	zfs_fskit_remote_close(r);
+
+	/* A fresh connection must acquire handles for persistent objects again. */
+	EXPECT(zfs_fskit_remote_open(pool, guid, &r), 0);
+	EXPECT(zfs_fskit_remote_statfs(r, &available, &used, &available_objects,
+	    &after), 0);
+	REQUIRE(before == after + 2);
+	EXPECT(zfs_fskit_remote_getattr(r, root, &attr), ESTALE);
+	EXPECT(zfs_fskit_remote_root_obj(r, &object), 0);
+	REQUIRE(object == root);
+	EXPECT(zfs_fskit_remote_getattr(r, first_group, &attr), ESTALE);
+	EXPECT(zfs_fskit_remote_lookup(r, root, "group-0", &object), 0);
+	REQUIRE(object == first_group);
+	EXPECT(zfs_fskit_remote_lookup(r, first_group, "dir-0", &object), 0);
+	REQUIRE(object == first);
+	EXPECT(zfs_fskit_remote_lookup(r, first, "after-reclaim", &object), 0);
+	zfs_fskit_remote_close(r);
+	printf("remote handles OK (%u live directories before reclaim)\n",
+	    1 + groups * (1 + directories));
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -162,9 +266,11 @@ main(int argc, char **argv)
 	    !strcmp(argv[1], "--smoke-verify") ||
 	    !strcmp(argv[1], "--smoke-remove")))
 		return (test_smoke(argv[1], argv[2], argv[3]));
+	if (argc == 2 && !strcmp(argv[1], "handles"))
+		return (test_handles());
 	if (argc != 2 || (strcmp(argv[1], "write") &&
 	    strcmp(argv[1], "verify") && strcmp(argv[1], "readonly"))) {
-		fprintf(stderr, "usage: %s <write|verify|readonly>\n"
+		fprintf(stderr, "usage: %s <write|verify|readonly|handles>\n"
 		    "       %s <--smoke-write|--smoke-verify|--smoke-remove> "
 		    "POOL UNIQUE_SUFFIX\n", argv[0], argv[0]);
 		return (2);

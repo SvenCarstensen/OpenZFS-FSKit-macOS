@@ -24,6 +24,7 @@ struct zfs_fskit_remote {
 	bool linked;
 	bool drop_on_sync;
 	bool disconnected;
+	uint64_t available_bytes;
 	unsigned char data[32];
 	size_t size;
 };
@@ -46,7 +47,10 @@ zfs_fskit_remote_open(const char *pool, uint64_t guid, zfs_fskit_remote_t **out)
 	assert(strcmp(pool, "Fixture") == 0 && guid == fixture_guid);
 	open_count++;
 	*out = calloc(1, sizeof (**out));
-	return (*out == NULL ? ENOMEM : 0);
+	if (*out == NULL)
+		return (ENOMEM);
+	(*out)->available_bytes = 16 * 1024;
+	return (0);
 }
 
 bool
@@ -73,10 +77,10 @@ int
 zfs_fskit_remote_statfs(zfs_fskit_remote_t *remote, uint64_t *available,
     uint64_t *used, uint64_t *freeFiles, uint64_t *usedFiles)
 {
-	*available = 16 * 1024;
+	*available = remote->available_bytes;
 	*used = 4 * 1024;
-	*freeFiles = 100;
 	*usedFiles = 2;
+	*freeFiles = (UINT64_C(1) << 48) - *usedFiles;
 	return (0);
 }
 
@@ -507,7 +511,6 @@ test_operations(FSTaskOptions *options)
 	else
 		assert(reclaim_count == 1);
 
-	assert(volume.volumeStatistics.availableBytes == 16 * 1024);
 	sync_error = EIO;
 	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
 		expect_error(error, EIO);
@@ -521,6 +524,28 @@ test_operations(FSTaskOptions *options)
 		expect_error(error, ESTALE);
 	}];
 	assert([block finishWithForce:NO] == 0 && export_count == 1);
+}
+
+static void
+test_statistics(void)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture" poolGUID:fixture_guid
+	    remote:remote readOnly:NO];
+	FSStatFSResult *stats = volume.volumeStatistics;
+	assert(stats.availableBytes == 16 * 1024 && stats.freeFiles == 4 &&
+	    stats.totalFiles == 6);
+
+	remote->available_bytes = 1024;
+	stats = volume.volumeStatistics;
+	assert(stats.freeFiles == 0 && stats.totalFiles == 2);
+
+	uint64_t freeBlocks = (UINT64_C(1) << 32) + 10;
+	remote->available_bytes = freeBlocks * stats.blockSize;
+	stats = volume.volumeStatistics;
+	assert(stats.freeFiles == freeBlocks && stats.totalFiles == freeBlocks + 2);
+	assert([volume finishWithForce:NO] == 0);
 }
 
 static void
@@ -641,6 +666,7 @@ main(void)
 		test_url((FSTaskOptions *)options);
 		options.taskOptions = @[];
 		test_operations((FSTaskOptions *)options);
+		test_statistics();
 		assert(rmdir(dir) == 0);
 		test_links((FSTaskOptions *)options);
 		test_disconnect((FSTaskOptions *)options);
