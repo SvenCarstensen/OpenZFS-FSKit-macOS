@@ -1,37 +1,83 @@
-# OpenZFS on macOS with FSKit
+# OpenZFS FSKit for Apple Silicon
 
-This experimental branch adds a user-space RAIDZ1 service and a writable
-FSKit client to the [upstream FSKit prototype](https://github.com/openzfsonosx/openzfs-fork/tree/820288f3131f5aeb4782063f6324fb77db827b03).
-It runs the OpenZFS storage engine in an ordinary process on Apple Silicon.
+**No kernel extension required. Optimized for Apple M-series processors.**
 
-**Use only disposable test data.** The service supports a RAIDZ1 pool
-using either four private files or four dedicated GPT partitions.
-[Direct disk mode](tests/fskit/DISKS.md) creates disk vdevs with 4 KiB
-alignment, without APFS or image files on the SSDs. The separate
-[APFS workflow](tests/fskit/SSDS.md) reserves one file on each volume.
-Four files on a single disk share one failure domain. Even separate SSDs
-in the same enclosure share power and a USB connection.
+OpenZFS FSKit brings a ZFS pool to Finder as a single writable volume. The
+storage engine runs in user space. Apple’s FSKit connects it to macOS, so you
+can keep the default startup security settings. The native arm64 build includes
+ARMv8 and NEON checksum routines.
 
-## Graphical installer for Apple silicon
+**Experimental software.** Use disposable data and keep independent backups.
+This project currently supports one mounted pool per user and the root dataset
+of pools created by this project. A drive enclosure can be a single point of
+failure even when the pool has redundant drives.
 
-The [installer](cmd/os/macos/ZFSFSKit/installer/README.md) includes the host,
-FSKit extension, pool service, menu bar app and optional Terminal commands.
-It requires macOS 27 or later. It selects German, English, French or Spanish
-from the preferred system languages, with English as the fallback.
-The installer does not partition drives. The `zpool` and `zfs` shortcuts
-cover a subset of the upstream commands for pools created by this branch.
+[Install and connect](cmd/os/macos/ZFSFSKit/installer/README.md) ·
+[Build from source](#build-and-test) · [Hardware requirements](#external-drives) ·
+[Test coverage](tests/fskit/README.md) · [License](#upstream-and-licensing)
 
-The menu starts after installation and when you open the installed host.
-Use it to register an existing pool, connect it in Finder, eject it, inspect
-members and run offline maintenance. Leave the session's Terminal open
-until export completes. The red dot flags missing members, inconsistent
-registrations, pending replacements and failed operations. Menu-managed
-connections also report live pool health. A fully disconnected, unmounted
-enclosure alone does not trigger a warning.
+## Getting started
 
-Pool creation requires four prepared partitions. Creation, replacement
-and pool destruction prompt for the pool name. The menu does not set up
-a login item or a privileged background daemon.
+1. On an Apple silicon Mac running macOS 27 or later, open the signed
+   **OpenZFS Installer**. It includes the menu bar app and optional
+   `zfs-fskit`, `zpool` and `zfs` commands. The installer uses your system
+   language when available in English, German, French or Spanish. The
+   fallback is English.
+2. Enable **OpenZFS Filesystem Extension** under **System Settings → General
+   → Login Items & Extensions → File System Extensions**.
+3. In the OpenZFS menu, register an exported pool using its private
+   `pool.json`, or choose **Create pool…**. The drive list shows which
+   members are available and which layouts they support.
+4. Choose **Connect at startup…** on an exported pool, or **Mount…** to
+   set up or resume the background connection. Finder lists the volume
+   under **Locations**.
+   One administrator approval authorizes that pool and its specific drives.
+   The background session runs without an open Terminal window. It attempts
+   to mount during startup and retries at login if needed.
+5. Check **Details and drives…** for capacity, health and individual members.
+   A red dot on the menu icon flags problems. Eject in Finder and wait for
+   export before disconnecting any drive. A manual eject is respected until
+   the next restart or an explicit mount.
+
+## External drives
+
+The drive checks are independent of enclosure brand, model and SSD or HDD
+technology. macOS must expose each member as a distinct external physical disk
+over a supported connection such as USB or external PCIe through Thunderbolt.
+A hardware RAID enclosure that presents one logical disk cannot supply
+multiple independent members. Use individual-drive mode. Internal drives,
+virtual disks and ambiguous device identities are excluded from physical mode.
+
+Prepare one dedicated, unmounted GPT ZFS partition per drive. An unmounted
+EFI partition is optional. The installer never partitions disks. Creation
+and replacement require blank ZFS label areas. The device broker rechecks
+partition UUIDs, physical separation and availability before use.
+
+| Layout | Drives per pool | Redundancy in a healthy vdev |
+| --- | --- | --- |
+| Mirror | 2–4 | One complete copy per drive |
+| RAIDZ1 | 2–4 | Single parity |
+| RAIDZ2 | 3–4 | Double parity |
+| RAIDZ3 | 4 | Triple parity |
+
+Each direct-device pool contains one vdev. Writable imports require all
+members. The current recovery workflow handles one missing member at a time.
+The separate [APFS test workflow](tests/fskit/SSDS.md) uses four files,
+one per drive. Files on the same physical disk share a failure domain.
+
+## Naming and maintenance
+
+Renaming a mounted volume in Finder saves a local display name. After a
+successful eject and export, the menu offers to apply the change to the
+ZFS pool too. Cancel to keep the pool name. To rename an exported pool
+directly, use **Rename pool…** or preview the operation with
+`zpool rename OLD NEW`. The write requires `--confirm-rename EXPECTED_GUID`.
+
+The menu also supports scrubs, root dataset snapshots, drive replacement
+and pool destruction. Disable automatic startup before changing pool identity
+or membership, destroying the pool or updating the software. Manual sessions
+and maintenance may open Terminal for authorization and progress. The bundled
+commands implement a [subset of OpenZFS operations](cmd/os/macos/ZFSFSKit/installer/README.md#terminal).
 
 ## Build and test
 
@@ -42,7 +88,7 @@ Run these commands from the repository root as an ordinary user.
 ```sh
 brew install autoconf automake libtool gawk coreutils gnu-sed gettext openssl@3 pkgconf
 ./scripts/fskit-build.sh
-make check-fskit
+make check-fskit check-fskit-installer
 ```
 
 The build selects `--with-config=user --enable-fskit`. It builds the local
@@ -62,8 +108,7 @@ fixture. The tests compare the recovered data with synthetic payloads.
 Two tests exercise the Objective-C callbacks. One uses a simulated backend
 to inject errors. [The other](tests/fskit/test_volume.m) calls the URL and
 volume entry points with a live service, real OpenZFS and stand-ins for
-the options and mutable buffer supplied by FSKit. A system mount and Finder
-access still need testing on a signed development installation.
+the options and mutable buffer supplied by FSKit. A Finder mount requires a signed installation and separate hardware tests.
 
 ## Direct block devices
 
@@ -76,9 +121,8 @@ make check-fskit-disks
 ```
 
 For physical media, read the [device guide](tests/fskit/DISKS.md).
-For writable access, select four distinct unmounted TerraMaster USB SSDs
-by partition UUID. The physical workflow invokes a small opener through
-sudo. It links only system frameworks, opens the selected character
+For writable access, select distinct, eligible external drives by partition UUID.
+The manual workflow invokes a small opener through sudo. It links only system frameworks, opens the selected character
 devices with exclusive locks and permanently drops privileges before
 executing the pool service. Keep the executable and its build directory
 under trusted control. Avoid running the pool service itself as root.
@@ -90,11 +134,11 @@ including its topology and the marker in the metadata object set.
 Device cache flush must succeed under the service account.
 
 If one member of an exported pool is missing, substitute a single
-`-` for its UUID in `status` or `serve-ro`. The three survivors must
+`-` for its UUID in `status` or `serve-ro`. The remaining members must
 be readable and distinct. The service validates their labels, locates
 the missing member by GUID and opens the pool read-only. Copy the data
-out before attempting repairs. Normal writable sessions require four
-healthy members. With the volume ejected and the pool exported, use
+out before attempting repairs. Normal writable sessions require all
+members to be healthy. With the volume ejected and the pool exported, use
 the menu or `zpool replace POOL OLD_UUID NEW_UUID` to check a single
 replacement without writing. The new ZFS partition must be empty and
 at least as large as the missing member. A separately confirmed rebuild
@@ -159,7 +203,7 @@ size in MiB per new image. These operations require persistent preallocation
 and check allocated blocks. A new sized pool uses 4 KiB alignment (ashift 12).
 Leave free space on the backing volumes for APFS and copy-on-write metadata.
 The low-level CLI allows all four files on one volume for local testing.
-Use the [SSD selector](tests/fskit/SSDS.md) to enforce physical separation.
+Use the [drive selector](tests/fskit/SSDS.md) to enforce physical separation.
 The [local wrapper](tests/fskit/LOCAL.md) can reuse private member references.
 
 For a service running on a private socket, a second terminal can use the
@@ -209,7 +253,7 @@ mount rules or the visibility of any drive.
 ## Architecture and safety boundaries
 
 - [Pool code](cmd/os/macos/zfsd/fskit_pool.c) validates labels and the
-  four-member, single-parity topology. File and disk pools have different
+  registered single-vdev topology. File and disk pools have different
   markers that guard against accidental imports. A marker does not
   authenticate untrusted media.
   The service keeps an exclusive lock on each
@@ -244,7 +288,7 @@ A system mount requires Apple-issued profiles for the three targets,
 a common App Group and the host mount and extension module entitlements.
 The signed extension ignores `ZFS_FSKIT_SOCKET` and uses its App Group.
 
-Production use needs independent on-disk compatibility testing, real
+Production use needs independent on-disk compatibility testing, broader
 hardware failure testing, power-loss tests, full attribute and ACL
 semantics, extended attributes, multi-user access checks, multiple datasets,
 and deployment tests. The prototype has no zvol publication, background
@@ -254,6 +298,7 @@ may still trigger libzpool assertions.
 
 ## Upstream and licensing
 
+This independent repository builds on the [OpenZFS for macOS FSKit prototype](https://github.com/openzfsonosx/openzfs-fork/tree/820288f3131f5aeb4782063f6324fb77db827b03).
 The [original branch notes](https://github.com/openzfsonosx/openzfs-fork/blob/820288f3131f5aeb4782063f6324fb77db827b03/README.md)
 document the initial FSKit read-only prototype and its integration findings.
 OpenZFS is released under the CDDL. See [NOTICE](NOTICE), [LICENSE](LICENSE)

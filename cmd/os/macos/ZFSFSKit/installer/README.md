@@ -1,40 +1,55 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (build 2419) runs on Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (build 2420) runs on Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
 ## Install and connect
 
 1. Open **OpenZFS Installer.app**. The app and menu bar icon install per user in
-   `~/Applications/ZFSFSKit.app`. The command-line tools are selected by default.
-   Adding them to zsh’s PATH is optional. Before an upgrade, eject any mounted pool,
-   wait for export, and quit the installed app and its menu.
-2. The menu starts automatically after installation for the current login session.
-   After a later login, open the installed **OpenZFS FSKit** app to start the menu. In that app,
-   choose **File System Extension Settings…** and enable **OpenZFS Filesystem Extension**.
-3. Export an existing pool on its original Mac before moving the SSDs. Open the
-   OpenZFS menu bar icon, choose **Register existing pool…**, select your private
-   `pool.json`, and wait for registration to finish. Select the pool and choose **Mount…**.
-   The volume appears in Finder under **Locations**. **Open in Finder** also
-   refreshes the sidebar entry for the current mount. If necessary, enter the path
-   shown in Terminal with Command-Shift-G.
-4. Keep the Terminal window opened by the menu running through authorization and
-   completion. For a menu-started mount, eject in Finder to end the session and
-   export automatically. Disconnect the enclosure after Terminal confirms export.
+   `~/Applications/ZFSFSKit.app`. Installing the CLI and adding it to your zsh
+   PATH are optional. Before updating, eject any mounted pool, wait for export,
+   disable automatic startup and quit the installed app and its menu.
+2. Enable **OpenZFS Filesystem Extension** in System Settings. The menu starts
+   automatically after installation. You can reopen it from **OpenZFS FSKit**.
+3. To move a pool, export it on its original Mac. Connect the drives and choose
+   **Register existing pool…** in the OpenZFS menu. Select the private
+   `~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json` from the original Mac.
+   To create a new pool instead, choose **Create pool…** and review the available
+   drives and estimated capacity.
+4. Choose **Connect at startup…** for background operation. **Mount…**
+   resumes the approved connection or prompts you to set it up. The volume appears in Finder under **Locations**. Eject
+   and wait for export before disconnecting any drive.
 
-Use the menu bar while connected. **Open OpenZFS…** brings the running app
-forward. If the app has quit, the menu can display the mounted volumes
-without asking Launch Services to register the app again. This avoids
-interrupting the filesystem extension. Eject before updating the software.
+## Startup and recovery
 
-The menu also provides status, scrub, root dataset snapshots, pool creation and
-destruction, and replacement of one failed SSD. Eject and wait for export before
-maintenance. A red dot signals that a check is needed. Use **Finalize replacement…**
-to check a pending replacement after an interruption. Rebuilds require explicit action
-and a replacement SSD with an empty GPT ZFS partition at least as large as the old one.
-This build supports RAIDZ1 pools created by this project. Physical pools require four
-supported SSDs in the supported TerraMaster enclosure.
+The last installer page can configure one registered pool per Mac for automatic
+startup. You can also enable the feature later from the pool menu. An administrator
+authorizes a system helper for the selected user, pool name, GUID and partition
+UUIDs. The pool service runs under the user account. A launch daemon tries to mount
+early and a login agent retries if needed. FSKit and the drives must be available.
+The automatic session needs no Terminal. A deliberate eject lasts until the next
+restart or an explicit mount. Keep Terminal open when a manual session or
+maintenance operation uses it.
+
+**Details and drives…** shows live status and capacity. A red dot signals that a
+check is needed. The menu also supports scrub, root dataset snapshots, renaming,
+destruction and replacement of a failed drive. Disable automatic startup before
+changing the registered drives or name, destroying a pool or updating. Keep an
+independent backup. Rebuilding requires an empty GPT ZFS partition at least as
+large as the old one. Use **Finalize replacement…** to check an interrupted operation.
+
+## Drive selection and pool names
+
+The physical drive selector accepts independently visible external HDDs and SSDs
+regardless of brand. Each needs a dedicated unmounted GPT ZFS partition. Use a
+supported external bus such as USB or PCIe over Thunderbolt. The broker repeats
+the identity and safety checks before opening the devices. The installer does
+not format or repartition media. See [supported layouts](../../../../../README.md#external-drives).
+
+Rename the mounted volume in Finder to set a local label. After a successful
+export the menu offers to rename the actual pool. Cancel to leave the on-disk
+name unchanged. You can choose **Rename pool…** independently when offline.
 
 [Deutsch](Hinweise.txt) · [English](Readme.txt) · [Français](Lisez-moi.txt) · [Español](Leeme.txt)
 
@@ -56,22 +71,26 @@ Optional links live in `~/.local/bin`. Use explicit `zfs-fskit` forms when an ex
 ```sh
 ~/.local/bin/zfs-fskit --help
 ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
-~/.local/bin/zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
+~/.local/bin/zfs-fskit register POOL raidz1 UUID1 UUID2 UUID3 UUID4
 ~/.local/bin/zfs-fskit inspect POOL
 ~/.local/bin/zfs-fskit mount-instructions POOL
 ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
 ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace
 ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
-~/.local/bin/zfs-fskit zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create
+~/.local/bin/zfs-fskit zpool create POOL mirror UUID1 UUID2 --confirm-create
+~/.local/bin/zfs-fskit zpool rename OLD NEW
+~/.local/bin/zfs-fskit zpool rename OLD NEW --confirm-rename EXPECTED_GUID
+~/.local/bin/zfs-fskit zpool rename OLD NEW --finalize EXPECTED_GUID
 ~/.local/bin/zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
 ```
 
 The CLI also supports `zpool status`, `zpool list`, `zpool scrub`, `zfs list` and
 `zfs snapshot POOL@NAME`. Mounted status reports the mount. Scrub and snapshot run
 with the pool offline after checking the stored GUID in a separate read-only call.
-Creation requires four empty GPT ZFS partitions. Replace and destroy pass the expected
-GUID to the device broker. For destroy, use the GUID from `inspect` and ensure all
-four members are healthy and offline. Destroy deletes the pool’s data and snapshots.
+Use `mirror`, `raidz1`, `raidz2` or `raidz3` with the matching number of partitions.
+For rename, run the preview first. Use `--finalize` only to check a previously
+interrupted rename and complete the local registration. For destroy, use the
+GUID from `inspect` and ensure all members are healthy and offline. Destroy deletes the pool’s data and snapshots.
 For a manual `serve` session, eject first, then press Ctrl-C in the serving Terminal
 and wait for export.
 

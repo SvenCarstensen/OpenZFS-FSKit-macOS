@@ -1,6 +1,6 @@
 # Packaging OpenZFS FSKit for macOS
 
-For OpenZFS FSKit 2.4.1 (build 2419) distribution on Apple silicon with macOS 27 or
+For OpenZFS FSKit 2.4.1 (build 2420) distribution on Apple silicon with macOS 27 or
 later, use the [installer build guide](../installer/README.md). The installer adds the
 signed menu bar app and CLI to the host bundle. Its `--install` command installs the
 app and CLI links per user without editing PATH. Setup starts the menu for the current
@@ -68,9 +68,9 @@ mounting in Finder.
 ## Direct-device sessions
 
 The menu handles pool registration, mount, automatic export on eject, and supported
-maintenance. Terminal can request local authorization. Leave it open until the action
-or export succeeds. The CLI provides explicit `zfs-fskit` commands for the same
-registered RAIDZ1 pools. Replace supports one missing SSD and requires a prepared,
+maintenance. The optional startup service runs in the background. For manual
+sessions keep Terminal open until the action or export succeeds. The CLI provides explicit `zfs-fskit` commands for the same
+registered mirror and RAIDZ pools. Replace supports one missing drive and needs a prepared,
 empty replacement partition. [Installer usage](../installer/README.md)
 
 For a manual terminal session, use `zfs-fskit mount-instructions POOL` with the signed
