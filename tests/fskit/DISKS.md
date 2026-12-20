@@ -8,13 +8,18 @@ the GPT partitions separately and use disposable test data.
 
 - Build `zfs-fskit-disks` and `zfs-fskit-pool` on macOS using the
   [project instructions](../../README.md). Run the script as an ordinary user.
-- Use one partition per external USB SSD. macOS must report `TerraMas TDAS
-  Media`, `TDAS` and `SolidState`. A drive that reports a SMART result must
-  report `Verified`.
+- Use one partition per external physical HDD or SSD. In `diskutil`,
+  `VirtualOrPhysical` must be `Physical`, and `Internal` and `OSInternalMedia`
+  must both be false. Supported `BusProtocol` values are `USB`, `Thunderbolt`,
+  `PCI-Express`, `SATA`, `Serial ATA`, `FireWire`, `SAS`, `USB 4`,
+  `Thunderbolt 3` and `Thunderbolt 4`. The drive may omit SMART or report
+  `Not Supported`. A reported health result must be `Verified`.
 - Use GPT type `6A898CC3-1DD2-11B2-99A6-080020736631`. Each partition must
-  be at least 64 MiB with a size that is a multiple of 4 KiB. Each SSD may
+  be at least 64 MiB with a size that is a multiple of 4 KiB. Each drive may
   also have one unmounted EFI partition. System drives, `Entwicklung`, APFS
   stores and mounted or otherwise occupied partitions are ineligible.
+  For write operations, macOS must report both the disk and the selected
+  partition as writable.
 - Use the four distinct **GPT partition UUIDs** from the `DiskUUID` field
   in `diskutil info -plist`. The script's `plan` checks eligibility for
   writable use and reports each UUID, BSD device and capacity. It only
@@ -26,7 +31,7 @@ the GPT partitions separately and use disposable test data.
 Substitute the four validated GPT partition UUIDs for `UUID1` through
 `UUID4`. `create --confirm-destroy` authorizes writes to initialize those
 partitions. The service first checks that the label and header areas are
-zeroed. On physical SSDs the script starts the device broker through
+zeroed. On physical drives the script starts the device broker through
 `/usr/bin/sudo`, which can prompt in Terminal. The broker opens the selected
 partitions exclusively and drops elevated privileges before launching the
 pool service. The service obtains Disk Arbitration claims and verifies the
@@ -34,12 +39,12 @@ open devices against the current inventory.
 
 ```sh
 set -- UUID1 UUID2 UUID3 UUID4
-./scripts/fskit-disks.py plan tdas_lab "$@"
-./scripts/fskit-disks.py create tdas_lab "$@" --confirm-destroy
-./scripts/fskit-disks.py status tdas_lab "$@"
-./scripts/fskit-disks.py snapshot tdas_lab "$@" before-test
-./scripts/fskit-disks.py scrub tdas_lab "$@"
-./scripts/fskit-disks.py serve-ro tdas_lab "$@"
+./scripts/fskit-disks.py plan disk_lab "$@"
+./scripts/fskit-disks.py create disk_lab "$@" --confirm-destroy
+./scripts/fskit-disks.py status disk_lab "$@"
+./scripts/fskit-disks.py snapshot disk_lab "$@" before-test
+./scripts/fskit-disks.py scrub disk_lab "$@"
+./scripts/fskit-disks.py serve-ro disk_lab "$@"
 ```
 
 `status` and `serve-ro` open the partitions read-only. `serve` allows
@@ -52,8 +57,8 @@ the missing partition and keep the three remaining UUIDs in their original
 positions. The normal writable import requires all four members.
 
 ```sh
-./scripts/fskit-disks.py status tdas_lab UUID1 - UUID3 UUID4
-./scripts/fskit-disks.py serve-ro tdas_lab UUID1 - UUID3 UUID4
+./scripts/fskit-disks.py status disk_lab UUID1 - UUID3 UUID4
+./scripts/fskit-disks.py serve-ro disk_lab UUID1 - UUID3 UUID4
 ```
 
 `serve` and `serve-ro` can expose a local Unix socket to `zfs-fskit-files`.
@@ -63,15 +68,15 @@ directory must already exist, belong to the current user and have mode `0700`.
 ```sh
 socket_dir=$(mktemp -d /private/tmp/fskit.XXXXXX)
 printf '%s\n' "$socket_dir/s"
-./scripts/fskit-disks.py serve tdas_lab "$@" --socket "$socket_dir/s"
+./scripts/fskit-disks.py serve disk_lab "$@" --socket "$socket_dir/s"
 ```
 
 Set `ZFS_FSKIT_SOCKET` to the printed path in the second Terminal window
 before running `zfs-fskit-files`.
 
-## Rebuild on a replacement SSD
+## Rebuild on a replacement drive
 
-Use the installed menu's **Rebuild on replacement SSD** action or the
+Use the installed menu's **Rebuild on replacement drive…** action or the
 installed `zfs-fskit` command for a registered, exported disk pool. The
 workflow requires one missing member, three healthy survivors and a new
 dedicated GPT partition. The original GPT partition UUID must be absent
@@ -153,8 +158,8 @@ virtual device permissions require elevation, pass `--sudo` before the
 script's command as well.
 
 ```sh
-./scripts/fskit-disks.py --virtual plan tdas_lab "$@"
-./scripts/fskit-disks.py --virtual status tdas_lab "$@"
+./scripts/fskit-disks.py --virtual plan disk_lab "$@"
+./scripts/fskit-disks.py --virtual status disk_lab "$@"
 ```
 
 The Python wrapper is the development operator for selection, creation,
@@ -174,6 +179,6 @@ verified read-only access with a missing member, a read-only replacement
 plan, native resilver onto a fifth image, a clean scrub and payload readback
 after full reimport. It also checked that rejected operations left image
 digests intact and that normal import refused the destroyed test pool.
-Physical SSD swaps and destruction were outside these tests. The
+Physical drive swaps and destruction were outside these tests. The
 [verification summary](README.md) lists the separate physical checks and
 coverage limits.

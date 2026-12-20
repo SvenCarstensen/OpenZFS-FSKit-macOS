@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: CDDL-1.0
-"""Exercise the SSD selector without consulting diskutil or a live pool."""
+"""Exercise the APFS volume selector without consulting diskutil or a live pool."""
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import importlib.util
@@ -53,8 +53,8 @@ class PlistFixture:
         volume_uuid = synthetic_uuid(index)
         store_uuid = synthetic_uuid(1000 + index)
         self.devices[parent] = {"DeviceIdentifier": parent, "WholeDisk": True,
-                                "MediaName": ssds.MEDIA_NAME, "SolidState": True,
-                                "IORegistryEntryName": ssds.REGISTRY_NAME, "BusProtocol": "USB",
+                                "VirtualOrPhysical": "Physical", "BusProtocol": "USB",
+                                "WritableMedia": True, "SMARTStatus": "Verified",
                                 "TotalSize": 2000000000000,
                                 "Internal": not external, "OSInternalMedia": not external}
         self.devices[store] = {"DeviceIdentifier": store, "DiskUUID": store_uuid,
@@ -116,7 +116,7 @@ class PlistFixture:
                               self.base, self.development)
 
 
-class SSDSelectionTest(unittest.TestCase):
+class APFSSelectionTest(unittest.TestCase):
     def setUp(self):
         build = REPO / ".local-build"
         build.mkdir(exist_ok=True)
@@ -242,16 +242,21 @@ class SSDSelectionTest(unittest.TestCase):
             launch.assert_called_once_with([str(executable), "serve-ro", "pool_demo"],
                                           env={"OTHER": "kept", "ZFS_FSKIT_SOCKET": "/explicit/socket"})
 
-    def test_inventory_lists_only_matching_external_ssds_without_apfs(self):
+    def test_inventory_lists_external_physical_disks_without_apfs(self):
         self.fixture.containers.clear()
-        self.fixture.devices["disk3"]["MediaName"] = "Fixture unrelated media"
-        self.fixture.devices["disk4"].pop("SolidState")
+        self.fixture.devices["disk1"].update(MediaName="Fixture HDD", SolidState=False,
+                                             BusProtocol="SAS")
+        self.fixture.devices["disk2"].update(IORegistryEntryName="Fixture SSD", SolidState=True,
+                                             BusProtocol="Thunderbolt 4")
+        self.fixture.devices["disk4"].pop("VirtualOrPhysical")
+        self.fixture.devices["disk5"].update(VirtualOrPhysical="Virtual", BusProtocol="Disk Image")
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(ssds.show_inventory(self.fixture.read), 0)
         lines = output.getvalue().splitlines()
-        self.assertEqual(lines[-1], "Matching external physical SSDs: 3")
-        self.assertEqual([line.split()[0] for line in lines[:-1]], ["disk1", "disk2", "disk5"])
-        self.assertNotIn("Fixture", output.getvalue())
+        self.assertEqual(lines, ["disk1  SAS  2000000000000 bytes",
+                                 "disk2  Thunderbolt 4  2000000000000 bytes",
+                                 "disk3  USB  2000000000000 bytes",
+                                 "Matching external physical disks: 3"])
 
     def test_plan_and_dry_run_leave_volumes_unchanged(self):
         plan = self.plan()
@@ -307,6 +312,14 @@ class SSDSelectionTest(unittest.TestCase):
         self.invoke("recover", "pool_demo", "3", self.mounts[2], *self.refs)
         self.assertTrue(self.leaf_path(3, 3, "000000000002").exists())
 
+    def test_recover_can_leave_unwritable_media_with_a_missing_vdev(self):
+        self.create()
+        self.leaf_path(3, 3).unlink()
+        self.fixture.devices["disk3"]["WritableMedia"] = False
+        self.invoke("recover", "pool_demo", "3", str(self.fixture.mounts[5]), *self.refs)
+        self.assertEqual(self.commands[-1][4], "-")
+        self.assertTrue(self.leaf_path(5, 3, "000000000002").exists())
+
     def test_rejects_two_containers_on_one_physical_parent(self):
         self.fixture.add_volume(10, 1, "Another Container")
         with self.assertRaisesRegex(ssds.SelectionError, "different external physical disk"):
@@ -326,15 +339,63 @@ class SSDSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ssds.SelectionError, "system or development disk"):
             self.plan(str(self.fixture.mounts[12]), *self.mounts[1:])
 
-    def test_rejects_mixed_models_or_unverified_solid_state(self):
-        details = self.fixture.devices["disk1"]
-        details["MediaName"] = "Other fixture media"
-        with self.assertRaisesRegex(ssds.SelectionError, "Other fixture media"):
+    def test_accepts_hdds_and_ssds_with_mixed_or_missing_names(self):
+        self.fixture.devices["disk1"].update(MediaName="Fixture HDD", SolidState=False,
+                                             BusProtocol="SATA", SMARTStatus="Not Supported")
+        self.fixture.devices["disk2"].update(IORegistryEntryName="Another Fixture Media",
+                                             SolidState=True, BusProtocol="Thunderbolt 4")
+        self.fixture.devices["disk3"].pop("SMARTStatus")
+        self.fixture.devices["disk4"]["SMARTStatus"] = "Unknown"
+        self.assertIn("Proposed member references: " + " ".join(self.refs), self.plan())
+
+    def test_accepts_listed_physical_bus_protocols(self):
+        for protocol in ("USB", "Thunderbolt", "PCI-Express", "SATA", "Serial ATA", "FireWire",
+                         "SAS", "USB 4", "Thunderbolt 3", "Thunderbolt 4"):
+            with self.subTest(protocol=protocol):
+                self.fixture.devices["disk1"]["BusProtocol"] = protocol
+                self.assertIn("Proposed member references: " + " ".join(self.refs), self.plan())
+
+    def test_requires_consistent_external_physical_inventory(self):
+        original = self.fixture.devices["disk1"]
+        for key, value in (("Internal", True), ("Internal", None),
+                           ("OSInternalMedia", True), ("OSInternalMedia", None),
+                           ("VirtualOrPhysical", "Virtual"), ("VirtualOrPhysical", "Unknown"),
+                           ("VirtualOrPhysical", None), ("BusProtocol", "Disk Image"),
+                           ("BusProtocol", "Network"), ("BusProtocol", ["USB"]),
+                           ("BusProtocol", None)):
+            with self.subTest(key=key, value=value):
+                details = original.copy()
+                if value is None:
+                    details.pop(key)
+                else:
+                    details[key] = value
+                self.fixture.devices["disk1"] = details
+                with self.assertRaisesRegex(ssds.SelectionError, "external physical whole disk"):
+                    self.plan()
+        self.fixture.devices["disk1"] = original
+        self.fixture.external.remove("disk1")
+        with self.assertRaisesRegex(ssds.SelectionError, "no external physical parent"):
             self.plan()
-        details["MediaName"] = ssds.MEDIA_NAME
-        details.pop("SolidState")
-        with self.assertRaisesRegex(ssds.SelectionError, "as solid-state media"):
+        self.assertEqual(self.commands, [])
+
+    def test_write_checks_physical_media_writability_and_smart(self):
+        self.create()
+        original = self.fixture.devices["disk1"]
+        for value, error in (({"WritableMedia": False}, "writable media"),
+                             ({"SMARTStatus": "Failing"}, "non-verified SMART status")):
+            with self.subTest(value=value):
+                self.fixture.devices["disk1"] = dict(original, **value)
+                with self.assertRaisesRegex(ssds.SelectionError, error):
+                    self.invoke("scrub", "pool_demo", *self.refs)
+                self.assertEqual(self.commands[-1][0], "create-sized")
+        self.invoke("status", "pool_demo", *self.refs)
+        original.pop("WritableMedia")
+        self.fixture.devices["disk1"] = original
+        with self.assertRaisesRegex(ssds.SelectionError, "writable media"):
             self.plan()
+        self.invoke("serve-ro", "pool_demo", *self.refs)
+        self.assertEqual([command[0] for command in self.commands],
+                         ["create-sized", "status", "serve-ro"])
 
     def test_rejects_noowners_insufficient_space_and_unsafe_mounts(self):
         info = self.fixture.devices[self.mounts[0]]

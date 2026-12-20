@@ -1,9 +1,9 @@
-# Vier TerraMaster-SSDs für den FSKit-Testpool
+# Vier externe Laufwerke für den FSKit-Testpool
 
 Das Skript verwendet den Userspace-Dienst `zfs-fskit-pool`. OpenZFS schreibt
 in vier reguläre vdev-Dateien auf bereits gemounteten APFS-Volumes. Jedes
-Volume liegt in einem eigenen Container auf einer anderen physischen SSD.
-Das Skript fragt macOS über `diskutil` ab. `create`, `replace` und `recover`
+Volume liegt in einem eigenen Container auf einer anderen physischen HDD
+oder SSD. Das Skript fragt macOS über `diskutil` ab. `create`, `replace` und `recover`
 können private Verzeichnisse anlegen und reservieren Speicherplatz in neuen
 Dateien. Die Datenträgerverwaltung und das Mounten erfolgen außerhalb des
 Skripts. Verwende Testdaten, die du bei einem Ausfall entbehren kannst.
@@ -13,12 +13,17 @@ Skripts. Verwende Testdaten, die du bei einem Ausfall entbehren kannst.
 - Verwende Python 3.9 oder neuer und baue `zfs-fskit-pool` gemäß der
   [Projektanleitung](../../README.md). Führe die Befehle mit demselben
   normalen Benutzerkonto aus.
-- Das Gehäuse stellt die vier physischen SSDs einzeln über USB bereit. Der
-  Inventarbefehl erwartet `TerraMas TDAS Media` im IORegistry-Namen, `TDAS`
-  im Mediennamen und die macOS-Kennzeichnung als SSD.
+- macOS muss die vier Laufwerke einzeln als externe physische Datenträger
+  melden. In `diskutil` muss `VirtualOrPhysical` den Wert `Physical` haben.
+  `Internal` und `OSInternalMedia` müssen beide falsch sein. Unterstützte
+  `BusProtocol`-Werte sind `USB`, `Thunderbolt`, `PCI-Express`, `SATA`,
+  `Serial ATA`, `FireWire`, `SAS`, `USB 4`, `Thunderbolt 3` und `Thunderbolt 4`.
 - Wähle vorhandene, beschreibbare APFS-Datenvolumes ohne spezielle Rolle unter
   `/Volumes`. Jeder ausgewählte Container muss genau einen physischen Store
-  haben. Die SSD darf weder das System noch `Entwicklung` enthalten.
+  haben. Das Laufwerk darf weder das System noch `Entwicklung` enthalten.
+  Für Schreibzugriffe muss macOS auch das physische Laufwerk als
+  beschreibbar melden. SMART darf unbekannt oder nicht verfügbar sein.
+  Ein gemeldetes Ergebnis der Zustandsprüfung muss `Verified` lauten.
 - Auf den vier Volumes müssen die Besitzrechte ausgewertet werden. Das
   Volume-Wurzelverzeichnis darf nur für seinen Eigentümer schreibbar sein
   und keine zugriffsgewährenden erweiterten ACL-Einträge haben.
@@ -30,28 +35,28 @@ Skripts. Verwende Testdaten, die du bei einem Ausfall entbehren kannst.
 
 ## Prüfen und anlegen
 
-`inventory` erkennt die passenden physischen SSDs auch vor dem Formatieren
-und listet ihre temporären Kennungen und Kapazitäten. Einzelne `diskutil`-Abfragen
-können bis zu 150 Sekunden dauern. `plan` prüft die vier
+`inventory` erkennt die passenden physischen Laufwerke auch vor dem Formatieren
+und listet ihre temporären Kennungen, Busprotokolle und Kapazitäten. Einzelne
+`diskutil`-Abfragen können bis zu 150 Sekunden dauern. `plan` prüft die vier
 angegebenen Mountpunkte, die getrennten physischen Datenträger und den freien
-Platz. Die Größe ist pro SSD in MiB angegeben. Das Beispiel reserviert
+Platz. Die Größe ist pro Laufwerk in MiB angegeben. Das Beispiel reserviert
 jeweils 16 GiB. Lass auf jedem Volume freien Platz für APFS-Metadaten und
 andere Dateien. Freier Platz kann sich zwischen Planung und Anlage ändern.
 
 Die Vorabreservierung erfolgt in Schritten von bis zu 16 GiB. APFS kann
 beim abschließenden Synchronisieren den gesamten reservierten Bereich
-auf die SSD schreiben. Das kann bei mehreren Terabyte über USB Stunden
+auf das Laufwerk schreiben. Das kann bei mehreren Terabyte über USB Stunden
 dauern, auch wenn der Finder schon die endgültige Dateigröße anzeigt.
-Die SSDs werden nacheinander vorbereitet. Halte die Stromversorgung und
+Die Laufwerke werden nacheinander vorbereitet. Halte die Stromversorgung und
 die Verbindung bis zur Erfolgsmeldung aufrecht. Prüfe danach mit
 `status` die vier Mitglieder und den verfügbaren Platz im Dataset.
 
 ```sh
 ./scripts/fskit-ssds.py inventory
-./scripts/fskit-ssds.py plan tdas_lab 16384 \
-  '/Volumes/SSD A' '/Volumes/SSD B' '/Volumes/SSD C' '/Volumes/SSD D'
-./scripts/fskit-ssds.py create tdas_lab 16384 \
-  '/Volumes/SSD A' '/Volumes/SSD B' '/Volumes/SSD C' '/Volumes/SSD D'
+./scripts/fskit-ssds.py plan disk_lab 16384 \
+  '/Volumes/Laufwerk A' '/Volumes/Laufwerk B' '/Volumes/Laufwerk C' '/Volumes/Laufwerk D'
+./scripts/fskit-ssds.py create disk_lab 16384 \
+  '/Volumes/Laufwerk A' '/Volumes/Laufwerk B' '/Volumes/Laufwerk C' '/Volumes/Laufwerk D'
 ```
 
 Speichere die ausgegebenen vier `Member references` in Slotreihenfolge
@@ -71,11 +76,11 @@ andere Poolbefehle ausführst. Dieselben Dateien sind exklusiv gesperrt.
 
 ```sh
 set -- REF1 REF2 REF3 REF4
-./scripts/fskit-ssds.py status tdas_lab "$@"
-./scripts/fskit-ssds.py serve-ro tdas_lab "$@"
-./scripts/fskit-ssds.py serve tdas_lab "$@"
-./scripts/fskit-ssds.py snapshot tdas_lab vor-test "$@"
-./scripts/fskit-ssds.py scrub tdas_lab "$@"
+./scripts/fskit-ssds.py status disk_lab "$@"
+./scripts/fskit-ssds.py serve-ro disk_lab "$@"
+./scripts/fskit-ssds.py serve disk_lab "$@"
+./scripts/fskit-ssds.py snapshot disk_lab vor-test "$@"
+./scripts/fskit-ssds.py scrub disk_lab "$@"
 ```
 
 ### Lokaler Dateizugriff ohne signierte App Group
@@ -89,14 +94,14 @@ Modus `0700` haben. Der Socket selbst wird beim Start exklusiv angelegt.
 set -- REF1 REF2 REF3 REF4
 socket_dir=$(mktemp -d /private/tmp/fskit.XXXXXX)
 printf '%s\n' "$socket_dir/s"
-./scripts/fskit-ssds.py serve-ro tdas_lab "$@" --socket "$socket_dir/s"
+./scripts/fskit-ssds.py serve-ro disk_lab "$@" --socket "$socket_dir/s"
 ```
 
 Setze im zweiten Terminal `ZFS_FSKIT_SOCKET` für den Dateiclient auf den
 ausgegebenen Pfad.
 
 ```sh
-ZFS_FSKIT_SOCKET='/private/tmp/fskit.ABC123/s' ./zfs-fskit-files ls tdas_lab
+ZFS_FSKIT_SOCKET='/private/tmp/fskit.ABC123/s' ./zfs-fskit-files ls disk_lab
 ```
 
 ## Ein Mitglied ersetzen oder wiederherstellen
@@ -109,13 +114,13 @@ Poolname, Slotnummer und Dateigeneration gebildet. Bei Erfolg ersetzt du die
 vier gespeicherten Referenzen durch die neu ausgegebene Liste.
 
 ```sh
-./scripts/fskit-ssds.py replace tdas_lab 2 '/Volumes/SSD Ersatz' "$@" --dry-run
-./scripts/fskit-ssds.py replace tdas_lab 2 '/Volumes/SSD Ersatz' "$@"
+./scripts/fskit-ssds.py replace disk_lab 2 '/Volumes/Laufwerk Ersatz' "$@" --dry-run
+./scripts/fskit-ssds.py replace disk_lab 2 '/Volumes/Laufwerk Ersatz' "$@"
 
 # Beispiel für einen separaten Ausfall von Slot 3 nach erfolgreichem Ersatz
 set -- REF1 NEUE_REF2 REF3 REF4
-./scripts/fskit-ssds.py recover tdas_lab 3 '/Volumes/SSD Wiederherstellung' "$@" --dry-run
-./scripts/fskit-ssds.py recover tdas_lab 3 '/Volumes/SSD Wiederherstellung' "$@"
+./scripts/fskit-ssds.py recover disk_lab 3 '/Volumes/Laufwerk Wiederherstellung' "$@" --dry-run
+./scripts/fskit-ssds.py recover disk_lab 3 '/Volumes/Laufwerk Wiederherstellung' "$@"
 ```
 
 Ziel- und Bestandsdateien haben dieselbe Größe. `--dry-run` prüft die
@@ -139,5 +144,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/fskit -p test_ss
 Die Selektortests simulieren das `diskutil`-Inventar und den Aufruf des
 Pooldiensts. Testdateien entstehen ausschließlich unter `.local-build/`.
 Die Tests prüfen keine Hardware, kein Gehäuseverhalten bei Unterbrechungen
-und keine FSKit-Mounts. Mehrere SSDs im selben Gehäuse teilen sich die
-USB-Verbindung und Stromversorgung.
+und keine FSKit-Mounts. Mehrere Laufwerke im selben Gehäuse können sich
+eine Verbindung und die Stromversorgung teilen.

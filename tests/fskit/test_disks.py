@@ -49,8 +49,7 @@ class Fixture:
             "DeviceIdentifier": parent, "DeviceNode": f"/dev/{parent}",
             "ParentWholeDisk": parent, "WholeDisk": True, "Internal": False,
             "OSInternalMedia": False, "SystemImage": False, "Content": disks.GPT,
-            "MountPoint": "", "WritableMedia": True, "SolidState": True,
-            "IORegistryEntryName": "TerraMas TDAS Media", "MediaName": "TDAS",
+            "MountPoint": "", "WritableMedia": True, "VirtualOrPhysical": "Physical",
             "BusProtocol": "USB", "SMARTStatus": "Verified",
         }
         return parent
@@ -116,7 +115,7 @@ class Fixture:
         self.broker.append((command, sudo))
         return 7
 
-    def run(self, operation="plan", *, prefix=(), suffix=(), pool="tdas", uuids=None):
+    def run(self, operation="plan", *, prefix=(), suffix=(), pool="disk_lab", uuids=None):
         args = disks.parser().parse_args([*prefix, operation, pool,
                                          *(self.uuids if uuids is None else uuids), *suffix])
         output = StringIO()
@@ -154,7 +153,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(self.fixture.calls, [])
         self.assertEqual(self.fixture.run("create", suffix=("--confirm-destroy",))[0], 7)
         self.assertEqual(self.fixture.broker,
-                         [(["--confirm-destroy", "create", "tdas", *self.fixture.uuids], True)])
+                         [(["--confirm-destroy", "create", "disk_lab", *self.fixture.uuids], True)])
 
     def test_operations_delegate_canonical_uuids_and_snapshot(self):
         for operation in ("serve", "serve-ro", "status", "snapshot", "scrub"):
@@ -162,7 +161,7 @@ class SelectionTests(unittest.TestCase):
                 suffix = ["vor-test"] if operation == "snapshot" else []
                 self.fixture.run(operation, suffix=suffix)
                 self.assertEqual(self.fixture.broker[-1],
-                                 ([operation, "tdas", *self.fixture.uuids, *suffix], True))
+                                 ([operation, "disk_lab", *self.fixture.uuids, *suffix], True))
 
     def test_rejects_aliases_null_and_duplicate_references_before_inventory(self):
         uuid = self.fixture.uuids[0]
@@ -186,16 +185,46 @@ class SelectionTests(unittest.TestCase):
         second = self.fixture.add_partition("disk10", 2, 20)
         self.reject("separate whole disk", uuids=[*self.fixture.uuids[:3], second])
 
-    def test_external_allowlist_vendor_ssd_and_smart(self):
-        real = self.fixture.details["disk10"]
-        for key, value in (("BusProtocol", "Thunderbolt"), ("SolidState", False),
-                           ("IORegistryEntryName", "Other Media"), ("MediaName", "Other"),
-                           ("Internal", True), ("OSInternalMedia", True),
-                           ("VirtualOrPhysical", "Virtual"), ("SMARTStatus", "Failing")):
-            with self.subTest(key=key):
-                self.fixture.details["disk10"] = dict(real, **{key: value})
-                self.reject("external GPT|TerraMas|SMART")
-        self.fixture.details["disk10"] = real
+    def test_accepts_hdds_and_ssds_with_mixed_or_missing_names(self):
+        self.fixture.details["disk10"].update(MediaName="Fixture HDD", SolidState=False,
+                                              BusProtocol="SAS", SMARTStatus="Not Supported")
+        self.fixture.details["disk11"].update(IORegistryEntryName="Another Fixture Media",
+                                              SolidState=True, BusProtocol="Thunderbolt 3")
+        self.fixture.details["disk12"].pop("SMARTStatus")
+        self.assertEqual(self.fixture.run()[0], 0)
+
+    def test_accepts_listed_physical_bus_protocols(self):
+        for protocol in ("USB", "Thunderbolt", "PCI-Express", "SATA", "Serial ATA", "FireWire",
+                         "SAS", "USB 4", "Thunderbolt 3", "Thunderbolt 4"):
+            with self.subTest(protocol=protocol):
+                self.fixture.details["disk10"]["BusProtocol"] = protocol
+                self.assertEqual(self.fixture.run()[0], 0)
+
+    def test_requires_consistent_external_physical_inventory(self):
+        original = self.fixture.details["disk10"]
+        for key, value, error in (
+            ("Internal", True, "external GPT"),
+            ("Internal", None, "external GPT"),
+            ("OSInternalMedia", True, "external GPT"),
+            ("OSInternalMedia", None, "external GPT"),
+            ("VirtualOrPhysical", "Virtual", "external physical disk"),
+            ("VirtualOrPhysical", "Unknown", "external physical disk"),
+            ("VirtualOrPhysical", None, "external physical disk"),
+            ("BusProtocol", "Disk Image", "supported bus protocol"),
+            ("BusProtocol", "Network", "supported bus protocol"),
+            ("BusProtocol", ["USB"], "supported bus protocol"),
+            ("BusProtocol", None, "supported bus protocol"),
+            ("SMARTStatus", "Failing", "SMART"),
+        ):
+            with self.subTest(key=key, value=value):
+                details = original.copy()
+                if value is None:
+                    details.pop(key)
+                else:
+                    details[key] = value
+                self.fixture.details["disk10"] = details
+                self.reject(error)
+        self.fixture.details["disk10"] = original
         self.fixture.eligible.remove("disk10")
         self.reject("ineligible")
 
@@ -248,9 +277,13 @@ class SelectionTests(unittest.TestCase):
                 self.reject(error)
 
     def test_readonly_operations_allow_readonly_media(self):
-        self.fixture.details["disk10s1"]["WritableMedia"] = False
-        self.reject("writable media", "serve")
-        self.assertEqual(self.fixture.run("serve-ro")[0], 7)
+        for device in ("disk10", "disk10s1"):
+            with self.subTest(device=device):
+                self.fixture.details[device]["WritableMedia"] = False
+                self.reject("writable media", "serve")
+                self.assertEqual(self.fixture.run("serve-ro")[0], 7)
+                self.fixture.broker.clear()
+                self.fixture.details[device]["WritableMedia"] = True
 
     def test_readonly_recovery_preserves_each_missing_slot(self):
         for operation in ("status", "serve-ro"):
@@ -263,7 +296,7 @@ class SelectionTests(unittest.TestCase):
                     refs[slot] = "-"
                     result, _ = fixture.run(operation, uuids=[ref.lower() for ref in refs])
                     self.assertEqual(result, 7)
-                    self.assertEqual(fixture.broker, [([operation, "tdas", *refs], True)])
+                    self.assertEqual(fixture.broker, [([operation, "disk_lab", *refs], True)])
                     queried = {call[2] for call in fixture.calls if call[:2] == ("info", "-plist")}
                     self.assertEqual(queried, set(fixture.details))
 
@@ -342,7 +375,7 @@ class VirtualTests(unittest.TestCase):
         self.assertEqual(self.run_virtual()[0], 0)
         self.assertEqual(self.run_virtual("status")[0], 7)
         self.assertEqual(self.run_virtual("status", prefix=("--sudo",))[0], 7)
-        command = ["--virtual", "status", "tdas", *self.fixture.uuids]
+        command = ["--virtual", "status", "disk_lab", *self.fixture.uuids]
         self.assertEqual(self.fixture.broker, [(command, False), (command, True)])
 
     def test_virtual_recovery_requires_three_distinct_verified_images(self):
@@ -350,7 +383,7 @@ class VirtualTests(unittest.TestCase):
         refs = self.fixture.uuids.copy()
         refs[1] = "-"
         self.assertEqual(self.fixture.run("serve-ro", prefix=("--virtual",), uuids=refs)[0], 7)
-        self.assertEqual(self.fixture.broker, [(["--virtual", "serve-ro", "tdas", *refs], False)])
+        self.assertEqual(self.fixture.broker, [(["--virtual", "serve-ro", "disk_lab", *refs], False)])
         self.assertEqual(self.local.call_count, 3)
         self.fixture.broker.clear()
         self.fixture.images[1]["image-path"] = self.fixture.images[0]["image-path"]
@@ -359,7 +392,7 @@ class VirtualTests(unittest.TestCase):
         self.assertEqual(self.fixture.broker, [])
 
     def test_virtual_requires_diskutil_and_hdiutil(self):
-        with self.assertRaisesRegex(disks.SelectionError, "TerraMas"):
+        with self.assertRaisesRegex(disks.SelectionError, "external physical disk"):
             self.fixture.run()
         image = self.fixture.images[0]
         for update, key in (

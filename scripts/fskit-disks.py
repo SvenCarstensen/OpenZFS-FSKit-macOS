@@ -23,6 +23,10 @@ GPT = "GUID_partition_scheme"
 ZFS = "6A898CC3-1DD2-11B2-99A6-080020736631"
 ZFS_CONTENT = frozenset((ZFS, "ZFS", "APPLE_ZFS"))
 EFI_CONTENT = frozenset(("EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"))
+PHYSICAL_BUS_PROTOCOLS = (
+    "USB", "Thunderbolt", "PCI-Express", "SATA", "Serial ATA", "FireWire", "SAS",
+    "USB 4", "Thunderbolt 3", "Thunderbolt 4",
+)
 MAPPED_CONTENT = frozenset((
     "7C3457EF-0000-11AA-AA11-00306543ECAC",  # APFS
     "69646961-6700-11AA-AA11-00306543ECAC",  # APFS iBoot system container
@@ -288,11 +292,9 @@ class Inventory:
                         whole.get("BusProtocol") == "Disk Image",
                         f"{parent} requires a virtual Disk Image in diskutil")
             else:
-                require(whole.get("VirtualOrPhysical") != "Virtual" and
-                        whole.get("IORegistryEntryName") == "TerraMas TDAS Media" and
-                        whole.get("MediaName") == "TDAS" and whole.get("BusProtocol") == "USB" and
-                        whole.get("SolidState") is True,
-                        f"{parent} requires a TerraMas TDAS Media external USB SSD")
+                require(whole.get("VirtualOrPhysical") == "Physical" and
+                        whole.get("BusProtocol") in PHYSICAL_BUS_PROTOCOLS,
+                        f"{parent} requires an external physical disk with a supported bus protocol")
                 require(whole.get("SMARTStatus") in (None, "Not Supported", "Verified"),
                         f"{parent} has a non-verified SMART status")
             require(not write or whole.get("WritableMedia") is True,

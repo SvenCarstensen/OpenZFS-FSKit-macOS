@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: CDDL-1.0
-"""Select four external TerraMaster leaves for the userspace FSKit pool."""
+"""Select APFS volumes on four external physical disks for the userspace FSKit pool."""
 
 import argparse
 from contextlib import ExitStack
@@ -20,8 +20,10 @@ from typing import Optional
 from uuid import UUID
 
 
-REGISTRY_NAME = "TerraMas TDAS Media"
-MEDIA_NAME = "TDAS"
+PHYSICAL_BUS_PROTOCOLS = (
+    "USB", "Thunderbolt", "PCI-Express", "SATA", "Serial ATA", "FireWire", "SAS",
+    "USB 4", "Thunderbolt 3", "Thunderbolt 4",
+)
 VOLUMES = Path("/Volumes")
 DEVELOPMENT = VOLUMES / "Entwicklung"
 BACKEND = Path(__file__).resolve().parents[1] / "zfs-fskit-pool"
@@ -96,25 +98,21 @@ def external_disks(read):
 
 def approved_whole_disk(info, identifier):
     return (info.get("DeviceIdentifier") == identifier and info.get("WholeDisk") is True and
-            info.get("Internal") is False and info.get("OSInternalMedia") is False)
-
-
-def approved_media_name(info):
-    return (info.get("IORegistryEntryName") == REGISTRY_NAME and
-            info.get("MediaName") == MEDIA_NAME and info.get("BusProtocol") == "USB")
+            info.get("Internal") is False and info.get("OSInternalMedia") is False and
+            info.get("VirtualOrPhysical") == "Physical" and
+            info.get("BusProtocol") in PHYSICAL_BUS_PROTOCOLS)
 
 
 def show_inventory(read):
     count = 0
     for identifier in sorted(external_disks(read), key=lambda item: int(item[4:])):
         info = read("info", "-plist", identifier)
-        if (approved_whole_disk(info, identifier) and approved_media_name(info) and
-                info.get("SolidState") is True):
+        if approved_whole_disk(info, identifier):
             capacity = info.get("TotalSize")
             size = f"{capacity} bytes" if type(capacity) is int and capacity > 0 else "size unavailable"
-            print(f"{identifier}  {REGISTRY_NAME}  USB SSD  {size}")
+            print(f"{identifier}  {info['BusProtocol']}  {size}")
             count += 1
-    print(f"Matching external physical SSDs: {count}")
+    print(f"Matching external physical disks: {count}")
     return 0
 
 
@@ -203,12 +201,12 @@ class Inventory:
                 mount.resolve() == mount and self.is_mount(mount),
                 f"Select an existing, canonical mount point under {self.volumes_root}")
         info = self.info(str(mount))
-        result = self.from_uuid(uuid_text(info.get("VolumeUUID")), info)
+        result = self.from_uuid(uuid_text(info.get("VolumeUUID")), info, write=True)
         require(result is not None and result.mount == mount,
                 f"{mount} does not match the APFS volume in diskutil")
         return result
 
-    def from_uuid(self, volume_uuid, info=None):
+    def from_uuid(self, volume_uuid, info=None, *, write):
         found = self.find(volume_uuid)
         if found is None:
             return None
@@ -234,13 +232,12 @@ class Inventory:
                 "The APFS physical-store UUID changed")
         whole = self.info(parent)
         require(approved_whole_disk(whole, parent),
-                "The selected parent is not an external whole disk")
-        require(approved_media_name(whole),
-                f"Expected {REGISTRY_NAME!r} ({MEDIA_NAME!r}, USB); macOS reports "
-                f"{whole.get('IORegistryEntryName')!r} ({whole.get('MediaName')!r}, "
-                f"{whole.get('BusProtocol')!r})")
-        require(whole.get("SolidState") is True,
-                f"macOS did not identify {REGISTRY_NAME} as solid-state media")
+                f"{parent} requires an external physical whole disk with a supported bus protocol")
+        if write:
+            require(whole.get("WritableMedia") is True,
+                    f"{parent} requires writable media")
+            require(whole.get("SMARTStatus") in (None, "Not Supported", "Unknown", "Verified"),
+                    f"{parent} has a non-verified SMART status")
         mount = info.get("MountPoint")
         if not mount:
             return None
@@ -380,9 +377,9 @@ class Workspace:
         reference = Reference(volume.volume_uuid, volume.store_uuid, generation)
         return self.check_member(pool, slot, volume, reference, new=True)
 
-    def existing_member(self, pool, slot, text, missing=False):
+    def existing_member(self, pool, slot, text, *, write, missing=False):
         reference = Reference.parse(text)
-        volume = self.inventory.from_uuid(reference.volume_uuid)
+        volume = self.inventory.from_uuid(reference.volume_uuid, write=write and not missing)
         if volume is None and missing:
             return None
         require(volume is not None, f"Slot {slot} is unavailable. Attach its recorded APFS volume")
@@ -422,7 +419,7 @@ class Workspace:
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="operation", required=True)
-    commands.add_parser("inventory", help="list matching external physical SSDs")
+    commands.add_parser("inventory", help="list matching external physical disks")
     for operation in ("plan", "create", "status", "serve", "serve-ro", "snapshot",
                       "scrub", "replace", "recover"):
         command = commands.add_parser(operation)
@@ -497,7 +494,8 @@ def execute(args, workspace, run_backend):
         require(len({ref.volume_uuid for ref in parsed}) == 4 and
                 len({ref.store_uuid for ref in parsed}) == 4,
                 "The member references must describe four distinct volumes and stores")
-        members = [workspace.existing_member(pool, slot, reference,
+        write = operation not in ("status", "serve-ro")
+        members = [workspace.existing_member(pool, slot, reference, write=write,
                                              missing=operation == "recover" and slot == args.slot)
                    for slot, reference in enumerate(args.references, 1)]
         present = [member for member in members if member is not None]
