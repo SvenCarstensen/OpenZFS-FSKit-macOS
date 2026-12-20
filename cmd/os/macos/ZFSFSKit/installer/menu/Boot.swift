@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: CDDL-1.0
+import CryptoKit
 import Darwin
 import Foundation
+import OSLog
 
 // The app group has one service socket per user. Only one pool can own it.
 // The listener is started on demand. The boot job and Aqua fallback both
@@ -17,6 +19,8 @@ struct BootPlan: Sendable {
     static let menuAgent = agentDirectory.appendingPathComponent(label + ".menu.plist")
     static let launchctl = URL(fileURLWithPath: "/bin/launchctl")
     static var domain: String { "gui/\(getuid())" }
+    static let menuExecutable = "/Applications/ZFSFSKit.app/Contents/Helpers/OpenZFSMenu.app/Contents/MacOS/OpenZFSMenu"
+    private static let backgroundLog = Logger(subsystem: label, category: "background-launcher")
     let record: PoolRecord
     let early: Bool
 
@@ -51,6 +55,131 @@ struct BootPlan: Sendable {
     }
 
     var installed: Bool { Self.approvedArguments() == listenerArguments }
+
+    struct BackgroundJob {
+        let label: String
+        let domain: String
+        let plist: URL
+        let arguments: [String]
+        let data: Data
+
+        var target: String { domain + "/" + label }
+        var bootstrapArguments: [String] { ["bootstrap", domain, plist.path] }
+        var kickstartArguments: [String] { ["kickstart", target] }
+        var bootoutArguments: [String] { ["bootout", target] }
+
+        func matchesLoadedJob(_ output: Data) -> Bool {
+            // launchctl print has a display format. Refuse an unfamiliar
+            // result before sending a command to an existing service.
+            guard let program = arguments.first,
+                  let report = String(data: output, encoding: .utf8) else { return false }
+            let lines = report.split(separator: "\n")
+            guard lines.first == "\(target) = {",
+                  lines.contains("\tpath = \(plist.path)"),
+                  lines.contains("\ttype = LaunchAgent"),
+                  lines.contains("\tprogram = \(program)"),
+                  let start = lines.firstIndex(of: "\targuments = {"),
+                  let end = lines[(start + 1)...].firstIndex(of: "\t}") else { return false }
+            return lines[(start + 1)..<end].map(String.init) == arguments.map { "\t\t" + $0 }
+        }
+    }
+
+    func backgroundJob(menu: URL, home: String, directory: URL = Catalog.activityDir) throws -> BackgroundJob {
+        guard getuid() > 0, geteuid() == getuid(), (try? record.checked(record.pool)) != nil,
+              menu.isFileURL, menu.path == home + Self.menuExecutable,
+              !menu.path.contains(where: \.isNewline) else { throw PoolFailure("OpenZFS – background job") }
+        let digest = SHA256.hash(data: Data(listenerArguments.joined(separator: "\0").utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let label = Self.label + ".background." + digest
+        let arguments = [menu.path, "--boot-mount", "background", record.pool]
+        let properties: [String: Any] = [
+            "Label": label, "ProgramArguments": arguments, "LimitLoadToSessionType": "Background",
+            "RunAtLoad": true, "Umask": 0o077, "ExitTimeOut": 90
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0)
+        return BackgroundJob(label: label, domain: "user/\(getuid())",
+                             plist: directory.appendingPathComponent(label + ".plist"), arguments: arguments, data: data)
+    }
+
+    private func localBackgroundJob() throws -> BackgroundJob {
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+        guard let menu = Bundle.main.executableURL, menu.path == menu.resolvingSymlinksInPath().path,
+              FileManager.default.isExecutableFile(atPath: menu.path) else {
+            throw PoolFailure("OpenZFS – background executable")
+        }
+        return try backgroundJob(menu: menu, home: home)
+    }
+
+    private static func backgroundControl(_ arguments: [String], readOutput: Bool = false) -> Data? {
+        guard getuid() > 0, geteuid() == getuid() else { return nil }
+        let process = Process()
+        let pipe = readOutput ? Pipe() : nil
+        process.executableURL = launchctl
+        process.arguments = arguments
+        process.standardOutput = pipe.map { $0 as Any } ?? FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let output = pipe?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
+        return output
+    }
+
+    private func startBackground() throws {
+        let job = try localBackgroundJob()
+        let log = Self.backgroundLog
+        let deadline = ProcessInfo.processInfo.systemUptime + 20
+        var triedDomainBootstrap = false
+        log.notice("Starting the FSKit worker in the background user domain")
+        repeat {
+            guard installed else { throw PoolFailure("OpenZFS – approval changed") }
+            if Self.backgroundControl(["print", job.domain]) == nil {
+                // Ask launchd for just our own user domain without elevating.
+                if !triedDomainBootstrap {
+                    triedDomainBootstrap = true
+                    _ = Self.backgroundControl(["bootstrap", job.domain])
+                }
+            } else if let setup = try? lockSetup() {
+                defer { close(setup) }
+                guard installed else { throw PoolFailure("OpenZFS – approval changed") }
+                defer { _ = unlink(job.plist.path) }
+                if let loaded = Self.backgroundControl(["print", job.target], readOutput: true) {
+                    guard job.matchesLoadedJob(loaded) else {
+                        log.error("The loaded background job differs from the expected job")
+                        throw PoolFailure("OpenZFS – background job conflict")
+                    }
+                    if Self.backgroundControl(job.kickstartArguments) != nil {
+                        log.notice("Requested the existing background worker")
+                        return
+                    }
+                } else {
+                    do { try job.data.write(to: job.plist, options: .atomic) }
+                    catch { throw PoolFailure("OpenZFS – background job file") }
+                    if Self.backgroundControl(job.bootstrapArguments) != nil {
+                        log.notice("Registered the background worker")
+                        return
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: 1)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        log.error("The background user domain or worker did not become available")
+        throw PoolFailure("OpenZFS – background startup unavailable")
+    }
+
+    func stopBackground() throws {
+        let job = try localBackgroundJob()
+        if unlink(job.plist.path) != 0 && errno != ENOENT {
+            throw PoolFailure("OpenZFS – background job file")
+        }
+        guard let loaded = Self.backgroundControl(["print", job.target], readOutput: true),
+              job.matchesLoadedJob(loaded) else { return }
+        guard Self.backgroundControl(job.bootoutArguments) != nil ||
+              Self.backgroundControl(["print", job.target], readOutput: true) == nil else {
+            throw PoolFailure("OpenZFS – background job removal")
+        }
+    }
 
     private var marker: URL {
         Catalog.activityDir.appendingPathComponent(record.pool + ".connected")
@@ -90,10 +219,11 @@ struct BootPlan: Sendable {
 
     static func run(_ parameters: [String]) throws {
         guard getuid() > 0, geteuid() == getuid(), parameters.count == 2,
-              ["early", "login"].contains(parameters[0]), nameOK(parameters[1]) else {
+              ["early", "background", "login"].contains(parameters[0]), nameOK(parameters[1]) else {
             throw PoolFailure("OpenZFS – startup arguments")
         }
-        let early = parameters[0] == "early"
+        let mode = parameters[0]
+        let early = mode == "background"
         let name = parameters[1]
         let tools = Tools.installed
         try tools.verify()
@@ -101,6 +231,16 @@ struct BootPlan: Sendable {
         let record = try tools.record(name)
         let plan = BootPlan(record, early: early)
         guard plan.installed else { throw PoolFailure("OpenZFS – approval changed") }
+        if mode == "early" {
+            // When rechecking startup on a live volume, compare visibility
+            // without importing anything or delaying a cold start.
+            if let mounts = try? Mounted.all(), mounts.contains(where: { $0.pool == name }) {
+                let ready = moduleReady(tools)
+                backgroundLog.notice("Live check in system domain: FSKit ready=\(ready, privacy: .public)")
+            }
+            try plan.startBackground()
+            return
+        }
         let boot = try plan.sessionID()
         let lock = Catalog.activityDir.appendingPathComponent(name + ".lock")
         let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, 0o600)
@@ -108,16 +248,32 @@ struct BootPlan: Sendable {
         defer { close(fd) }
         let session = Session(tools: tools, record: record)
         let deadline = ProcessInfo.processInfo.systemUptime + (early ? 90 : 210)
+        let log = Logger(subsystem: label, category: early ? "background" : "login")
+        var waitingForModule = false
         // Wait for USB enumeration and for the other worker to release the lock.
         // Never retry an import or a write after a health or identity error.
         repeat {
             if let mounts = try? Mounted.all(), !mounts.isEmpty {
-                if let volume = mounts.first(where: { $0.pool == name }), !early {
-                    tools.refreshFinder(volume)
+                if let volume = mounts.first(where: { $0.pool == name }) {
+                    if early {
+                        let ready = moduleReady(tools)
+                        log.notice("Live check in background domain: FSKit ready=\(ready, privacy: .public)")
+                    } else {
+                        tools.refreshFinder(volume)
+                    }
                 }
                 return
             }
             if (try? Catalog.read(plan.marker, as: String.self)) == boot { return }
+            // Query this session before taking the import lock. A slow FSKit
+            // response must leave the login worker free to take over.
+            guard moduleReady(tools) else {
+                if !waitingForModule { log.notice("Waiting for the installed FSKit extension") }
+                waitingForModule = true
+                Thread.sleep(forTimeInterval: 2)
+                continue
+            }
+            waitingForModule = false
             if flock(fd, LOCK_EX | LOCK_NB) == 0 {
                 defer { _ = flock(fd, LOCK_UN) }
                 if (try? Catalog.read(plan.marker, as: String.self)) == boot { return }
@@ -126,6 +282,7 @@ struct BootPlan: Sendable {
                     if row.record != record || row.mismatch || scan.pending[name] != nil { break }
                     if eligible(row, record: record, pending: scan.pending[name]) {
                         guard plan.installed, try Mounted.all().isEmpty else { return }
+                        log.notice("FSKit extension and approved drives ready")
                         try session.note("mount", "running")
                         do {
                             try session.connect(background: plan)
@@ -145,6 +302,36 @@ struct BootPlan: Sendable {
         if flock(fd, LOCK_EX | LOCK_NB) == 0, (try? Mounted.all().isEmpty) == true {
             try? session.note("mount", "failed")
         }
+        if waitingForModule {
+            log.error("Startup timed out waiting for FSKit")
+        } else {
+            log.error("Startup stopped because the pool, drives or lock were unavailable")
+        }
         throw PoolFailure("OpenZFS – startup unavailable")
+    }
+}
+
+extension BootPlan {
+    // "list" queries FSClient in the calling session and has a ten-second
+    // timeout. Match both lines so another registered copy cannot satisfy
+    // the preflight for the signed host that Tools.verify() just checked.
+    static func moduleReady(_ listing: Data, identifier: String, extensionURL: URL) -> Bool {
+        guard let text = String(data: listing, encoding: .utf8), extensionURL.isFileURL else { return false }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        for (entry, location) in zip(lines, lines.dropFirst())
+            where entry.trimmingCharacters(in: .whitespaces) == "[ENABLED ] \(identifier)" {
+            guard let url = URL(string: location.trimmingCharacters(in: .whitespaces)),
+                  url.isFileURL, (url.host ?? "").isEmpty,
+                  url.query == nil, url.fragment == nil else { continue }
+            if url.path == extensionURL.path { return true }
+        }
+        return false
+    }
+
+    private static func moduleReady(_ tools: Tools) -> Bool {
+        guard let id = Bundle.main.bundleIdentifier, id.hasSuffix(".menu"),
+              let listing = try? capture(tools.activator, ["list"]) else { return false }
+        return moduleReady(listing, identifier: String(id.dropLast(5)) + ".fsext",
+                           extensionURL: tools.host.appendingPathComponent("Contents/Extensions/ZFSFSKit.appex"))
     }
 }

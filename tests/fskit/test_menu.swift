@@ -762,6 +762,92 @@ private func testBootJobs(_ record: PoolRecord) throws {
     }
 }
 
+private func testBootBackgroundJob(_ record: PoolRecord) throws {
+    let home = "/Users/Synthetic O'Reilly"
+    let executable = "/Applications/ZFSFSKit.app/Contents/Helpers/OpenZFSMenu.app/Contents/MacOS/OpenZFSMenu"
+    let menu = URL(fileURLWithPath: home + executable)
+    let directory = URL(fileURLWithPath: "/synthetic boot state", isDirectory: true)
+    let plan = BootPlan(record)
+    guard getuid() > 0, geteuid() == getuid() else {
+        try require((try? plan.backgroundJob(menu: menu, home: home, directory: directory)) == nil,
+                    "reject Background job generation as root or with an effective UID change")
+        return
+    }
+    let job = try plan.backgroundJob(menu: menu, home: home, directory: directory)
+    let arguments = [menu.path, "--boot-mount", "background", pool]
+    let domain = "user/\(getuid())"
+    try require(job.domain == domain && job.target == domain + "/" + job.label,
+                "target the approved user's background domain")
+    try require(job.label.range(of: #"\Aorg\.openzfsonosx\.fskit\.boot\.background\.[0-9a-f]{64}\z"#,
+                                options: .regularExpression) != nil,
+                "use a distinct Background job label derived from the approved identity")
+    try require(job.plist.deletingLastPathComponent().path == directory.path &&
+                job.plist.lastPathComponent == job.label + ".plist" && job.arguments == arguments,
+                "use the supplied private directory and literal worker arguments")
+    let object = try PropertyListSerialization.propertyList(from: job.data, format: nil)
+    let expected: [String: Any] = [
+        "Label": job.label,
+        "ProgramArguments": arguments,
+        "LimitLoadToSessionType": "Background",
+        "RunAtLoad": true,
+        "Umask": 0o077,
+        "ExitTimeOut": 90,
+    ]
+    try require((object as? NSDictionary)?.isEqual(to: expected) == true,
+                "run the one-shot Background worker at load with the expected permissions and timeout")
+    try require(job.bootstrapArguments == ["bootstrap", domain, job.plist.path] &&
+                job.kickstartArguments == ["kickstart", job.target] &&
+                job.bootoutArguments == ["bootout", job.target],
+                "bootstrap, kickstart and cleanup must stay in the same user domain")
+    let repeatedJob = try plan.backgroundJob(menu: menu, home: home, directory: directory)
+    try require(repeatedJob.label == job.label && repeatedJob.plist == job.plist,
+                "the same approved registration identifies the same one-shot job")
+    let differentRecords = [
+        PoolRecord(pool: pool, members: members, sizes: record.sizes, guid: "91"),
+        PoolRecord(pool: pool, members: Array(members.reversed()), sizes: record.sizes, guid: guid),
+    ]
+    for different in differentRecords {
+        let changed = try BootPlan(different).backgroundJob(menu: menu, home: home, directory: directory)
+        try require(changed.label != job.label && changed.plist != job.plist,
+                    "a changed pool identity must use a different job and plist")
+    }
+    try require((try? plan.backgroundJob(menu: menu, home: "/Users/other", directory: directory)) == nil,
+                "reject a Background executable outside the pinned installation")
+    let multilineHome = home + "\nOther"
+    let multilineMenu = URL(fileURLWithPath: multilineHome + executable)
+    try require((try? plan.backgroundJob(menu: multilineMenu, home: multilineHome, directory: directory)) == nil,
+                "reject newlines in the Background worker path")
+    let invalid = PoolRecord(pool: pool, members: members, sizes: record.sizes, guid: "0")
+    try require((try? BootPlan(invalid).backgroundJob(menu: menu, home: home, directory: directory)) == nil,
+                "reject a malformed registration when generating the Background job")
+
+    let printedJob = """
+        \(job.target) = {
+        \tpath = \(job.plist.path)
+        \ttype = LaunchAgent
+        \tstate = not running
+        \tprogram = \(menu.path)
+        \targuments = {
+        \(arguments.map { "\t\t" + $0 }.joined(separator: "\n"))
+        \t}
+        }
+        """
+    try require(job.matchesLoadedJob(Data(printedJob.utf8)),
+                "recognize an already loaded worker with the expected domain, source and exact arguments")
+    let mismatched: [(String, String)] = [
+        ("Aqua domain", printedJob.replacingOccurrences(of: job.target, with: "gui/\(getuid())/\(job.label)")),
+        ("other job source", printedJob.replacingOccurrences(of: job.plist.path, with: "/elsewhere.plist")),
+        ("daemon type", printedJob.replacingOccurrences(of: "type = LaunchAgent", with: "type = LaunchDaemon")),
+        ("other executable", printedJob.replacingOccurrences(of: "program = \(menu.path)", with: "program = /usr/bin/true")),
+        ("login arguments", printedJob.replacingOccurrences(of: "\t\tbackground", with: "\t\tlogin")),
+        ("extra arguments", printedJob.replacingOccurrences(of: "\t\t\(pool)", with: "\t\t\(pool)\n\t\textra")),
+    ]
+    for (description, output) in mismatched {
+        try require(!job.matchesLoadedJob(Data(output.utf8)),
+                    "reject a loaded job with \(description)")
+    }
+}
+
 private func testBootEligibility(_ record: PoolRecord) throws {
     let devices = Dictionary(uniqueKeysWithValues: members.enumerated().map { ($0.element, "disk\($0.offset + 10)s1") })
     let different = PoolRecord(pool: pool, members: members, sizes: record.sizes, guid: "91")
@@ -814,7 +900,8 @@ private func testBootEligibility(_ record: PoolRecord) throws {
                     "boot must reject \(description)")
     }
 
-    for arguments in [[], ["early"], ["early", pool, "extra"], ["other", pool], ["login", "bad/pool"]] {
+    for arguments in [[], ["early"], ["early", pool, "extra"], ["other", pool], ["login", "bad/pool"],
+                      ["background"], ["background", pool, "extra"], ["background", "bad/pool"]] {
         do {
             try BootPlan.run(arguments)
             throw TestFailure(message: "accepted invalid startup arguments")
@@ -822,6 +909,46 @@ private func testBootEligibility(_ record: PoolRecord) throws {
             try require(error.localizedDescription == "OpenZFS – startup arguments",
                         "invalid arguments must be rejected before attempting startup")
         }
+    }
+}
+
+private func testBootModuleReadiness() throws {
+    let identifier = "test.id.fsext"
+    let extensionURL = URL(fileURLWithPath: "/test app/Contents/Extensions/ZFSFSKit.appex", isDirectory: true)
+    let local = "file:///test%20app/Contents/Extensions/ZFSFSKit.appex/"
+    let elsewhere = "file:///other/Contents/Extensions/ZFSFSKit.appex/"
+
+    func entry(_ id: String, _ url: String, state: String = "ENABLED ") -> String {
+        "  [\(state)] \(id)\n        \(url)\n"
+    }
+
+    func listing(_ entries: String...) -> Data {
+        Data(("Installed FSKit modules (\(entries.count)):\n" + entries.joined()).utf8)
+    }
+
+    func ready(_ listing: Data) -> Bool {
+        BootPlan.moduleReady(listing, identifier: identifier, extensionURL: extensionURL)
+    }
+
+    try require(ready(listing(entry(identifier, local))),
+                "accept the enabled extension at its local bundle URL with spaces")
+    try require(ready(listing(entry("other.id.fsext", elsewhere, state: "DISABLED"), entry(identifier, local))),
+                "find the enabled extension among other registered modules")
+    let unavailable: [(String, Data)] = [
+        ("empty response", Data()),
+        ("invalid UTF-8", Data([0xff])),
+        ("no installed modules", Data("No FSKit modules found.\n".utf8)),
+        ("disabled extension", listing(entry(identifier, local, state: "DISABLED"))),
+        ("different identifier", listing(entry("other.id.fsext", local))),
+        ("identifier prefix", listing(entry(identifier + ".copy", local))),
+        ("different installed copy", listing(entry(identifier, elsewhere))),
+        ("remote file URL", listing(entry(identifier, "file://example.invalid/test%20app/Contents/Extensions/ZFSFSKit.appex/"))),
+        ("HTTPS URL", listing(entry(identifier, "https://example.invalid/test%20app/Contents/Extensions/ZFSFSKit.appex/"))),
+        ("identifier and bundle URL in separate entries", listing(entry(identifier, elsewhere), entry("other.id.fsext", local))),
+        ("enabled and disabled copies", listing(entry(identifier, elsewhere), entry(identifier, local, state: "DISABLED"))),
+    ]
+    for (description, data) in unavailable {
+        try require(!ready(data), "startup should reject \(description) when checking FSKit readiness")
     }
 }
 
@@ -984,7 +1111,9 @@ struct MenuTests {
         try testRenameOffer(record)
         try testHostAction()
         try testBootJobs(record)
+        try testBootBackgroundJob(record)
         try testBootEligibility(record)
+        try testBootModuleReadiness()
         try testBootMarkerFile()
         try testRequests()
         print("FSKit menu state and request tests passed.")

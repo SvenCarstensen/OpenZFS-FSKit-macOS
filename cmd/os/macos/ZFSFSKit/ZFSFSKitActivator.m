@@ -5,6 +5,7 @@
 #import <FSKit/FSKit.h>
 #import <Security/SecTask.h>
 #include <errno.h>
+#include <os/log.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -562,6 +563,41 @@ refresh_finder_cli(const char *pool_name, const char *path)
 	return (0);
 }
 
+static const char *
+startup_mount_error_domain(NSError *error)
+{
+	NSString *domain = error.domain;
+	if ([domain isEqualToString:FSKitErrorDomain])
+		return ("FSKitErrorDomain");
+	if ([domain isEqualToString:NSPOSIXErrorDomain])
+		return ("NSPOSIXErrorDomain");
+	if ([domain isEqualToString:NSCocoaErrorDomain])
+		return ("NSCocoaErrorDomain");
+	if ([domain isEqualToString:NSMachErrorDomain])
+		return ("NSMachErrorDomain");
+	if ([domain isEqualToString:NSOSStatusErrorDomain])
+		return ("NSOSStatusErrorDomain");
+	if ([domain isEqualToString:NSURLErrorDomain])
+		return ("NSURLErrorDomain");
+	return ("other");
+}
+
+static void
+log_startup_mount_error(os_log_t log, NSError *error)
+{
+	id underlying = error.userInfo[NSUnderlyingErrorKey];
+	if ([underlying isKindOfClass:NSError.class]) {
+		NSError *cause = underlying;
+		os_log_error(log, "FSKit mount failed domain=%{public}s code=%{public}ld "
+		    "underlying_domain=%{public}s underlying_code=%{public}ld",
+		    startup_mount_error_domain(error), (long)error.code,
+		    startup_mount_error_domain(cause), (long)cause.code);
+	} else {
+		os_log_error(log, "FSKit mount failed domain=%{public}s code=%{public}ld",
+		    startup_mount_error_domain(error), (long)error.code);
+	}
+}
+
 static int
 mount_cli(const char *address, BOOL readOnly, BOOL startup)
 {
@@ -586,6 +622,8 @@ mount_cli(const char *address, BOOL readOnly, BOOL startup)
 		return (1);
 	}
 	__block int status = -1;
+	os_log_t startupLog = startup ?
+	    os_log_create("org.openzfsonosx.fskit.boot", "activator") : NULL;
 	return (wait_for_cli(^{
 		/* A pre-login client may not have a usable FSKit bootstrap
 		 * context yet. Leave the login agent a chance to take over.
@@ -593,14 +631,21 @@ mount_cli(const char *address, BOOL readOnly, BOOL startup)
 		if (startup) {
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC),
 			    dispatch_get_main_queue(), ^{
-				if (status == -1)
+				if (status == -1) {
+					os_log_error(startupLog, "FSKit mount timed out code=%{public}d",
+					    ETIMEDOUT);
 					status = ETIMEDOUT;
+				}
 			});
 		}
 		request_mount(client, url, readOnly, ^(NSURL *path, NSError *error) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				if (startup) {
 					if (error || !path.isFileURL) {
+						if (error)
+							log_startup_mount_error(startupLog, error);
+						else
+							os_log_error(startupLog, "FSKit mount returned no file URL");
 						status = 1;
 						return;
 					}

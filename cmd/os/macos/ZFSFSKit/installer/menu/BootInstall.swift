@@ -25,7 +25,7 @@ extension BootPlan {
     func jobs(menu: URL, user: String, home: String) throws -> Jobs {
         guard getuid() > 0, geteuid() == getuid(), (try? record.checked(record.pool)) != nil,
               user.range(of: #"\A[a-zA-Z_][a-zA-Z0-9._-]*\z"#, options: .regularExpression) != nil,
-              user != "root", menu.path == home + "/Applications/ZFSFSKit.app/Contents/Helpers/OpenZFSMenu.app/Contents/MacOS/OpenZFSMenu"
+              user != "root", menu.path == home + Self.menuExecutable
         else { throw PoolFailure("OpenZFS – user") }
 
         func plist(_ suffix: String, _ args: [String], _ properties: [String:Any]) throws -> Data {
@@ -134,7 +134,7 @@ extension BootPlan {
         }
     }
 
-    private func lockSetup() throws -> Int32 {
+    func lockSetup() throws -> Int32 {
         try Catalog.prepare()
         let url = Catalog.activityDir.appendingPathComponent(".startup.lock")
         let fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, 0o600)
@@ -210,9 +210,11 @@ extension BootPlan {
             /bin/rm -f \(Self.startup) \(Self.listener)
             /bin/rm -rf \(Self.root)
             """)
+        let backgroundCleanup = Result { try stopBackground() }
         _ = try? capture(Self.launchctl, ["bootout", Self.domain + "/" + Self.label + ".login"])
         for url in [Self.loginAgent, Self.menuAgent] where unlink(url.path) != 0 && errno != ENOENT {
             throw PoolFailure("LaunchAgents")
         }
+        try backgroundCleanup.get()
     }
 }

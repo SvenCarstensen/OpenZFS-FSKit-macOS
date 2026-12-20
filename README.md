@@ -32,8 +32,10 @@ failure even when the pool has redundant drives.
    set up or resume the background connection. Finder lists the volume
    under **Locations**.
    One administrator approval authorizes that pool and its specific drives.
-   The background session runs without an open Terminal window. It attempts
-   to mount during startup and retries at login if needed.
+   A launch daemon starts the pool worker in the account's background
+   session. It can attempt a mount before the graphical login once macOS
+   has unlocked the startup disk and made FSKit and all drives available.
+   A login agent takes over if needed. No Terminal window is required.
 5. Check **Details and drives…** for capacity, health and individual members.
    A red dot on the menu icon flags problems. Eject in Finder and wait for
    export before disconnecting any drive. A manual eject is respected until

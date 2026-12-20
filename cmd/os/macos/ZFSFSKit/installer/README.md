@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (build 2421) runs on Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (build 2422) runs on Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -26,11 +26,21 @@ backups and use disposable data for testing.
 The last installer page can configure one registered pool per Mac for automatic
 startup. You can also enable the feature later from the pool menu. An administrator
 authorizes a system helper for the selected user, pool name, GUID and partition
-UUIDs. The pool service runs under the user account. A launch daemon tries to mount
-early and a login agent retries if needed. FSKit and the drives must be available.
-The automatic session needs no Terminal. A deliberate eject lasts until the next
-restart or an explicit mount. Keep Terminal open when a manual session or
-maintenance operation uses it.
+UUIDs. The pool service runs under the user account. A system launch daemon
+starts a worker in that account’s Background session, which can run before
+the graphical login. The worker checks that FSKit can see the enabled extension
+from the installed app and that all approved drives are available before import.
+If the early mount is unavailable, the login agent tries at sign-in. A shared
+lock prevents simultaneous imports. The automatic session needs no Terminal.
+
+With FileVault enabled, unlock the startup disk first. The first password
+prompt can also sign you in, so the volume may appear during sign-in. To check
+the sequence after a restart, run
+`log show --last boot --predicate 'subsystem == "org.openzfsonosx.fskit.boot"'`
+in Terminal. Check the mount confirmation and the session that produced it.
+
+A deliberate eject lasts until the next restart or an explicit mount. Keep
+Terminal open when a manual session or maintenance operation uses it.
 
 **Details and drives…** shows live status and capacity. A red dot signals that a
 check is needed. The menu also supports scrub, root dataset snapshots, renaming,

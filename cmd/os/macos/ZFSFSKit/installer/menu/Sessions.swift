@@ -2,6 +2,7 @@
 import AppKit
 import Darwin
 import Foundation
+import OSLog
 import Security
 
 struct Tools: Sendable {
@@ -210,11 +211,36 @@ struct Session {
         }
     }
 
+    private static func serviceErrno(in output: String) -> Int32? {
+        guard let line = output.split(separator: "\n").last(where: { $0.hasPrefix("disk pool: ") }),
+              line.hasSuffix(")"), let start = line.lastIndex(of: "(") else { return nil }
+        let digits = line[line.index(after: start)..<line.index(before: line.endIndex)]
+        guard let code = Int32(digits), code > 0, code <= ELAST, String(code) == digits else { return nil }
+        return code
+    }
+
+    private static func guiDomainAvailable() -> Bool? {
+        let query = Process()
+        query.executableURL = BootPlan.launchctl
+        query.arguments = ["print", BootPlan.domain]
+        query.standardInput = FileHandle.nullDevice
+        query.standardOutput = FileHandle.nullDevice
+        query.standardError = FileHandle.nullDevice
+        do {
+            try query.run()
+            query.waitUntilExit()
+            guard query.terminationReason == .exit else { return nil }
+            return query.terminationStatus == 0
+        } catch { return nil }
+    }
+
     func connect(background: BootPlan? = nil) throws {
+        let bootLog = background.map { _ in Logger(subsystem: "org.openzfsonosx.fskit.boot", category: "session") }
         try checkAbsent()
         let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
         let report: Data
         if let background {
+            bootLog?.notice("Boot session checking pool status early=\(background.early, privacy: .public)")
             guard background.record == record, background.installed else { throw PoolFailure("OpenZFS – configuration") }
             report = try capture(BootPlan.broker, background.command("status"))
         } else {
@@ -251,19 +277,31 @@ struct Session {
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
         service.standardError = output
-        try service.run()
+        bootLog?.notice("Launching pool service")
+        do {
+            try service.run()
+        } catch {
+            bootLog?.error("Could not launch pool service")
+            throw error
+        }
         signal(SIGHUP, SIG_IGN)
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
+        bootLog?.notice("Pool service started")
+        var serving = false
         var problem: Error?
         do {
             let deadline = ProcessInfo.processInfo.systemUptime + 120
             while !recent().split(separator:"\n").contains("Serving zfs://localhost/\(pool)") {
-                guard service.isRunning, ProcessInfo.processInfo.systemUptime < deadline else {
+                let running = service.isRunning
+                guard running, ProcessInfo.processInfo.systemUptime < deadline else {
+                    if running { bootLog?.error("Timed out waiting for pool service to report Serving") }
                     throw PoolFailure("OpenZFS: " + recent())
                 }
                 Thread.sleep(forTimeInterval: 0.25)
             }
+            serving = true
+            bootLog?.notice("Pool service reported Serving")
             var context = recent()
             if !context.contains("FSKIT_HEALTH \(pool) \(record.guid) ONLINE") {
                 for _ in 0..<50 {
@@ -272,23 +310,35 @@ struct Session {
                     if Activity.parseHealth(context, record: record) == "ONLINE" { break }
                 }
             }
-            guard Activity.parseHealth(context, record: record) == "ONLINE" else { throw PoolFailure(context) }
+            guard Activity.parseHealth(context, record: record) == "ONLINE" else {
+                bootLog?.error("Pool service did not report ONLINE")
+                throw PoolFailure(context)
+            }
+            bootLog?.notice("Pool service reported ONLINE")
             try checkAbsent()
             let path: String
             do {
                 let mode = background == nil ? "mount" : "mount-startup"
+                bootLog?.notice("Requesting FSKit mount")
                 let data = try capture(tools.activator, [mode,"zfs://localhost/\(pool)"])
                 path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
             } catch {
+                bootLog?.error("FSKit mount command failed")
                 // A late FSKit completion may already have published the volume.
                 let current = try Mounted.all()
                 guard background != nil, current.count == 1, current[0].pool == pool else { throw error }
                 path = current[0].path
             }
             guard let volume = try Mounted.all().first(where: { $0.pool == pool && $0.path == path }) else {
+                bootLog?.error("FSKit mount verification failed")
                 throw PoolFailure("FSKit mount verification")
             }
             if let background {
+                if let available = Self.guiDomainAvailable() {
+                    bootLog?.notice("FSKit mount verified gui_domain_available=\(available, privacy: .public)")
+                } else {
+                    bootLog?.notice("FSKit mount verified gui_domain_available=unknown")
+                }
                 // A failed preference write must not interrupt a mounted volume.
                 try? background.rememberMount()
             } else {
@@ -340,13 +390,37 @@ struct Session {
                 Thread.sleep(forTimeInterval: 1)
             }
         }
-        guard service.isRunning else { throw PoolFailure("OpenZFS: " + recent()) }
+        guard service.isRunning else {
+            let context = recent()
+            if let bootLog {
+                let status = service.terminationStatus
+                let signaled = service.terminationReason == .uncaughtSignal
+                bootLog.error("""
+                    Pool service exited status=\(status, privacy: .public) \
+                    signaled=\(signaled, privacy: .public) reported_serving=\(serving, privacy: .public)
+                    """)
+                if let code = Self.serviceErrno(in: context) {
+                    bootLog.error("Pool service reported errno=\(code, privacy: .public)")
+                }
+            }
+            throw PoolFailure("OpenZFS: " + context)
+        }
         try? note("export", "running")
+        if problem != nil { bootLog?.notice("Exporting pool after mount workflow failure") }
         service.terminate()
         service.waitUntilExit()
         guard service.terminationReason == .exit, service.terminationStatus == 0 else {
-            throw PoolFailure("Export: " + recent())
+            let context = recent()
+            if let bootLog {
+                let signaled = service.terminationReason == .uncaughtSignal
+                bootLog.error("Pool export failed status=\(service.terminationStatus, privacy: .public) signaled=\(signaled, privacy: .public)")
+                if let code = Self.serviceErrno(in: context) {
+                    bootLog.error("Pool service reported errno=\(code, privacy: .public)")
+                }
+            }
+            throw PoolFailure("Export: " + context)
         }
+        bootLog?.notice("Pool export completed")
         if let problem { throw problem }
         // Never ask about a rename while requests are in flight. A local
         // display label is only a suggestion after clean export.
