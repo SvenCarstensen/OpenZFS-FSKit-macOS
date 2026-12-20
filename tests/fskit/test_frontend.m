@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: CDDL-1.0
 
+#define FSKIT_NO_POSIX_WRAPPER
 #import "ZFSVolume.h"
+#import "VolumeLabel.h"
 #include <assert.h>
 #include <errno.h>
 #include <string.h>
@@ -381,6 +383,25 @@ test_operations(FSTaskOptions *options)
 	ZFSVolume *block = [[ZFSVolume alloc] initWithPoolName:@"Block" poolGUID:43];
 	FSItem *root = activate(volume, options);
 	FSItem *foreign = activate(block, options);
+	assert(![volume isVolumeRenameInhibited] && [block isVolumeRenameInhibited]);
+	FSFileName *display = [FSFileName nameWithString:@"Urlaub 2026"];
+	__block unsigned labels = 0;
+	[volume setVolumeName:display replyHandler:^(FSFileName *result, NSError *error) {
+		assert(!error && [result.data isEqual:display.data]);
+		labels++;
+	}];
+	[volume setVolumeName:[FSFileName nameWithString:@"../invalid"]
+	    replyHandler:^(FSFileName *result, NSError *error) {
+		assert(result == nil && error.code == EINVAL);
+		labels++;
+	}];
+	[block setVolumeName:display replyHandler:^(FSFileName *result, NSError *error) {
+		assert(result == nil && error.code == EROFS);
+		labels++;
+	}];
+	assert(labels == 3 && zfs_volume_label(@"Other", fixture_guid) == nil);
+	assert([zfs_volume_label(@"Fixture", fixture_guid)[@"name"] isEqual:@"Urlaub 2026"]);
+	assert(unlink(zfs_volume_label_url(fixture_guid).fileSystemRepresentation) == 0);
 	FSItemGetAttributesRequest *get = [[FSItemGetAttributesRequest alloc] init];
 	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
 	FSFileName *name = [FSFileName nameWithString:@"sample"];
@@ -611,6 +632,8 @@ int
 main(void)
 {
 	@autoreleasepool {
+		char dir[] = "/private/tmp/fskit-test-label-XXXXXXXX";
+		assert(mkdtemp(dir) && setenv("ZFS_FSKIT_TEST_LABELS", dir, 1) == 0);
 		FixtureOptions *options = [[FixtureOptions alloc] init];
 		options.taskOptions = @[@"-o", @"ro,nosuid"];
 		assert(ZFSReadOnlyMountRequested((FSTaskOptions *)options));
@@ -618,6 +641,7 @@ main(void)
 		test_url((FSTaskOptions *)options);
 		options.taskOptions = @[];
 		test_operations((FSTaskOptions *)options);
+		assert(rmdir(dir) == 0);
 		test_links((FSTaskOptions *)options);
 		test_disconnect((FSTaskOptions *)options);
 		puts("FSKit frontend callbacks passed");

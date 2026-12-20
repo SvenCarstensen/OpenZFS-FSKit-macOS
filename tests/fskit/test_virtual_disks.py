@@ -245,6 +245,8 @@ class VirtualDiskTests(unittest.TestCase):
                 self.assertEqual(self.attached(image), image.devices)
                 refs.append(image.partition_uuid)
                 fds.append(fd)
+            refs.extend(["."] * (4 - len(refs)))
+            fds.extend([-1] * (4 - len(fds)))
             args = [ROOT / "zfs-fskit-pool", "--virtual-fds", "serve-checked",
                     self.pool, *refs, *map(str, fds), str(guid)]
             yield args, tuple(fd for fd in fds if fd >= 0)
@@ -309,6 +311,60 @@ class VirtualDiskTests(unittest.TestCase):
             self.assertIn(f"returned {errno.EROFS} (", denied)
             denied = self.remote("remove", expected=1)
             self.assertIn(f"returned {errno.EROFS} (", denied)
+
+    def test_layouts(self):
+        for index, (layout, width) in enumerate((
+                ("mirror", 2), ("raidz2", 3), ("raidz3", 4), ("raidz1", 2),
+                ("mirror", 4), ("raidz2", 4), ("raidz1", 3), ("mirror", 3), ("raidz1", 4))):
+            with self.subTest(layout=layout, width=width):
+                print(f"Testing {layout} on {width} synthetic members", flush=True)
+                self.images = [self.new_fixture(f"layout-{index}-{slot}.img") for slot in range(width)]
+                for image in self.images:
+                    self.attach(image)
+                try:
+                    refs = [image.partition_uuid for image in self.images] + ["."] * (4 - width)
+                    if width < 4:
+                        invalid = ["create-raidz2", "create-raidz3"][width - 2]
+                        intact = [digest(image.path) for image in self.images]
+                        self.broker(invalid, flags=("--confirm-destroy",), refs=refs, expected=2)
+                        self.assertEqual(intact, [digest(image.path) for image in self.images])
+                    self.broker("create-" + layout, flags=("--confirm-destroy",), refs=refs)
+                    result = self.broker("status", refs=refs)
+                    header = re.search(rf"^{self.pool} guid=([1-9][0-9]*) {layout.upper()}$", result, re.M)
+                    self.assertIsNotNone(header, diagnostics(result))
+                    self.assertEqual(result.count("disk /dev/rdisk"), width)
+                    self.assertIn("root  ONLINE read=0 write=0 checksum=0", result)
+                    guid = int(header[1])
+                    with self.checked_service(guid) as (args, fds), self.serving(args, fds):
+                        self.remote("write")
+                        self.remote("verify")
+                    self.broker("scrub", refs=refs)
+                    self.assertIn("errors=0", self.broker("status", refs=refs))
+                finally:
+                    for image in reversed(self.images):
+                        self.detach(image)
+
+    def test_offline_rename(self):
+        for image in self.images:
+            self.attach(image)
+        self.broker("create", flags=("--confirm-destroy",))
+        guid = self.assert_status()
+        with self.checked_service(guid) as (args, fds), self.serving(args, fds):
+            self.remote("write")
+        self.broker("snapshot", "before-rename")
+        name = "renamed_" + uuid4().hex
+        flags = ("--confirm-rename",)
+        before = self.hashes()
+        self.broker("rename", guid, name, expected=2)
+        self.broker("rename", 1 if guid != 1 else 2, name, expected=1, flags=flags)
+        self.assertEqual(self.hashes(), before, "Refused rename modified a device")
+        result = self.broker("rename", guid, name, flags=flags)
+        self.assertIn(f"Renamed {self.pool} to {name}", result)
+        self.broker("status", expected=1)
+        self.pool = name
+        self.assertEqual(self.assert_status(), guid)
+        with self.checked_service(guid) as (args, fds), self.serving(args, fds):
+            self.remote("verify")
 
     def test_virtual_disk_lifecycle(self):
         for image in self.images:

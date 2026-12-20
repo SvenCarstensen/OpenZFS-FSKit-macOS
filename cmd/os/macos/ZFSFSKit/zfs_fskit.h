@@ -88,6 +88,18 @@ typedef struct zfs_fskit_disk {
 	uint64_t guid;
 } zfs_fskit_disk_t;
 
+typedef struct zfs_fskit_disk_topology {
+	size_t count;
+	uint64_t parity;	/* Zero for a mirror, one to three for RAIDZ. */
+} zfs_fskit_disk_topology_t;
+
+static inline bool
+zfs_fskit_disk_topology_valid(zfs_fskit_disk_topology_t topology)
+{
+	return (topology.count >= 2 && topology.count <= ZFS_FSKIT_DISK_VDEVS &&
+	    topology.parity <= 3 && topology.parity < topology.count);
+}
+
 /* Compare an open raw partition descriptor with its current device node. */
 int zfs_fskit_disk_identity(const char *_Nonnull path, int fd,
     dev_t *_Nonnull device);
@@ -96,14 +108,15 @@ int zfs_fskit_disk_identity(const char *_Nonnull path, int fd,
  * uses the sentinel path and fd -1 at the corresponding leaf index.
  */
 int zfs_fskit_check_disk_pool(const char *_Nonnull pool, uint64_t guid,
-    uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks,
-    uint64_t missing_guid);
+    uint64_t top_guid, zfs_fskit_disk_topology_t topology,
+    const zfs_fskit_disk_t *_Nonnull disks, uint64_t missing_guid);
 int zfs_fskit_check_disk_rebuild(const char *_Nonnull pool, uint64_t guid,
-    uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks,
-    uint64_t missing_guid);
-/* Registers the four pinned writable members. Disable before export. */
+    uint64_t top_guid, zfs_fskit_disk_topology_t topology,
+    const zfs_fskit_disk_t *_Nonnull disks, uint64_t missing_guid);
+/* Registers the pinned writable members. Disable before export. */
 int zfs_fskit_enable_disk_writes(const char *_Nonnull pool, uint64_t guid,
-    uint64_t top_guid, const zfs_fskit_disk_t *_Nonnull disks);
+    uint64_t top_guid, zfs_fskit_disk_topology_t topology,
+    const zfs_fskit_disk_t *_Nonnull disks);
 
 /* ------------------------------------------------------------------ */
 /* Pool probe / import / export */

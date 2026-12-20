@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: CDDL-1.0
 /*
- * Foreground, unprivileged service for a single four-member RAIDZ1 pool.
+ * Foreground, unprivileged service for a single mirror or RAIDZ pool.
  * Management is deliberately offline. The mount socket cannot import,
- * replace, export, run arbitrary ioctls or choose host-side paths.
+ * rename, replace, export, run arbitrary ioctls or choose host-side paths.
  */
 #define FSKIT_NO_POSIX_WRAPPER
 #include <sys/zfs_context.h>
@@ -542,18 +542,20 @@ show_vdev(nvlist_t *node, int level)
 
 static int
 run(const char *op, const char *pool, const char *const *paths, char **extra,
-    uint64_t bytes, uint64_t expected_guid)
+    uint64_t bytes, uint64_t expected_guid, const char *create_layout)
 {
 	int err;
 	uint64_t guid;
 	if (pool_namecheck(pool, NULL, NULL))
 		return (EINVAL);
-	if (expected_guid != 0) {
+	if (create_layout) {
+		err = fskit_pool_create_disks_layout(pool, paths, disk_fds,
+		    create_layout);
+	} else if (expected_guid != 0) {
 		err = fskit_pool_open_disks_checked(pool, paths, disk_fds,
 		    expected_guid);
 	} else if (disk_fds) {
-		err = fskit_pool_open_disks(pool, paths, disk_fds,
-		    !strcmp(op, "create"), read_only);
+		err = fskit_pool_open_disks(pool, paths, disk_fds, 0, read_only);
 	} else if (!strcmp(op, "recover")) {
 		const char *survivors[FSKIT_POOL_VDEVS];
 		int missing = 0;
@@ -608,8 +610,12 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 		if (!err)
 			err = nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE,
 			    &root);
+		const char *layout = disk_fds ? fskit_pool_disk_layout() : "RAIDZ1";
+		if (!err && !layout)
+			err = EINVAL;
 		if (!err) {
-			printf("%s guid=%llu RAIDZ1\n", pool, (unsigned long long)guid);
+			printf("%s guid=%llu %s\n", pool,
+			    (unsigned long long)guid, layout);
 			err = show_vdev(root, 0);
 		}
 		uint64_t avail, used, free_objs, used_objs;
@@ -650,15 +656,19 @@ disk_request(int argc, char **argv)
 	bool serve_readonly = strcmp(op, "serve-ro") == 0;
 	bool serve_checked = strcmp(op, "serve-checked") == 0;
 	bool serving = strcmp(op, "serve") == 0 || serve_readonly || serve_checked;
-	bool create = strcmp(op, "create-confirmed") == 0;
+	const fskit_disk_create_t *create = fskit_disk_create_request(op, true);
 	bool snapshot = strcmp(op, "snapshot") == 0;
 	bool rebuild = strcmp(op, "rebuild-confirmed") == 0;
 	bool plan = strcmp(op, "plan-rebuild") == 0;
 	bool destroy = strcmp(op, "destroy-confirmed") == 0;
-	int extras = rebuild || plan ? 4 : snapshot || destroy || serve_checked;
-	if (argc != 12 + extras ||
+	bool rename = strcmp(op, "rename-confirmed") == 0;
+	int extras = rebuild || plan ? 4 : rename ? 2 :
+	    snapshot || destroy || serve_checked;
+	int members = fskit_disk_member_count(argv + 4);
+	if (argc != 12 + extras || !members ||
+	    (create && members < create->minimum_members) ||
 	    (!serving && !create && !snapshot && !rebuild && !plan &&
-	    !destroy && strcmp(op, "status") && strcmp(op, "scrub")) ||
+	    !destroy && !rename && strcmp(op, "status") && strcmp(op, "scrub")) ||
 	    pool_namecheck(argv[3], NULL, NULL))
 		return (EINVAL);
 	read_only = plan || strcmp(op, "status") == 0 || serve_readonly;
@@ -669,6 +679,8 @@ disk_request(int argc, char **argv)
 		err = fskit_disk_parse_rebuild(argv[3], argv + 12, &replacement);
 		if (err)
 			return (err);
+		if (replacement.target >= (unsigned int)members)
+			return (EINVAL);
 		absent = replacement.old_uuid;
 	}
 	uint64_t expected_guid = 0;
@@ -677,14 +689,22 @@ disk_request(int argc, char **argv)
 		if (err)
 			return (err);
 	}
-	if ((rebuild || destroy) && (err = fskit_disk_protect_write()) != 0)
+	if (rename) {
+		err = fskit_disk_parse_rename(argv[3], argv[12], argv[13],
+		    &expected_guid);
+		if (err)
+			return (err);
+	}
+	if ((rebuild || destroy || rename) &&
+	    (err = fskit_disk_protect_write()) != 0)
 		return (err);
 	fskit_disk_t set[FSKIT_DISKS], again[FSKIT_DISKS];
 	int fds[FSKIT_DISKS];
 	const char *paths[FSKIT_DISKS];
 	for (int i = 0; i < FSKIT_DISKS; i++) {
-		if (!strcmp(argv[i + 4], "-")) {
-			if (!read_only || absent || strcmp(argv[i + 8], "-1"))
+		if (i >= members || !strcmp(argv[i + 4], "-")) {
+			if ((i < members && (!read_only || absent)) ||
+			    strcmp(argv[i + 8], "-1"))
 				return (EINVAL);
 			fds[i] = -1;
 			continue;
@@ -710,7 +730,8 @@ disk_request(int argc, char **argv)
 			return (err);
 		if (fds[i] >= 0 && fcntl(fds[i], F_SETFD, FD_CLOEXEC))
 			return (errno);
-		paths[i] = set[i].omitted ? NULL : set[i].path;
+		paths[i] = set[i].unused ? "." :
+		    set[i].omitted ? NULL : set[i].path;
 	}
 	if (serving) {
 		struct sigaction sa = { .sa_handler = terminate_service };
@@ -739,6 +760,9 @@ disk_request(int argc, char **argv)
 		if (destroy) {
 			err = fskit_pool_destroy_disks(argv[3], paths, fds,
 			    expected_guid);
+		} else if (rename) {
+			err = fskit_pool_rename_disks(argv[3], paths, fds,
+			    expected_guid, argv[13]);
 		} else if (rebuild) {
 			err = fskit_pool_rebuild_disks(argv[3], paths, fds,
 			    replacement.target, replacement.expected_guid,
@@ -749,8 +773,8 @@ disk_request(int argc, char **argv)
 			    replacement.minimum_bytes);
 		} else {
 			disk_fds = fds;
-			err = run(create ? "create" : serving ? "serve" : op,
-			    argv[3], paths, argv + 12, 0, expected_guid);
+			err = run(serving ? "serve" : op, argv[3], paths, argv + 12,
+			    0, expected_guid, create ? create->layout : NULL);
 			disk_fds = NULL;
 		}
 		fskit_pool_fini();
@@ -767,6 +791,8 @@ disk_request(int argc, char **argv)
 		    replacement.target + 1);
 	if (!err && destroy)
 		printf("Destroyed pool %s\n", argv[3]);
+	if (!err && rename)
+		printf("Renamed %s to %s\n", argv[3], argv[13]);
 	return (err);
 }
 
@@ -828,7 +854,7 @@ main(int argc, char **argv)
 	int err = fskit_pool_init();
 	if (!err) {
 		err = run(op, argv[2], (const char *const *)&argv[3], argv + 7,
-		    bytes, 0);
+		    bytes, 0, NULL);
 		fskit_pool_fini();
 	}
 	if (err)

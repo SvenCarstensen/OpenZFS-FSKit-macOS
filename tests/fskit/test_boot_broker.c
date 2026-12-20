@@ -42,24 +42,30 @@ int
 fixture_resolve(char *const *refs, bool image, bool opened, bool readonly,
     const uuid_t absent, fskit_disk_t *disks)
 {
-	(void) refs;
 	(void) readonly;
 	assert(!image && !absent);
+	int members = fskit_disk_member_count(refs);
+	assert(members);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
 		memset(&disks[i], 0, sizeof (disks[i]));
+		disks[i].fd = -1;
+		disks[i].unused = i >= members;
+		if (disks[i].unused)
+			continue;
 		strlcpy(disks[i].path, fixture_paths[i], sizeof (disks[i].path));
 		disks[i].partition = i + 1;
 		disks[i].parent = 10 + i;
 		disks[i].device = 100 + i;
 	}
 	if (opened && media_changed)
-		disks[2].partition += 10;
+		disks[members - 1].partition += 10;
 	return (0);
 }
 
 int
 fixture_check(const fskit_disk_t *disk, int fd, bool readonly)
 {
+	assert(!disk->unused);
 	int flags = fcntl(fd, F_GETFL);
 	assert(flags >= 0);
 	assert((flags & O_ACCMODE) == (readonly ? O_RDONLY : O_RDWR));
@@ -108,12 +114,20 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 		check_sender(client, reply);
 		assert(xpc_dictionary_get_int64(reply, "error") == expected);
 		assert(xpc_dictionary_get_count(reply) ==
-		    (expected ? 1 : FSKIT_DISKS + 1));
+		    (size_t)(expected ? 1 : pool->members + 1));
+		int fds[FSKIT_DISKS];
+		if (!expected)
+			assert(boot_reply_descriptors(reply, pool, fds) == 0);
 		for (int i = 0; i < FSKIT_DISKS; i++) {
-			int fd = xpc_dictionary_dup_fd(reply, disk_keys[i]);
-			assert(expected ? fd == -1 : fd > STDERR_FILENO);
-			if (fd >= 0)
-				close(fd);
+			if (expected || i >= pool->members)
+				assert(!xpc_dictionary_get_value(reply, disk_keys[i]));
+			if (!expected && i < pool->members) {
+				assert(fds[i] > STDERR_FILENO);
+				assert(fcntl(fds[i], F_GETFD) & FD_CLOEXEC);
+				close(fds[i]);
+			} else if (!expected) {
+				assert(fds[i] == -1);
+			}
 		}
 		dispatch_semaphore_signal(received);
 	});
@@ -127,6 +141,87 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 	xpc_release(listener);
 }
 
+static void
+check_bad_descriptors(const boot_pool_t *pool)
+{
+	assert(pool->members == 2);
+	int fd = open(fixture_paths[0], O_RDONLY | O_CLOEXEC);
+	assert(fd > STDERR_FILENO);
+	xpc_object_t reply = xpc_dictionary_create_empty();
+	xpc_dictionary_set_int64(reply, "error", 0);
+	xpc_dictionary_set_fd(reply, disk_keys[0], fd);
+	xpc_dictionary_set_fd(reply, disk_keys[1], fd);
+	xpc_dictionary_set_fd(reply, disk_keys[2], fd);
+	int fds[FSKIT_DISKS];
+	assert(boot_reply_descriptors(reply, pool, fds) == EINVAL);
+	xpc_dictionary_set_value(reply, disk_keys[1], NULL);
+	assert(boot_reply_descriptors(reply, pool, fds) == EINVAL);
+	xpc_dictionary_set_value(reply, disk_keys[2], NULL);
+	xpc_dictionary_set_string(reply, disk_keys[1], ".");
+	assert(boot_reply_descriptors(reply, pool, fds) == EBADF);
+	for (int i = 0; i < FSKIT_DISKS; i++)
+		assert(fds[i] == -1);
+	xpc_release(reply);
+	close(fd);
+}
+
+static void
+check_create_syntax(void)
+{
+	const struct {
+		const char *operation;
+		const char *layout;
+		int minimum_members;
+	} cases[] = {
+		{"create", "raidz1", 4},
+		{"create-mirror", "mirror", 2},
+		{"create-raidz1", "raidz1", 2},
+		{"create-raidz2", "raidz2", 3},
+		{"create-raidz3", "raidz3", 4},
+	};
+	for (size_t i = 0; i < sizeof (cases) / sizeof (cases[0]); i++) {
+		const fskit_disk_create_t *create =
+		    fskit_disk_create_request(cases[i].operation, false);
+		assert(create && !strcmp(create->layout, cases[i].layout));
+		assert(create->minimum_members == cases[i].minimum_members);
+		assert(!fskit_disk_create_request(create->operation, true));
+		assert(!fskit_disk_create_request(create->confirmed_operation, false));
+		assert(fskit_disk_create_request(create->confirmed_operation, true) ==
+		    create);
+	}
+	assert(!fskit_disk_create_request("create-raidz4", false));
+	assert(!fskit_disk_create_request("create-MIRROR", false));
+	assert(!fskit_disk_create_request("create-raidz-confirmed", true));
+}
+
+static void
+check_rename_syntax(void)
+{
+	uint64_t guid = 0;
+	assert(fskit_disk_parse_rename("test", "18446744073709551615",
+	    "new_pool-1.0", &guid) == 0 && guid == UINT64_MAX);
+	const char *const bad_guids[] = {"", "0", "-1", "+1",
+	    "18446744073709551616", "1x"};
+	for (size_t i = 0; i < sizeof (bad_guids) / sizeof (bad_guids[0]); i++)
+		assert(fskit_disk_parse_rename("test", bad_guids[i], "new", &guid) ==
+		    EINVAL);
+	const char *const bad_names[] = {"", "1pool", "pool/new", "pool@snap",
+	    "a b", "mirror", "raidz", "draid", "spare", "log"};
+	for (size_t i = 0; i < sizeof (bad_names) / sizeof (bad_names[0]); i++) {
+		assert(fskit_disk_parse_rename("test", "1", bad_names[i], &guid) ==
+		    EINVAL);
+		assert(fskit_disk_parse_rename(bad_names[i], "1", "test", &guid) ==
+		    EINVAL);
+	}
+	assert(fskit_disk_parse_rename("test", "1", "test", &guid) == EINVAL);
+	char name[65];
+	memset(name, 'a', sizeof (name));
+	name[64] = '\0';
+	assert(fskit_disk_parse_rename("test", "1", name, &guid) == EINVAL);
+	name[63] = '\0';
+	assert(fskit_disk_parse_rename("test", "1", name, &guid) == 0);
+}
+
 int
 main(void)
 {
@@ -135,6 +230,8 @@ main(void)
 	assert(boot_protected_node("/Library", true));
 	assert(boot_uid("501") == 501 && !boot_uid("0") && !boot_uid("+501"));
 	assert(!boot_uid("99999999999999999999999999"));
+	check_create_syntax();
+	check_rename_syntax();
 	char *args[] = {"test", "18446744073709551615",
 	    "11111111-1111-1111-1111-111111111111",
 	    "22222222-2222-2222-2222-222222222222",
@@ -149,6 +246,24 @@ main(void)
 	assert(!boot_parse_pool(args, &pool));
 	args[5] = fourth;
 	assert(boot_parse_pool(args, &pool));
+	assert(pool.members == 4);
+	char *third = args[4];
+	args[4] = ".";
+	assert(!boot_parse_pool(args, &pool));
+	args[5] = ".";
+	assert(boot_parse_pool(args, &pool) && pool.members == 2);
+	char *second = args[3];
+	args[3] = ".";
+	assert(!boot_parse_pool(args, &pool));
+	args[3] = "-";
+	assert(!boot_parse_pool(args, &pool));
+	args[3] = second;
+	args[4] = "..";
+	assert(!boot_parse_pool(args, &pool));
+	args[4] = third;
+	assert(boot_parse_pool(args, &pool) && pool.members == 3);
+	args[5] = fourth;
+	assert(boot_parse_pool(args, &pool) && pool.members == 4);
 
 	xpc_object_t request = xpc_dictionary_create_empty();
 	xpc_dictionary_set_string(request, "pool", pool.name);
@@ -167,8 +282,14 @@ main(void)
 	check_reply(&pool, request, 0);
 	xpc_dictionary_set_string(request, "operation", "status");
 	check_reply(&pool, request, 0);
-	xpc_dictionary_set_string(request, "operation", "scrub");
-	check_reply(&pool, request, EINVAL);
+	const char *const denied[] = {"serve-ro", "serve-checked", "scrub",
+	    "snapshot", "create", "create-mirror", "create-raidz1",
+	    "create-raidz2", "create-raidz3", "rebuild", "destroy", "rename",
+	    "rename-confirmed"};
+	for (size_t i = 0; i < sizeof (denied) / sizeof (denied[0]); i++) {
+		xpc_dictionary_set_string(request, "operation", denied[i]);
+		check_reply(&pool, request, EINVAL);
+	}
 	xpc_dictionary_set_string(request, "operation", "serve");
 	xpc_dictionary_set_string(request, "guid", "123");
 	check_reply(&pool, request, EINVAL);
@@ -186,6 +307,24 @@ main(void)
 	check_reply(&pool, request, EBUSY);
 	denied_device = 0;
 	check_reply(&pool, request, 0);
+	for (int i = FSKIT_DISKS - 1; i >= 2; i--) {
+		args[i + 2] = ".";
+		assert(boot_parse_pool(args, &pool) && pool.members == i);
+		xpc_dictionary_set_string(request, disk_keys[i], ".");
+		xpc_dictionary_set_string(request, "operation", "serve");
+		check_reply(&pool, request, 0);
+		xpc_dictionary_set_string(request, "operation", "status");
+		check_reply(&pool, request, 0);
+		media_changed = true;
+		check_reply(&pool, request, ENODEV);
+		media_changed = false;
+		xpc_dictionary_set_value(request, disk_keys[i], NULL);
+		check_reply(&pool, request, EINVAL);
+		xpc_dictionary_set_string(request, disk_keys[i], "-");
+		check_reply(&pool, request, EINVAL);
+		xpc_dictionary_set_string(request, disk_keys[i], ".");
+	}
+	check_bad_descriptors(&pool);
 	xpc_release(request);
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		assert(unlink(fixture_paths[i]) == 0);

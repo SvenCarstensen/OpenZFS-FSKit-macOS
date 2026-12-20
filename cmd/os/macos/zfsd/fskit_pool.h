@@ -26,17 +26,24 @@ int fskit_pool_import(const char *pool,
 int fskit_pool_import_readonly(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS]);
 /*
- * Open a RAIDZ1 pool on four validated, exclusively claimed raw GPT
- * partition descriptors. The caller retains ownership of its descriptors
- * and claims and must keep the claims until the pool is exported.
+ * Open a pool on two to four validated, exclusively claimed raw GPT
+ * partition descriptors. Use "." with fd -1 for trailing unused slots.
+ * The caller retains ownership of the descriptors and must keep their
+ * claims until the pool is exported.
  * The descriptors must be O_RDWR for writes or O_RDONLY for read-only use.
- * A read-only import also accepts three survivors with exactly one NULL
- * path paired with fd -1. The labels identify the missing member by GUID.
+ * A read-only import also accepts one missing member with a NULL path
+ * paired with fd -1. The labels identify the missing member by GUID.
  */
 int fskit_pool_open_disks(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], int create, int read_only);
-/* Require this GUID and four healthy members before importing read-write. */
+/* Layout is "mirror", "raidz1", "raidz2", or "raidz3". */
+int fskit_pool_create_disks_layout(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], const char *layout);
+/* Returns the layout of the open disk pool, or NULL. */
+const char *fskit_pool_disk_layout(void);
+/* Require this GUID and all healthy members before importing read-write. */
 int fskit_pool_open_disks_checked(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid);
@@ -54,7 +61,15 @@ int fskit_pool_rebuild_disks(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], unsigned int target,
     uint64_t expected_guid, uint64_t minimum_bytes);
-/* Destroy a verified, complete disk pool on four claimed O_RDWR descriptors. */
+/*
+ * Rename a complete exported pool on claimed O_RDWR descriptors. Success
+ * requires a read-only reimport and export under the new name.
+ * An error after the write import can leave the new name on disk.
+ */
+int fskit_pool_rename_disks(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid, const char *new_name);
+/* Destroy a verified, complete disk pool on claimed O_RDWR descriptors. */
 int fskit_pool_destroy_disks(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid);

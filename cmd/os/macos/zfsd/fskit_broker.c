@@ -27,9 +27,12 @@
 static void
 usage(void)
 {
-	errx(2, "usage: zfs-fskit-disks [--virtual] [--confirm-destroy] "
-	    "[--socket PATH] create|status|serve|serve-ro|scrub|snapshot "
+	errx(2, "usage: zfs-fskit-disks [--virtual] [--socket PATH] "
+	    "status|serve|serve-ro|scrub|snapshot "
 	    "POOL UUID1 UUID2 UUID3 UUID4 [SNAP]\n"
+	    "       zfs-fskit-disks [--virtual] --confirm-destroy "
+	    "create|create-mirror|create-raidz1|create-raidz2|create-raidz3 "
+	    "POOL UUID1 UUID2 UUID3 UUID4\n"
 	    "       zfs-fskit-disks [--virtual] plan-rebuild "
 	    "POOL UUID1 UUID2 UUID3 UUID4 SLOT OLD_UUID "
 	    "EXPECTED_GUID MINIMUM_BYTES\n"
@@ -38,8 +41,11 @@ usage(void)
 	    "EXPECTED_GUID MINIMUM_BYTES\n"
 	    "       zfs-fskit-disks [--virtual] --confirm-destroy-pool destroy "
 	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
+	    "       zfs-fskit-disks [--virtual] --confirm-rename rename "
+	    "OLD UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID NEW\n"
 	    "       zfs-fskit-disks --boot status|serve "
 	    "POOL GUID UUID1 UUID2 UUID3 UUID4\n"
+	    "Pad trailing unused member positions with the literal '.'.\n"
 	    "For status and serve-ro, replace one missing member UUID with -.");
 }
 
@@ -94,6 +100,7 @@ typedef struct boot_pool {
 	char *name;
 	char *guid;
 	char *refs[FSKIT_DISKS];
+	int members;
 } boot_pool_t;
 
 typedef struct boot_identity {
@@ -107,19 +114,24 @@ boot_parse_pool(char **args, boot_pool_t *pool)
 	uint64_t guid;
 	if (fskit_disk_parse_pool_guid(args[0], args[1], &guid))
 		return (false);
-	pool->name = args[0];
-	pool->guid = args[1];
+	int members = fskit_disk_member_count(args + 2);
+	if (!members)
+		return (false);
 	uuid_t ids[FSKIT_DISKS];
-	for (int i = 0; i < FSKIT_DISKS; i++) {
-		char *ref = args[2 + i];
+	for (int i = 0; i < members; i++) {
+		const char *ref = args[2 + i];
 		if (strlen(ref) != sizeof (uuid_string_t) - 1 ||
 		    uuid_parse(ref, ids[i]) || uuid_is_null(ids[i]))
 			return (false);
 		for (int j = 0; j < i; j++)
 			if (uuid_compare(ids[i], ids[j]) == 0)
 				return (false);
-		pool->refs[i] = ref;
 	}
+	pool->name = args[0];
+	pool->guid = args[1];
+	pool->members = members;
+	for (int i = 0; i < FSKIT_DISKS; i++)
+		pool->refs[i] = args[2 + i];
 	return (true);
 }
 
@@ -420,8 +432,8 @@ boot_open(const boot_pool_t *pool, bool readonly, int *fds)
 	int rc = fskit_disk_resolve(pool->refs, false, false, readonly, NULL, before);
 	if (rc)
 		return (rc);
-	for (int i = 0; i < FSKIT_DISKS; i++) {
-		if (before[i].omitted)
+	for (int i = 0; i < pool->members; i++) {
+		if (before[i].omitted || before[i].unused)
 			return (EINVAL);
 		int flags = (readonly ? O_RDONLY : O_RDWR) | O_NOFOLLOW_ANY |
 		    O_EXLOCK | O_EXCL | O_NONBLOCK | O_CLOEXEC;
@@ -437,8 +449,9 @@ boot_open(const boot_pool_t *pool, bool readonly, int *fds)
 	rc = fskit_disk_resolve(pool->refs, false, true, readonly, NULL, after);
 	if (rc)
 		return (rc);
-	for (int i = 0; i < FSKIT_DISKS; i++) {
-		if (after[i].omitted || before[i].partition != after[i].partition ||
+	for (int i = 0; i < pool->members; i++) {
+		if (after[i].omitted || after[i].unused ||
+		    before[i].partition != after[i].partition ||
 		    before[i].parent != after[i].parent ||
 		    before[i].device != after[i].device)
 			return (ENODEV);
@@ -458,7 +471,7 @@ boot_reply(xpc_connection_t peer, xpc_object_t request, const boot_pool_t *pool)
 	int fds[FSKIT_DISKS] = {-1, -1, -1, -1};
 	const char *op = boot_operation(request, pool);
 	int rc = op ? boot_open(pool, !strcmp(op, "status"), fds) : EINVAL;
-	for (int i = 0; i < FSKIT_DISKS && !rc; i++) {
+	for (int i = 0; i < pool->members && !rc; i++) {
 		xpc_object_t fd = xpc_fd_create(fds[i]);
 		if (!fd) {
 			rc = EIO;
@@ -467,7 +480,7 @@ boot_reply(xpc_connection_t peer, xpc_object_t request, const boot_pool_t *pool)
 		xpc_dictionary_set_value(reply, disk_keys[i], fd);
 		xpc_release(fd);
 	}
-	for (int i = 0; i < FSKIT_DISKS; i++) {
+	for (int i = 0; i < pool->members; i++) {
 		if (fds[i] >= 0)
 			close(fds[i]);
 		if (rc)
@@ -507,6 +520,33 @@ boot_listen(uid_t uid, boot_pool_t pool, boot_identity_t identity)
 	});
 	xpc_connection_activate(listener);
 	dispatch_main();
+}
+
+static int
+boot_reply_descriptors(xpc_object_t reply, const boot_pool_t *pool, int *fds)
+{
+	for (int i = 0; i < FSKIT_DISKS; i++)
+		fds[i] = -1;
+	if (xpc_dictionary_get_count(reply) != (size_t)pool->members + 1)
+		return (EINVAL);
+	for (int i = pool->members; i < FSKIT_DISKS; i++)
+		if (xpc_dictionary_get_value(reply, disk_keys[i]))
+			return (EINVAL);
+	for (int i = 0; i < pool->members; i++) {
+		int fd = xpc_dictionary_dup_fd(reply, disk_keys[i]);
+		if (fd > STDERR_FILENO && !fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+			fds[i] = fd;
+			continue;
+		}
+		if (fd >= 0)
+			close(fd);
+		for (int j = 0; j < i; j++) {
+			close(fds[j]);
+			fds[j] = -1;
+		}
+		return (EBADF);
+	}
+	return (0);
 }
 
 static void
@@ -556,14 +596,9 @@ boot_receive(const boot_identity_t *identity, const boot_pool_t *pool,
 		errx(1, "invalid boot listener error");
 	if (rc)
 		errc(1, (int)rc, "boot listener could not open the requested partitions");
-	if (xpc_dictionary_get_count(reply) != FSKIT_DISKS + 1)
-		errx(1, "invalid boot listener descriptors");
-	for (int i = 0; i < FSKIT_DISKS; i++) {
-		int fd = xpc_dictionary_dup_fd(reply, disk_keys[i]);
-		if (fd <= STDERR_FILENO || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0)
-			errx(1, "missing boot listener descriptor");
-		fds[i] = fd;
-	}
+	rc = boot_reply_descriptors(reply, pool, fds);
+	if (rc)
+		errc(1, (int)rc, "invalid boot listener descriptors");
 	xpc_release(reply);
 	xpc_connection_cancel(connection);
 	xpc_release(connection);
@@ -581,9 +616,10 @@ boot_client(const boot_identity_t *identity, const boot_pool_t *pool, char *op)
 	int rc = fskit_disk_resolve(pool->refs, false, true, readonly, NULL, media);
 	if (rc)
 		errc(1, rc, "boot selection changed after opening");
-	char inherited[FSKIT_DISKS][24];
-	for (int i = 0; i < FSKIT_DISKS; i++) {
-		if (media[i].omitted || fskit_disk_check(&media[i], fds[i], readonly))
+	char inherited[FSKIT_DISKS][24] = {"-1", "-1", "-1", "-1"};
+	for (int i = 0; i < pool->members; i++) {
+		if (media[i].omitted || media[i].unused ||
+		    fskit_disk_check(&media[i], fds[i], readonly))
 			errx(1, "boot device identity, access or lock changed");
 		snprintf(inherited[i], sizeof (inherited[i]), "%d", fds[i]);
 		if (fcntl(fds[i], F_SETFD, 0) < 0)
@@ -636,7 +672,7 @@ main(int argc, char **argv)
 	}
 	uid_t uid = caller();
 	bool image = false, confirm_destroy = false, confirm_replace = false;
-	bool confirm_destroy_pool = false;
+	bool confirm_destroy_pool = false, confirm_rename = false;
 	char *socket = NULL;
 	int pos = 1;
 	if (pos < argc && strcmp(argv[pos], "--virtual") == 0) {
@@ -652,6 +688,9 @@ main(int argc, char **argv)
 	} else if (pos < argc && strcmp(argv[pos], "--confirm-destroy-pool") == 0) {
 		confirm_destroy_pool = true;
 		pos++;
+	} else if (pos < argc && strcmp(argv[pos], "--confirm-rename") == 0) {
+		confirm_rename = true;
+		pos++;
 	}
 	if (pos + 1 < argc && !strcmp(argv[pos], "--socket")) {
 		socket = argv[pos + 1];
@@ -660,34 +699,40 @@ main(int argc, char **argv)
 	if (pos + 6 > argc)
 		usage();
 	char *op = argv[pos], *pool = argv[pos + 1], **refs = argv + pos + 2;
-	bool create = strcmp(op, "create") == 0;
+	const fskit_disk_create_t *create = fskit_disk_create_request(op, false);
 	bool snapshot = strcmp(op, "snapshot") == 0;
 	bool rebuild = strcmp(op, "rebuild") == 0;
 	bool plan = strcmp(op, "plan-rebuild") == 0;
 	bool destroy = strcmp(op, "destroy") == 0;
+	bool rename = strcmp(op, "rename") == 0;
 	bool serve_readonly = strcmp(op, "serve-ro") == 0;
 	bool serving = strcmp(op, "serve") == 0 || serve_readonly;
 	bool readonly = plan || strcmp(op, "status") == 0 || serve_readonly;
-	int extras = rebuild || plan ? 4 : snapshot || destroy;
-	if (argc != pos + 6 + extras ||
-	    create != confirm_destroy || rebuild != confirm_replace ||
-	    destroy != confirm_destroy_pool ||
+	int extras = rebuild || plan ? 4 : rename ? 2 : snapshot || destroy;
+	int members = fskit_disk_member_count(refs);
+	if (argc != pos + 6 + extras || !members ||
+	    (create && members < create->minimum_members) ||
+	    (create != NULL) != confirm_destroy || rebuild != confirm_replace ||
+	    destroy != confirm_destroy_pool || rename != confirm_rename ||
 	    (socket && (!serving || *socket != '/')) ||
-	    (!create && !destroy && !snapshot && !rebuild && !serving &&
+	    (!create && !destroy && !rename && !snapshot && !rebuild && !serving &&
 	    !readonly && strcmp(op, "scrub")))
 		usage();
 	fskit_rebuild_t replacement;
 	const unsigned char *absent = NULL;
 	if (rebuild || plan) {
 		if (fskit_disk_parse_rebuild(pool, refs + FSKIT_DISKS,
-		    &replacement))
+		    &replacement) || replacement.target >= (unsigned int)members)
 			usage();
 		absent = replacement.old_uuid;
 	}
-	uint64_t destroy_guid;
-	if (destroy && fskit_disk_parse_pool_guid(pool, refs[4], &destroy_guid))
+	uint64_t expected_guid;
+	if (destroy && fskit_disk_parse_pool_guid(pool, refs[4], &expected_guid))
 		usage();
-	if (rebuild || destroy) {
+	if (rename && fskit_disk_parse_rename(pool, refs[4], refs[5],
+	    &expected_guid))
+		usage();
+	if (rebuild || destroy || rename) {
 		int rc = fskit_disk_protect_write();
 		if (rc)
 			errc(1, rc, "protect %s from interruption", op);
@@ -700,7 +745,7 @@ main(int argc, char **argv)
 		errc(1, rc, "cannot select the requested idle, distinct ZFS partitions");
 	char inherited[FSKIT_DISKS][24];
 	for (int i = 0; i < FSKIT_DISKS; i++) {
-		if (!before[i].omitted) {
+		if (!before[i].omitted && !before[i].unused) {
 			int flags = (readonly ? O_RDONLY : O_RDWR) |
 			    O_NOFOLLOW_ANY | O_EXLOCK | O_EXCL | O_NONBLOCK;
 			int fd = open(before[i].path, flags);
@@ -740,17 +785,19 @@ main(int argc, char **argv)
 			usage();
 		env[1] = endpoint;
 	}
-	char *service_op = create ? "create-confirmed" : op;
+	const char *service_op = create ? create->confirmed_operation : op;
 	if (rebuild)
 		service_op = "rebuild-confirmed";
 	if (destroy)
 		service_op = "destroy-confirmed";
+	if (rename)
+		service_op = "rename-confirmed";
 	char *args[] = {path, image ? "--virtual-fds" : "--disk-fds",
-	    service_op, pool,
+	    (char *)service_op, pool,
 	    refs[0], refs[1], refs[2], refs[3], inherited[0], inherited[1],
 	    inherited[2], inherited[3], extras ? refs[4] : NULL,
-	    absent ? refs[5] : NULL, absent ? refs[6] : NULL,
-	    absent ? refs[7] : NULL, NULL};
+	    extras >= 2 ? refs[5] : NULL, extras >= 3 ? refs[6] : NULL,
+	    extras >= 4 ? refs[7] : NULL, NULL};
 	execve(path, args, env);
 	err(1, "start unprivileged pool service");
 }

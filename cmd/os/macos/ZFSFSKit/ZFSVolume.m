@@ -2,7 +2,9 @@
  * Copyright (c) 2025 Jorgen Lundman <lundman@lundman.net>
  */
 
+#define FSKIT_NO_POSIX_WRAPPER
 #import "ZFSVolume.h"
+#import "VolumeLabel.h"
 #include <errno.h>
 #include <limits.h>
 #include <string.h>
@@ -18,6 +20,12 @@
 
 @implementation ZFSItem
 @end
+
+NSString *
+ZFSVolumeDisplayName(NSString *pool, uint64_t guid)
+{
+	return (zfs_volume_label(pool, guid)[@"name"]);
+}
 
 NSUUID *
 ZFSPoolUUID(uint64_t poolGUID)
@@ -99,6 +107,7 @@ static const FSDirectoryCookie after_dotdot = 2;
 
 @implementation ZFSVolume {
 	NSString *_poolName;
+	uint64_t _poolGUID;
 	zfs_fskit_remote_t *_remote;
 	BOOL _readOnly;
 	BOOL _finished;
@@ -121,10 +130,12 @@ static const FSDirectoryCookie after_dotdot = 2;
 {
 	FSVolumeIdentifier *vid = [[FSVolumeIdentifier alloc]
 	    initWithUUID:ZFSPoolUUID(poolGUID)];
+	NSString *label = remote ? ZFSVolumeDisplayName(poolName, poolGUID) : nil;
 	self = [super initWithVolumeID:vid
-	    volumeName:[FSFileName nameWithString:poolName]];
+	    volumeName:[FSFileName nameWithString:label ?: poolName]];
 	if (self) {
 		_poolName = [poolName copy];
+		_poolGUID = poolGUID;
 		_remote = remote;
 		_readOnly = remote == NULL || readOnly ||
 		    zfs_fskit_remote_readonly(remote);
@@ -320,6 +331,36 @@ static const FSDirectoryCookie after_dotdot = 2;
 	}
 }
 
+- (BOOL)isVolumeRenameInhibited
+{
+	@synchronized (self) {
+		return (_finished || !_remote || _readOnly);
+	}
+}
+
+- (void)setVolumeName:(FSFileName *)name
+         replyHandler:(void (^)(FSFileName *, NSError *))reply
+{
+	@synchronized (self) {
+		NSString *label = [[NSString alloc] initWithData:name.data encoding:NSUTF8StringEncoding];
+		if (_finished || !_remote || _readOnly || !zfs_valid_volume_label(label)) {
+			reply(nil, posix_error(_finished ? ESTALE : _readOnly ? EROFS : EINVAL));
+			return;
+		}
+		NSURL *url = zfs_volume_label_url(_poolGUID);
+		NSDictionary *entry = @{@"pool":_poolName, @"name":label,
+		    @"change":NSUUID.UUID.UUIDString};
+		NSError *error = nil;
+		NSData *data = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&error];
+		if (!url || !data || ![data writeToURL:url options:NSDataWritingAtomic error:&error]) {
+			reply(nil, error ?: posix_error(EIO));
+			return;
+		}
+		reply([FSFileName nameWithString:label], nil);
+	}
+}
+
+- (uint64_t)maximumFileSize { return (INT64_MAX); }
 - (NSInteger)maximumLinkCount { return (32767); }
 - (NSInteger)maximumNameLength { return (NAME_MAX); }
 - (BOOL)restrictsOwnershipChanges { return (YES); }

@@ -138,7 +138,8 @@ probe_block(FSBlockDeviceResource *block, char pool[256], uint64_t *guid)
 			reply(nil, fs_errorForPOSIXError(rc));
 			return;
 		}
-		reply(probe_result(pool, guid), nil);
+		NSString *label = ZFSVolumeDisplayName(pool, guid);
+		reply(probe_result(label ?: pool, guid), nil);
 		return;
 	}
 

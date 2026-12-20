@@ -12,7 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 typedef struct zfs_fskit_remote zfs_fskit_remote_t;
 
 @interface ZFSVolume : FSVolume <FSVolumeOperations, FSVolumeReadWriteOperations,
-    FSVolumeOpenCloseOperations>
+    FSVolumeOpenCloseOperations, FSVolumeRenameOperations>
 
 /* A block resource uses the embedded read-only engine. */
 - (instancetype)initWithPoolName:(NSString *)poolName poolGUID:(uint64_t)poolGUID;
@@ -29,6 +29,7 @@ typedef struct zfs_fskit_remote zfs_fskit_remote_t;
 @end
 
 NSUUID *ZFSPoolUUID(uint64_t poolGUID);
+NSString * _Nullable ZFSVolumeDisplayName(NSString *pool, uint64_t guid);
 BOOL ZFSReadOnlyMountRequested(FSTaskOptions * _Nullable options);
 
 NS_ASSUME_NONNULL_END

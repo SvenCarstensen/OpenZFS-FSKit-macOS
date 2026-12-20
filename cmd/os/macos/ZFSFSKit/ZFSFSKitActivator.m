@@ -16,6 +16,8 @@
 #define FSKIT_APP_GROUP "group.org.openzfsonosx.fskit"
 #endif
 
+#import "VolumeLabel.h"
+
 static NSString *const defaultModuleID = @"org.openzfsonosx.filesystems.zfs.fsext";
 static NSString *const mountEntitlement = @"com.apple.developer.fskit.mount";
 static NSString *const appGroup = @FSKIT_APP_GROUP;
@@ -415,6 +417,13 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 	NSString *targetPath = target.path;
 	if (![targetPath isEqualToString:url.path])
 		return (NO);
+	/* FSKit keeps zfs://localhost/POOL as the service identity even
+	 * when Finder changes the volume's display name. */
+	NSString *display = nil;
+	if ([target getResourceValue:&display forKey:NSURLVolumeNameKey error:NULL] &&
+	    zfs_valid_volume_label(display) &&
+	    [display isEqualToString:target.lastPathComponent])
+		pool = display;
 
 	LSSharedFileListRef list = LSSharedFileListCreate(NULL,
 	    kLSSharedFileListFavoriteVolumes, NULL);
@@ -1448,6 +1457,20 @@ main(int argc, char *argv[])
 			__attribute__((objc_precise_lifetime)) ZFSHost *host = [[ZFSHost alloc] init];
 			app.delegate = host;
 			[app run];
+			return (0);
+		}
+		if (argc == 4 && !strcmp(argv[1], "volume-label")) {
+			NSString *pool = [NSString stringWithUTF8String:argv[2]];
+			errno = 0;
+			uint64_t guid = strtoull(argv[3], NULL, 10);
+			if (!valid_pool(pool) || !guid || errno || *argv[3] == '0' ||
+			    strspn(argv[3], "0123456789") != strlen(argv[3]))
+				return (1);
+			NSDictionary *label = zfs_volume_label(pool, guid);
+			NSData *data = [NSJSONSerialization dataWithJSONObject:label ?: @{}
+			    options:0 error:NULL];
+			if (!data || fwrite(data.bytes, 1, data.length, stdout) != data.length)
+				return (1);
 			return (0);
 		}
 		if (argc == 2 && !strcmp(argv[1], "list"))
