@@ -45,32 +45,36 @@ print_name(const char *name)
 static int
 list_files(zfs_fskit_remote_t *remote, uint64_t root)
 {
+	zfs_readdir_entry_t batch[32];
 	uint64_t cookie = 0;
 	for (;;) {
-		zfs_dirent_t entry;
-		zfs_item_attrs_t attr;
-		int error = zfs_fskit_remote_readdir_next(remote, root, cookie,
-		    &entry, &attr);
-		if (error == ENOENT)
+		size_t count;
+		int error = zfs_fskit_remote_readdir_batch(remote, root, cookie,
+		    false, batch, sizeof (batch) / sizeof (batch[0]), &count);
+		if (error)
+			return (error);
+		for (size_t i = 0; i < count; i++) {
+			zfs_dirent_t *entry = &batch[i].dirent;
+			if (S_ISREG(batch[i].attrs.mode) &&
+			    (error = print_name(entry->name)) != 0)
+				return (error);
+			cookie = entry->next_cookie;
+		}
+		if (count < sizeof (batch) / sizeof (batch[0]))
 			return (fflush(stdout) == EOF ? errno : 0);
-		if (error != 0)
-			return (error);
-		if (entry.next_cookie == 0 || entry.next_cookie == cookie)
-			return (EPROTO);
-		cookie = entry.next_cookie;
-		if (S_ISREG(attr.mode) && (error = print_name(entry.name)) != 0)
-			return (error);
 	}
 }
+
+/* The CLI transfers a single file at a time. Keep large frames off-stack. */
+static unsigned char transfer_buffer[FSR_MAX_IO];
 
 static int
 upload(zfs_fskit_remote_t *remote, uint64_t obj, int fd, off_t size)
 {
-	unsigned char buffer[FSR_MAX_IO];
 	for (off_t offset = 0; offset < size;) {
-		size_t length = size - offset > (off_t)sizeof (buffer) ?
-		    sizeof (buffer) : (size_t)(size - offset);
-		ssize_t n = read(fd, buffer, length);
+		size_t length = size - offset > (off_t)sizeof (transfer_buffer) ?
+		    sizeof (transfer_buffer) : (size_t)(size - offset);
+		ssize_t n = read(fd, transfer_buffer, length);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -78,7 +82,7 @@ upload(zfs_fskit_remote_t *remote, uint64_t obj, int fd, off_t size)
 		for (size_t done = 0; done < (size_t)n;) {
 			size_t written;
 			int error = zfs_fskit_remote_write(remote, obj, offset,
-			    (size_t)n - done, buffer + done, &written);
+			    (size_t)n - done, transfer_buffer + done, &written);
 			if (error != 0)
 				return (error);
 			if (written == 0)
@@ -147,19 +151,18 @@ put_file(zfs_fskit_remote_t *remote, uint64_t root, const char *path,
 static int
 download(zfs_fskit_remote_t *remote, uint64_t obj, int fd, off_t size)
 {
-	unsigned char buffer[FSR_MAX_IO];
 	for (off_t offset = 0; offset < size;) {
-		size_t length = size - offset > (off_t)sizeof (buffer) ?
-		    sizeof (buffer) : (size_t)(size - offset);
+		size_t length = size - offset > (off_t)sizeof (transfer_buffer) ?
+		    sizeof (transfer_buffer) : (size_t)(size - offset);
 		size_t actual;
 		int error = zfs_fskit_remote_read(remote, obj, offset, length,
-		    buffer, &actual);
+		    transfer_buffer, &actual);
 		if (error != 0)
 			return (error);
 		if (actual == 0)
 			return (EIO);
 		for (size_t done = 0; done < actual;) {
-			ssize_t n = write(fd, buffer + done, actual - done);
+			ssize_t n = write(fd, transfer_buffer + done, actual - done);
 			if (n < 0 && errno == EINTR)
 				continue;
 			if (n <= 0)

@@ -16,6 +16,39 @@ now tracks authorized IDs in a per-connection AVL tree. The test verifies lookup
 reclaim, replacement, cleanup of unlinked items and rejection of stale handles
 after reconnecting. It runs without a Finder mount.
 
+## Copy performance
+
+Run the following from the build directory after building the unprivileged
+test executables. Each run creates fresh regular files and a private socket.
+No change to the installed application or an attached pool is required.
+
+    ./tests/fskit/run.sh copy
+    ./tests/fskit/run.sh handles
+    ./tests/fskit/test_copy_perf.sh
+
+The copy suite exercises FSKit callbacks, metadata, sparse and growing
+files, simulated disks, recovery and a read-only reimport. A socket-pair
+test checks reply ordering, partial writes, broken connections and invalid
+response lengths. The frontend mock blocks two independent writes to check
+that a sync cannot finish early.
+
+The benchmark writes 1,200 small files (512 to 4,096 bytes) and eight larger
+files using eight threads on one connection. It verifies the contents and
+EOF after a read-only reimport. Supply the path of a second, already built
+source tree as the optional argument to benchmark its matching client and
+service. Run each build several times in alternating order and compare
+medians under similar system load.
+
+Rates measure the local client and service on file-backed RAIDZ1. The
+large mixed rate counts both reads and writes. Sync is timed separately.
+Directory scans in the new build also check a batched listing after the
+single-entry scan, which can benefit from warm caches. The batch test
+needs 38 requests for 1,200 entries, down from 1,201 individual requests.
+These timings do not predict Finder throughput, USB performance, or
+durability after a power loss.
+
+## Verification history
+
 | Test | Result | What was verified |
 | --- | --- | --- |
 | [Pool](test_pool.c) | Passed | RAIDZ1 with four file leaves, snapshots, clean scrub, replacement and reimport in a new process |

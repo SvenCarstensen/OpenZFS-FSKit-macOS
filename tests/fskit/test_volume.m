@@ -22,6 +22,44 @@ static void
 test_mount(BOOL readOnly) API_AVAILABLE(macos(26.0));
 
 static void
+test_metadata(ZFSVolume *volume, FSItem *file) API_AVAILABLE(macos(26.0));
+
+static void
+test_metadata(ZFSVolume *volume, FSItem *file)
+{
+	FSFileName *tag = [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"];
+	FSFileName *fork = [FSFileName nameWithCString:"com.apple.ResourceFork"];
+	NSMutableData *value = [NSMutableData dataWithLength:1027];
+	memset(value.mutableBytes, 0x7f, value.length);
+	((unsigned char *)value.mutableBytes)[42] = 0;
+	__block unsigned called = 0;
+	[volume setXattrNamed:tag toData:value onItem:file policy:FSSetXattrPolicyMustCreate
+	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
+	[volume setXattrNamed:tag toData:value onItem:file policy:FSSetXattrPolicyMustCreate
+	    replyHandler:^(NSError *err) { CHECK(err.code == EEXIST); called++; }];
+	[volume getXattrNamed:tag ofItem:file replyHandler:^(NSData *x, NSError *err) {
+		CHECK(!err && [x isEqualToData:value]); called++;
+	}];
+	[volume listXattrsOfItem:file replyHandler:^(NSArray<FSFileName *> *attrs, NSError *err) {
+		CHECK(!err && attrs.count == 1 && [attrs[0].data isEqualToData:tag.data]);
+		called++;
+	}];
+	[volume setXattrNamed:fork toData:value onItem:file policy:FSSetXattrPolicyAlwaysSet
+	    replyHandler:^(NSError *err) { CHECK(err.code == ENOTSUP); called++; }];
+	[volume setXattrNamed:tag toData:[NSData data] onItem:file policy:FSSetXattrPolicyMustReplace
+	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
+	[volume getXattrNamed:tag ofItem:file replyHandler:^(NSData *x, NSError *err) {
+		CHECK(!err && x && x.length == 0); called++;
+	}];
+	[volume setXattrNamed:tag toData:nil onItem:file policy:FSSetXattrPolicyDelete
+	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
+	[volume getXattrNamed:tag ofItem:file replyHandler:^(NSData *x, NSError *err) {
+		CHECK(!x && err.code == ENOATTR); called++;
+	}];
+	CHECK(called == 9);
+}
+
+static void
 test_mount(BOOL readOnly)
 {
 	ZFSFileSystem *fs = [ZFSFileSystem new];
@@ -59,7 +97,14 @@ test_mount(BOOL readOnly)
 		called++;
 	}];
 	CHECK(called == 4);
-	if (!readOnly) {
+	if (readOnly) {
+		[volume setXattrNamed:[FSFileName nameWithCString:"com.apple.FinderInfo"]
+		    toData:[NSMutableData dataWithLength:32] onItem:root
+		    policy:FSSetXattrPolicyAlwaysSet replyHandler:^(NSError *e) {
+			CHECK(e.code == EROFS);
+		}];
+	} else {
+		test_metadata(volume, file);
 		NSData *payload = [@"native volume" dataUsingEncoding:NSUTF8StringEncoding];
 		[volume writeContents:payload toFile:file atOffset:0
 		    replyHandler:^(size_t n, NSError *e) {

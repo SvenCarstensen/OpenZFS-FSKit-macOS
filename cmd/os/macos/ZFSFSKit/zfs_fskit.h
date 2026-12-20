@@ -48,6 +48,12 @@ typedef struct zfs_dirent {
 	int		is_dir;		/* 1 if directory, 0 otherwise */
 } zfs_dirent_t;
 
+typedef struct zfs_readdir_entry {
+	zfs_dirent_t	dirent;
+	/* Only the type bits of mode are provided for names-only reads. */
+	zfs_item_attrs_t attrs;
+} zfs_readdir_entry_t;
+
 /* ------------------------------------------------------------------ */
 /* Engine lifecycle */
 /* ------------------------------------------------------------------ */
@@ -232,6 +238,15 @@ int zfs_fskit_readdir_next(const char *_Nonnull poolname,
     zfs_item_attrs_t *_Nullable attrs_out);
 
 /*
+ * Fill up to capacity records using one ZAP cursor. On success, a short
+ * batch marks the end of the directory. Resume from the last packed entry's
+ * next_cookie, which may be earlier than the end of the batch.
+ */
+int zfs_fskit_readdir_batch(const char *_Nonnull poolname, uint64_t dir_obj,
+    uint64_t cookie, bool with_attrs, zfs_readdir_entry_t *_Nonnull entries,
+    size_t capacity, size_t *_Nonnull count);
+
+/*
  * Read up to 'length' bytes of file data at 'offset' into 'buf'.
  * Clamps to the logical file size (ZPL_SIZE from SA); reads past EOF
  * set *actual_out = 0 without error.
@@ -278,6 +293,30 @@ int zfs_fskit_rename(const char *_Nonnull pool,
 int zfs_fskit_reclaim(const char *_Nonnull pool, uint64_t obj);
 /* Finish interrupted unlinks after import, before publishing any handles. */
 int zfs_fskit_drain_unlinked(const char *_Nonnull pool);
+
+#define	ZFS_FSKIT_XATTR_MAX	(64U * 1024U)
+#define	ZFS_FSKIT_XATTR_NAME_MAX	127U
+#define	ZFS_FSKIT_XATTR_CREATE	1U
+#define	ZFS_FSKIT_XATTR_REPLACE	2U
+
+/*
+ * GET and LIST take a size query when the buffer is NULL. Otherwise *size
+ * is the buffer capacity on entry. Success and ERANGE report the required
+ * size. LIST contains consecutive NUL-terminated names. The packed SA,
+ * including its encoding overhead, is subject to a separate ZFS limit.
+ * SET accepts zero, CREATE, or REPLACE. Mutations require xattr=sa.
+ * Legacy directory attributes are readable and return ENOTSUP on changes.
+ */
+int zfs_fskit_getxattr(const char *_Nonnull pool, uint64_t obj,
+    const char *_Nonnull name, void *_Nullable value, size_t *_Nonnull size);
+int zfs_fskit_setxattr(const char *_Nonnull pool, uint64_t obj,
+    const char *_Nonnull name, const void *_Nullable value, size_t size,
+    uint32_t flags);
+int zfs_fskit_removexattr(const char *_Nonnull pool, uint64_t obj,
+    const char *_Nonnull name);
+int zfs_fskit_listxattr(const char *_Nonnull pool, uint64_t obj,
+    void *_Nullable names, size_t *_Nonnull size);
+
 int zfs_fskit_sync(const char *_Nonnull pool);
 
 #ifdef __cplusplus

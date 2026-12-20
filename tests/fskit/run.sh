@@ -1,11 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: CDDL-1.0
 # Run from the build directory, without sudo. Only create fresh fixtures.
-# Pass handles to run the large-copy RPC regression on its own.
+# Pass handles for the handle regression or copy for isolated file I/O tests.
 set -eu
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
 mode=${1:-}
+case "$mode" in
+    ""|handles|copy) ;;
+    *) echo "Usage: $0 [handles|copy]" >&2; exit 2 ;;
+esac
 suite=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p .local-build
 work=$(mktemp -d "$PWD/.local-build/z.XXXXXX")
@@ -23,7 +27,7 @@ cleanup() {
         cat "$work/server.log"
     fi
     # Only remove files produced by this run, inside the mktemp directory.
-    for file in "$work"/[1-6] "$work"/lost.img "$work"/link "$work"/status "$work"/*.log \
+    for file in "$work"/rpc-errors "$work"/download "$work"/[1-6] "$work"/lost.img "$work"/link "$work"/status "$work"/*.log \
         "$work"/pool/vdev?.img "$work"/fs/vdev-?.img "$work"/disks/vdev-?.img \
         "$work"/pool/*/vdev?.img; do
         if [ -f "$file" ] || [ -L "$file" ]; then
@@ -42,20 +46,28 @@ trap 'exit 1' INT TERM HUP
 if [ "$mode" != handles ]; then
     mkdir "$work/pool" "$work/fs" "$work/disks"
     ./fskit-frontend-test
-    ./fskit-activator-test "$work"
-    python3 "$suite/test_ssds.py"
-    python3 "$suite/test_disks.py"
-    python3 "$suite/test_local.py"
-    python3 "$suite/test_sized.py"
-    "$suite/test_package.sh" "$PWD"
+    src="$suite/../../cmd/os/macos/ZFSFSKit"
+    xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I"$src" \
+        "$suite/test_rpc_errors.c" "$src/fskit_rpc.m" -framework Foundation \
+        -o "$work/rpc-errors"
+    "$work/rpc-errors"
+    if [ "$mode" != copy ]; then
+        ./fskit-activator-test "$work"
+        python3 "$suite/test_ssds.py"
+        python3 "$suite/test_disks.py"
+        python3 "$suite/test_local.py"
+        python3 "$suite/test_sized.py"
+        "$suite/test_package.sh" "$PWD"
+    fi
     ./fskit-pool-test "$work/pool"
     ./fskit-disk-pool-test "$work/disks"
     ./fskit-mutations-test "$work/fs"
 fi
 
 export ZFS_FSKIT_SOCKET="$work/s"
+service_mode=serve
 start_service() {
-    ./zfs-fskit-pool serve fskit_lab "$@" >>"$work/server.log" 2>&1 &
+    ./zfs-fskit-pool "$service_mode" fskit_lab "$@" >>"$work/server.log" 2>&1 &
     pid=$!
     attempts=0
     until [ -S "$ZFS_FSKIT_SOCKET" ]; do
@@ -113,5 +125,17 @@ set -- "$1" "$2" "$work/6" "$4"
 ./zfs-fskit-pool scrub fskit_lab "$@"
 start_service "$@"
 ./fskit-remote-test verify
+stop_service
+service_mode=serve-ro
+start_service "$@"
+./fskit-remote-test readonly
+test "$(./zfs-fskit-files ls fskit_lab)" = data
+./zfs-fskit-files get fskit_lab data "$work/download"
+python3 - "$work/download" <<'PYTHON'
+import sys
+from pathlib import Path
+if Path(sys.argv[1]).read_bytes() != bytes((i * 13 + i // 123) & 255 for i in range(2 * 1024 * 1024 + 19)):
+    raise SystemExit("Incorrect CLI payload after recovery")
+PYTHON
 stop_service
 echo "FSKit four-file RAIDZ1 tests passed."

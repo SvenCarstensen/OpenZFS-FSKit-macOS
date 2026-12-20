@@ -24,6 +24,8 @@ int zfs_fskit_remote_lookup(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t *);
 int zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *, uint64_t, uint64_t,
     zfs_dirent_t *, zfs_item_attrs_t *_Nullable);
+int zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *, uint64_t, uint64_t,
+    bool, zfs_readdir_entry_t *, size_t, size_t *);
 int zfs_fskit_remote_read(zfs_fskit_remote_t *, uint64_t, off_t, size_t,
     void *, size_t *);
 int zfs_fskit_remote_create(zfs_fskit_remote_t *, uint64_t, const char *,
@@ -35,11 +37,21 @@ int zfs_fskit_remote_link(zfs_fskit_remote_t *, uint64_t, uint64_t, const char *
 int zfs_fskit_remote_write(zfs_fskit_remote_t *, uint64_t, off_t, size_t,
     const void *, size_t *);
 int zfs_fskit_remote_truncate(zfs_fskit_remote_t *, uint64_t, uint64_t);
+/* Apply size to regular files and return the resulting attributes. */
+int zfs_fskit_remote_truncate_getattr(zfs_fskit_remote_t *, uint64_t, uint64_t,
+    zfs_item_attrs_t *, bool *);
 int zfs_fskit_remote_unlink(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t, bool);
 int zfs_fskit_remote_rename(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t, uint64_t, const char *, uint64_t, bool);
 int zfs_fskit_remote_reclaim(zfs_fskit_remote_t *, uint64_t);
 int zfs_fskit_remote_sync(zfs_fskit_remote_t *);
+int zfs_fskit_remote_getxattr(zfs_fskit_remote_t *, uint64_t,
+    const char *, void *_Nullable, size_t *);
+int zfs_fskit_remote_listxattr(zfs_fskit_remote_t *, uint64_t,
+    void *_Nullable, size_t *);
+int zfs_fskit_remote_setxattr(zfs_fskit_remote_t *, uint64_t,
+    const char *, const void *_Nullable, size_t, uint32_t);
+int zfs_fskit_remote_removexattr(zfs_fskit_remote_t *, uint64_t, const char *);
 #pragma clang assume_nonnull end
 #endif

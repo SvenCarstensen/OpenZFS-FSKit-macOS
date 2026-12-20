@@ -13,6 +13,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <pthread.h>
+#include <dispatch/dispatch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,9 +109,12 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		switch (q->op) {
 		case FSR_ROOT:
 		case FSR_GETATTR:
+		case FSR_GETXATTR:
+		case FSR_LISTXATTR:
 		case FSR_STATFS:
 		case FSR_LOOKUP:
 		case FSR_READDIR:
+		case FSR_READDIR_BATCH:
 		case FSR_READ:
 		case FSR_READLINK:
 		case FSR_RECLAIM:
@@ -160,6 +165,28 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 	}
 	case FSR_STATFS:
 		return (zfs_fskit_statfs(pool, v, v + 1, v + 2, v + 3));
+	case FSR_GETXATTR:
+	case FSR_LISTXATTR: {
+		if (q->flags > 1 || (q->flags && q->length))
+			return (EINVAL);
+		size_t len = q->length;
+		void *buf = q->flags ? NULL : data;
+		int err = q->op == FSR_GETXATTR ?
+		    zfs_fskit_getxattr(pool, q->obj, q->name, buf, &len) :
+		    zfs_fskit_listxattr(pool, q->obj, buf, &len);
+		if (len > ZFS_FSKIT_XATTR_MAX)
+			return (E2BIG);
+		if (!err && buf && len > q->length)
+			return (EIO);
+		v[0] = !err && buf ? len : 0;
+		v[1] = len;
+		return (err);
+	}
+	case FSR_SETXATTR:
+		return (zfs_fskit_setxattr(pool, q->obj, q->name, data,
+		    q->length, q->flags));
+	case FSR_REMOVEXATTR:
+		return (zfs_fskit_removexattr(pool, q->obj, q->name));
 	case FSR_GETATTR:
 		return (zfs_fskit_getattr(pool, q->obj, &p->attr));
 	case FSR_READDIR:
@@ -167,6 +194,17 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 			return (ENOTDIR);
 		return (zfs_fskit_readdir_next(pool, q->obj, q->value,
 		    &p->dirent, &p->attr));
+	case FSR_READDIR_BATCH: {
+		if (!directory)
+			return (ENOTDIR);
+		size_t count;
+		int err = zfs_fskit_readdir_batch(pool, q->obj, q->value,
+		    (q->flags & FSR_READDIR_ATTRS) != 0, data,
+		    q->length / sizeof (zfs_readdir_entry_t), &count);
+		if (!err)
+			*v = count * sizeof (zfs_readdir_entry_t);
+		return (err);
+	}
 	case FSR_READ:
 	case FSR_WRITE: {
 		if (directory)
@@ -203,6 +241,17 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		if (q->value > INT64_MAX)
 			return (EFBIG);
 		return (zfs_fskit_truncate(pool, q->obj, q->value));
+	case FSR_TRUNCATE_GETATTR: {
+		int err = zfs_fskit_getattr(pool, q->obj, &p->attr);
+		if (err || !S_ISREG(p->attr.mode))
+			return (err);
+		err = zfs_fskit_truncate(pool, q->obj, q->value);
+		if (err)
+			return (err);
+		/* Preserve consumption even if the post-truncate stat fails. */
+		*v = 1;
+		return (zfs_fskit_getattr(pool, q->obj, &p->attr));
+	}
 	case FSR_UNLINK: {
 		struct handle *item = find_handle(handles, q->value, NULL);
 		if (!directory || !item)
@@ -226,7 +275,7 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		    q->target, q->other, q->expected, q->flags != 0));
 	}
 	case FSR_RECLAIM: {
-		int err = reclaim_handle(pool, h);
+		int err = h->may_be_unlinked ? reclaim_handle(pool, h) : 0;
 		if (!err) {
 			avl_remove(handles, h);
 			free(h);
@@ -246,10 +295,85 @@ valid_component(const char *s)
 	return (*s && !strchr(s, '/') && strcmp(s, ".") && strcmp(s, ".."));
 }
 
+/* The poll thread owns the namespace and the AVL tree. Only READ and
+ * WRITE may overlap. While workers have shared access to that tree the
+ * poll thread cannot mutate it, release handles or export the pool.
+ * Each data slot owns its payload through the ordered socket reply. */
+#define	IO_DEPTH	4
+struct io_job {
+	struct io_window *window;
+	const char *pool;
+	avl_tree_t *handles;
+	fsr_request_t request;
+	int fd;
+	uint64_t ticket;
+	void *data;
+};
+
+struct io_window {
+	pthread_mutex_t lock;
+	pthread_cond_t changed;
+	uint64_t submitted, replied;
+	struct io_job jobs[IO_DEPTH];
+};
+
+static void
+io_drain(struct io_window *w)
+{
+	pthread_mutex_lock(&w->lock);
+	while (w->replied != w->submitted)
+		pthread_cond_wait(&w->changed, &w->lock);
+	pthread_mutex_unlock(&w->lock);
+}
+
+/* Never run two requests for the same object out of order. */
+static struct io_job *
+io_slot(struct io_window *w, uint64_t object)
+{
+	pthread_mutex_lock(&w->lock);
+	for (;;) {
+		bool busy = w->submitted - w->replied >= IO_DEPTH;
+		for (uint64_t t = w->replied; !busy && t != w->submitted; t++)
+			busy = w->jobs[t % IO_DEPTH].request.obj == object;
+		if (!busy)
+			break;
+		pthread_cond_wait(&w->changed, &w->lock);
+	}
+	struct io_job *job = &w->jobs[w->submitted % IO_DEPTH];
+	pthread_mutex_unlock(&w->lock);
+	return (job);
+}
+
+static void
+io_run(void *arg)
+{
+	struct io_job *job = arg;
+	struct io_window *w = job->window;
+	fsr_reply_t p = { .version = FSR_VERSION };
+	p.error = dispatch_request(job->pool, job->handles, &job->request,
+	    &p, job->data);
+	pthread_mutex_lock(&w->lock);
+	while (w->replied != job->ticket)
+		pthread_cond_wait(&w->changed, &w->lock);
+	pthread_mutex_unlock(&w->lock);
+
+	/* Send in wire order even if DMU completed out of order. A transport
+	 * failure invalidates the session, including any queued replies. */
+	int err = fsr_send(job->fd, &p, sizeof (p));
+	if (!err && !p.error && job->request.op == FSR_READ)
+		err = fsr_send(job->fd, job->data, p.value[0]);
+	if (err)
+		shutdown(job->fd, SHUT_RDWR);
+	pthread_mutex_lock(&w->lock);
+	w->replied++;
+	pthread_cond_broadcast(&w->changed);
+	pthread_mutex_unlock(&w->lock);
+}
+
 /* Nonzero return tears down the stream. Never retry a mutation after
  * transport failure. A failed operation with intact framing returns errno. */
 static int
-process(int fd, const char *pool, avl_tree_t *handles, void *data)
+process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 {
 	fsr_request_t q;
 	fsr_reply_t p = { .version = FSR_VERSION };
@@ -258,15 +382,40 @@ process(int fd, const char *pool, avl_tree_t *handles, void *data)
 		return (err);
 	if (q.version != FSR_VERSION || q.length > FSR_MAX_IO ||
 	    (q.length && q.op != FSR_READ && q.op != FSR_WRITE &&
-	    q.op != FSR_SYMLINK && q.op != FSR_READLINK) ||
+	    q.op != FSR_SYMLINK && q.op != FSR_READLINK &&
+	    q.op != FSR_READDIR_BATCH && q.op != FSR_GETXATTR &&
+	    q.op != FSR_LISTXATTR && q.op != FSR_SETXATTR) ||
+	    ((q.op == FSR_GETXATTR || q.op == FSR_LISTXATTR ||
+	    q.op == FSR_SETXATTR) && q.length > ZFS_FSKIT_XATTR_MAX) ||
+	    (q.op == FSR_READDIR_BATCH && (!q.length ||
+	    q.length % sizeof (zfs_readdir_entry_t) ||
+	    (q.flags & ~FSR_READDIR_ATTRS))) ||
 	    ((q.op == FSR_SYMLINK || q.op == FSR_READLINK) &&
 	    (!q.length || q.length > FSR_MAX_LINK)) ||
 	    !memchr(q.name, 0, sizeof (q.name)) ||
 	    !memchr(q.other, 0, sizeof (q.other)))
 		return (EPROTO);
-	if ((q.op == FSR_WRITE || q.op == FSR_SYMLINK) &&
+	bool io = q.op == FSR_READ || q.op == FSR_WRITE;
+	if (!io)
+		io_drain(w);
+	struct io_job *job = io ? io_slot(w, q.obj) : &w->jobs[0];
+	void *data = job->data;
+	if ((q.op == FSR_WRITE || q.op == FSR_SYMLINK || q.op == FSR_SETXATTR) &&
 	    (err = fsr_recv(fd, data, q.length)))
 		return (err);
+	if (io) {
+		job->request = q;
+		job->window = w;
+		job->fd = fd;
+		job->pool = pool;
+		job->handles = handles;
+		pthread_mutex_lock(&w->lock);
+		job->ticket = w->submitted++;
+		pthread_mutex_unlock(&w->lock);
+		dispatch_async_f(dispatch_get_global_queue(
+		    QOS_CLASS_USER_INITIATED, 0), job, io_run);
+		return (0);
+	}
 	if (q.op == FSR_SYMLINK && strnlen(data, q.length) != q.length - 1)
 		return (EPROTO);
 	bool dot = q.op == FSR_LOOKUP &&
@@ -279,7 +428,9 @@ process(int fd, const char *pool, avl_tree_t *handles, void *data)
 	else
 		p.error = dispatch_request(pool, handles, &q, &p, data);
 	err = fsr_send(fd, &p, sizeof (p));
-	if (!err && !p.error && (q.op == FSR_READ || q.op == FSR_READLINK))
+	if (!err && !p.error && (q.op == FSR_READLINK ||
+	    q.op == FSR_READDIR_BATCH || q.op == FSR_GETXATTR ||
+	    q.op == FSR_LISTXATTR))
 		err = fsr_send(fd, data, p.value[0]);
 	return (err);
 }
@@ -425,7 +576,12 @@ serve(const char *pool, uint64_t guid)
 		close(server);
 		return (EIO);
 	}
-	void *data = malloc(FSR_MAX_IO);
+	struct io_window window = { .lock = PTHREAD_MUTEX_INITIALIZER,
+	    .changed = PTHREAD_COND_INITIALIZER };
+	unsigned char *data = malloc(IO_DEPTH * FSR_MAX_IO);
+	if (data)
+		for (unsigned i = 0; i < IO_DEPTH; i++)
+			window.jobs[i].data = data + i * FSR_MAX_IO;
 	struct pollfd fds[2] = { {server, POLLIN, 0}, {-1, POLLIN, 0} };
 	avl_tree_t handles;
 	if (!data || listen(server, 4)) {
@@ -458,7 +614,8 @@ serve(const char *pool, uint64_t guid)
 			break;
 		}
 		if (fds[1].revents &&
-		    process(fds[1].fd, pool, &handles, data)) {
+		    process(fds[1].fd, pool, &handles, &window)) {
+			io_drain(&window);
 			err = disconnect_volume(fds[1].fd, pool, &handles);
 			fds[1].fd = -1;
 			if (err)
@@ -483,6 +640,9 @@ serve(const char *pool, uint64_t guid)
 		}
 	}
 out:
+	io_drain(&window);
+	pthread_mutex_destroy(&window.lock);
+	pthread_cond_destroy(&window.changed);
 	if (fds[1].fd >= 0) {
 		int close_err = disconnect_volume(fds[1].fd, pool, &handles);
 		if (!err)

@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: CDDL-1.0 */
 
+#define	FSKIT_NO_POSIX_WRAPPER
+#include <sys/zfs_context.h>
+#include <sys/dmu.h>
+
 #include "fskit_pool.h"
 #include "zfs_fskit.h"
 
@@ -27,6 +31,19 @@
 		exit(1); \
 	} \
 } while (0)
+
+#include "test_xattr_engine.h"
+
+static dmu_object_info_t
+file_object_info(const char *pool, uint64_t object)
+{
+	objset_t *os;
+	dmu_object_info_t info;
+	CHECK(dmu_objset_hold(pool, FTAG, &os), 0);
+	CHECK(dmu_object_info(os, object, &info), 0);
+	dmu_objset_rele(os, FTAG);
+	return (info);
+}
 
 static void
 verify_entry(const char *pool, uint64_t parent, const char *name,
@@ -113,6 +130,8 @@ main(int argc, char **argv)
 	size_t actual;
 	CHECK(zfs_fskit_write(pool, file, 11, sizeof (payload), payload, &actual), 0);
 	REQUIRE(actual == sizeof (payload));
+	REQUIRE(file_object_info(pool, file).doi_data_block_size ==
+	    SPA_OLD_MAXBLOCKSIZE);
 	CHECK(zfs_fskit_read(pool, file, 11, sizeof (readback), readback, &actual), 0);
 	REQUIRE(actual == sizeof (readback));
 	REQUIRE(memcmp(readback, payload, actual) == 0);
@@ -200,6 +219,45 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_getattr(pool, pending, &attrs), 0);
 	REQUIRE(attrs.nlink == 0);
 
+	uint64_t small, sparse;
+	unsigned char small_payload[2501] = {0};
+	memcpy(small_payload, payload, 1101);
+	CHECK(zfs_fskit_create(pool, root, "small", S_IFREG | 0600, uid, gid,
+	    &small), 0);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size ==
+	    SPA_MINBLOCKSIZE);
+	CHECK(zfs_fskit_write(pool, small, 0, 701, small_payload, &actual), 0);
+	REQUIRE(actual == 701);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size == 1024);
+	/* The next write grows an existing block after a TXG has synced. */
+	CHECK(zfs_fskit_sync(pool), 0);
+	CHECK(zfs_fskit_write(pool, small, 701, 400, small_payload + 701,
+	    &actual), 0);
+	REQUIRE(actual == 400);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size == 1536);
+	memset(small_payload + 31, marker, 37);
+	CHECK(zfs_fskit_write(pool, small, 31, 37, small_payload + 31,
+	    &actual), 0);
+	REQUIRE(actual == 37);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size == 1536);
+	CHECK(zfs_fskit_truncate(pool, small, 1000), 0);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size == 1536);
+	memset(small_payload + 1000, 0, 101);
+	CHECK(zfs_fskit_truncate(pool, small, sizeof (small_payload)), 0);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size == 2560);
+
+	off_t sparse_offset = 2 * SPA_OLD_MAXBLOCKSIZE + 5;
+	CHECK(zfs_fskit_create(pool, root, "sparse", S_IFREG | 0600, uid, gid,
+	    &sparse), 0);
+	CHECK(zfs_fskit_write(pool, sparse, sparse_offset, 1, &marker,
+	    &actual), 0);
+	REQUIRE(actual == 1);
+
+	uint64_t readonly_object;
+	CHECK(zfs_fskit_create(pool, root, "readonly", S_IFREG | 0400,
+	    uid, gid, &readonly_object), 0);
+	verify_xattr_engine(pool, file, readonly_object);
+
 	uint64_t guid;
 	CHECK(fskit_pool_guid(pool, &guid), 0);
 	zfs_fskit_disable_test_writes(pool);
@@ -214,8 +272,25 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_import(pool, paths), 0);
 	CHECK(zfs_fskit_lookup(pool, root, "pending", &other), ENOENT);
 	REQUIRE(zfs_fskit_getattr(pool, pending, &attrs) != 0);
+	verify_entry(pool, root, "small", small);
+	REQUIRE(file_object_info(pool, small).doi_data_block_size == 2560);
+	CHECK(zfs_fskit_read(pool, small, 0, sizeof (readback), readback,
+	    &actual), 0);
+	REQUIRE(actual == sizeof (small_payload) &&
+	    memcmp(readback, small_payload, actual) == 0);
+	verify_entry(pool, root, "sparse", sparse);
+	dmu_object_info_t sparse_info = file_object_info(pool, sparse);
+	REQUIRE(sparse_info.doi_data_block_size == SPA_OLD_MAXBLOCKSIZE &&
+	    sparse_info.doi_fill_count == 1);
+	CHECK(zfs_fskit_read(pool, sparse, 0, sizeof (readback), readback,
+	    &actual), 0);
+	REQUIRE(actual == (size_t)sparse_offset + 1 &&
+	    readback[sparse_offset] == marker);
+	for (size_t i = 0; i < (size_t)sparse_offset; i++)
+		REQUIRE(readback[i] == 0);
 	verify_entry(pool, b, "moved", a);
 	verify_entry(pool, b, "target", file);
+	verify_xattr_engine_persisted(pool, file);
 	verify_entry(pool, a, "alias", file);
 	verify_entry(pool, a, "symbolic", symlink);
 	CHECK(zfs_fskit_getattr(pool, symlink, &attrs), 0);
@@ -228,6 +303,8 @@ main(int argc, char **argv)
 	REQUIRE(attrs.size == 150 && attrs.uid == uid && attrs.gid == gid &&
 	    attrs.nlink == 2);
 	REQUIRE(S_ISREG(attrs.mode) && (attrs.mode & 0777) == 0640);
+	REQUIRE(file_object_info(pool, file).doi_data_block_size ==
+	    SPA_OLD_MAXBLOCKSIZE);
 	CHECK(zfs_fskit_read(pool, file, 11, sizeof (readback), readback, &actual), 0);
 	REQUIRE(actual == 139 && memcmp(readback, payload, 119) == 0);
 	CHECK(zfs_fskit_unlink(pool, b, "target", file, false), 0);

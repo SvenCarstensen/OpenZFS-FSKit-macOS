@@ -7,15 +7,19 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460004u
+#define FSR_VERSION 0x5a460005u
 #define FSR_MAX_LINK 1024u
-#define FSR_MAX_IO (256u * 1024u)
+#define FSR_MAX_IO (1024u * 1024u)
 enum fsr_op {
 	FSR_PROBE = 1, FSR_OPEN, FSR_ROOT, FSR_STATFS, FSR_GETATTR, FSR_LOOKUP,
 	FSR_READDIR, FSR_READ, FSR_CREATE, FSR_WRITE, FSR_TRUNCATE,
 	FSR_UNLINK, FSR_RENAME, FSR_RECLAIM, FSR_SYNC,
-	FSR_SYMLINK, FSR_READLINK, FSR_LINK
+	FSR_SYMLINK, FSR_READLINK, FSR_LINK, FSR_READDIR_BATCH,
+	FSR_TRUNCATE_GETATTR, FSR_GETXATTR, FSR_LISTXATTR,
+	FSR_SETXATTR, FSR_REMOVEXATTR
 };
+
+#define FSR_READDIR_ATTRS 1u
 
 typedef struct fsr_request {
 	uint32_t version, op, length, flags;

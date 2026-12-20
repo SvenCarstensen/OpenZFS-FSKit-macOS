@@ -1097,9 +1097,22 @@ struct MenuTests {
     static func main() async throws {
         switch Array(CommandLine.arguments.dropFirst()) {
         case ["--test-foreground"]: return try testForeground()
+        case ["--test-service-qos"]:
+            try require(qos_class_self().rawValue >= QOS_CLASS_USER_INITIATED.rawValue,
+                        "the launched child must not fall back to utility QoS")
+            return
         case ["--foreground-child"]: return try foregroundChild()
         default: break
         }
+        let service = Session.poolService()
+        try require(!service.isRunning && service.qualityOfService == .userInitiated,
+                    "the pool service must have its QoS set before launch")
+        service.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        service.arguments = ["--test-service-qos"]
+        try service.run()
+        service.waitUntilExit()
+        try require(service.terminationReason == .exit && service.terminationStatus == 0,
+                    "verify effective QoS in a synthetic pool service")
         let record = try testRecord()
         try testLayouts()
         try testProposal()

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: CDDL-1.0
 #define FSKIT_NO_POSIX_WRAPPER
 #include <errno.h>
+#include <sys/param.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "fskit_client.h"
 #include "fskit_rpc.h"
@@ -11,18 +13,32 @@
 struct zfs_fskit_remote {
 	int fd;
 	bool read_only;
-	pthread_mutex_t lock;
+	pthread_mutex_t send_lock, reply_lock;
+	pthread_cond_t turn;
+	uint64_t sent, received;
 };
 
+/* A single authenticated stream, ordered in each direction. The caller
+ * pins the mount until exchange returns. Never take send_lock to receive:
+ * another writer may already be filling the socket with the next payload.
+ * A framing failure poisons both directions, without ever reusing the fd. */
 static int
 exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
     const void *src, void *dst)
 {
 	q->version = FSR_VERSION;
-	pthread_mutex_lock(&r->lock);
-	int err = r->fd < 0 ? ESTALE : fsr_send(r->fd, q, sizeof (*q));
+	pthread_mutex_lock(&r->send_lock);
+	uint64_t seq = r->sent++;
+	int err = fsr_send(r->fd, q, sizeof (*q));
 	if (!err && src)
 		err = fsr_send(r->fd, src, q->length);
+	if (err)
+		shutdown(r->fd, SHUT_RDWR);
+	pthread_mutex_unlock(&r->send_lock);
+
+	pthread_mutex_lock(&r->reply_lock);
+	while (seq != r->received)
+		pthread_cond_wait(&r->turn, &r->reply_lock);
 	if (!err)
 		err = fsr_recv(r->fd, p, sizeof (*p));
 	if (!err && (p->version != FSR_VERSION || p->error > ELAST ||
@@ -30,11 +46,14 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 		err = EPROTO;
 	if (!err && !p->error && dst)
 		err = fsr_recv(r->fd, dst, p->value[0]);
-	if (err && r->fd >= 0) {
-		close(r->fd);
-		r->fd = -1;
+	if (err) {
+		shutdown(r->fd, SHUT_RDWR);
+		/* No acknowledged bytes may be inferred from a partial reply. */
+		memset(p, 0, sizeof (*p));
 	}
-	pthread_mutex_unlock(&r->lock);
+	r->received++;
+	pthread_cond_broadcast(&r->turn);
+	pthread_mutex_unlock(&r->reply_lock);
 	return (err ? err : (int)p->error);
 }
 
@@ -50,7 +69,9 @@ zfs_fskit_remote_close(zfs_fskit_remote_t *r)
 	if (r) {
 		if (r->fd >= 0)
 			close(r->fd);
-		pthread_mutex_destroy(&r->lock);
+		pthread_cond_destroy(&r->turn);
+		pthread_mutex_destroy(&r->reply_lock);
+		pthread_mutex_destroy(&r->send_lock);
 		free(r);
 	}
 }
@@ -69,7 +90,18 @@ begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_onl
 	zfs_fskit_remote_t *r = calloc(1, sizeof (*r));
 	if (!r)
 		return (ENOMEM);
-	if ((err = pthread_mutex_init(&r->lock, NULL))) {
+	err = pthread_mutex_init(&r->send_lock, NULL);
+	if (!err) {
+		err = pthread_mutex_init(&r->reply_lock, NULL);
+		if (!err) {
+			err = pthread_cond_init(&r->turn, NULL);
+			if (err)
+				pthread_mutex_destroy(&r->reply_lock);
+		}
+		if (err)
+			pthread_mutex_destroy(&r->send_lock);
+	}
+	if (err) {
 		free(r);
 		return (err);
 	}
@@ -196,6 +228,36 @@ zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *r, uint64_t dir, uint64_t cook
 }
 
 int
+zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *r, uint64_t dir,
+    uint64_t cookie, bool with_attrs, zfs_readdir_entry_t *entries,
+    size_t capacity, size_t *count)
+{
+	*count = 0;
+	if (capacity == 0 || capacity > FSR_MAX_IO / sizeof (*entries))
+		return (EINVAL);
+	fsr_request_t q = { .op = FSR_READDIR_BATCH, .obj = dir, .value = cookie,
+	    .length = capacity * sizeof (*entries),
+	    .flags = with_attrs ? FSR_READDIR_ATTRS : 0 };
+	fsr_reply_t p;
+	int err = exchange(r, &q, &p, NULL, entries);
+	if (!err) {
+		if (p.value[0] % sizeof (*entries))
+			return (EPROTO);
+		size_t n = p.value[0] / sizeof (*entries);
+		for (size_t i = 0; i < n; i++) {
+			const zfs_dirent_t *e = &entries[i].dirent;
+			if (!e->obj_id || !e->next_cookie || e->next_cookie == cookie ||
+			    !e->name[0] || !memchr(e->name, 0, sizeof (e->name)) ||
+			    (with_attrs && e->obj_id != entries[i].attrs.obj_id))
+				return (EPROTO);
+			cookie = e->next_cookie;
+		}
+		*count = n;
+	}
+	return (err);
+}
+
+int
 zfs_fskit_remote_create(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj)
 {
@@ -267,9 +329,12 @@ transfer(zfs_fskit_remote_t *r, uint64_t obj, off_t off, size_t length,
 		fsr_reply_t p;
 		int err = exchange(r, &q, &p, src ? src + *actual : NULL,
 		    dst ? dst + *actual : NULL);
+		/* A commit can succeed before a synchronous flush fails.
+		 * Preserve the confirmed count AND the error. Never retry. */
+		if (!err || src)
+			*actual += p.value[0];
 		if (err)
-			return (*actual ? 0 : err);
-		*actual += p.value[0];
+			return (err);
 		if (p.value[0] < q.length)
 			break;
 	}
@@ -295,6 +360,29 @@ zfs_fskit_remote_truncate(zfs_fskit_remote_t *r, uint64_t obj, uint64_t size)
 {
 	fsr_request_t q = { .op = FSR_TRUNCATE, .obj = obj, .value = size };
 	return (request(r, q, NULL, NULL, NULL));
+}
+
+int
+zfs_fskit_remote_truncate_getattr(zfs_fskit_remote_t *r, uint64_t obj,
+    uint64_t size, zfs_item_attrs_t *attrs, bool *consumed)
+{
+	*consumed = false;
+	fsr_request_t q = { .op = FSR_TRUNCATE_GETATTR, .obj = obj, .value = size };
+	fsr_reply_t p;
+	int err = request(r, q, NULL, NULL, &p);
+	if (p.version != FSR_VERSION)
+		return (err);
+	if (p.value[0] > 1)
+		return (EPROTO);
+	if (!err) {
+		if (p.attr.obj_id != obj ||
+		    (p.value[0] != 0) != S_ISREG(p.attr.mode) ||
+		    (p.value[0] && p.attr.size != size))
+			return (EPROTO);
+		*attrs = p.attr;
+	}
+	*consumed = p.value[0] != 0;
+	return (err);
 }
 
 int
@@ -326,4 +414,61 @@ int
 zfs_fskit_remote_sync(zfs_fskit_remote_t *r)
 {
 	return (request(r, (fsr_request_t){ .op = FSR_SYNC }, NULL, NULL, NULL));
+}
+
+static int
+remote_xattr(zfs_fskit_remote_t *r, uint64_t obj, const char *name,
+    void *buf, size_t *size)
+{
+	fsr_request_t q = { .op = name ? FSR_GETXATTR : FSR_LISTXATTR,
+	    .obj = obj, .length = buf ? MIN(*size, ZFS_FSKIT_XATTR_MAX) : 0,
+	    .flags = buf == NULL };
+	if (name && strlcpy(q.name, name, sizeof (q.name)) >= sizeof (q.name))
+		return (ENAMETOOLONG);
+	fsr_reply_t p;
+	int err = exchange(r, &q, &p, NULL, buf);
+	if (!err || err == ERANGE) {
+		if (p.value[1] > ZFS_FSKIT_XATTR_MAX ||
+		    (!err && p.value[0] != (buf ? p.value[1] : 0)))
+			return (EPROTO);
+		*size = p.value[1];
+	}
+	return (err);
+}
+
+int
+zfs_fskit_remote_getxattr(zfs_fskit_remote_t *r, uint64_t obj,
+    const char *name, void *value, size_t *size)
+{
+	return (remote_xattr(r, obj, name, value, size));
+}
+
+int
+zfs_fskit_remote_listxattr(zfs_fskit_remote_t *r, uint64_t obj,
+    void *names, size_t *size)
+{
+	return (remote_xattr(r, obj, NULL, names, size));
+}
+
+int
+zfs_fskit_remote_setxattr(zfs_fskit_remote_t *r, uint64_t obj,
+    const char *name, const void *value, size_t size, uint32_t flags)
+{
+	if (size > ZFS_FSKIT_XATTR_MAX)
+		return (E2BIG);
+	if (size && !value)
+		return (EINVAL);
+	fsr_request_t q = { .op = FSR_SETXATTR, .obj = obj,
+	    .length = size, .flags = flags };
+	if (strlcpy(q.name, name, sizeof (q.name)) >= sizeof (q.name))
+		return (ENAMETOOLONG);
+	fsr_reply_t p;
+	return (exchange(r, &q, &p, value, NULL));
+}
+
+int
+zfs_fskit_remote_removexattr(zfs_fskit_remote_t *r, uint64_t obj, const char *name)
+{
+	fsr_request_t q = { .op = FSR_REMOVEXATTR, .obj = obj };
+	return (request(r, q, name, NULL, NULL));
 }

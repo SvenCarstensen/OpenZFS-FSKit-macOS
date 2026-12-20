@@ -170,6 +170,91 @@ create_directory(zfs_fskit_remote_t *r, uint64_t parent, const char *name)
 	return (object);
 }
 
+static void
+test_readdir_pages(zfs_fskit_remote_t *r, uint64_t dir, uint64_t file,
+    uint64_t subdirectory, uint64_t symlink)
+{
+	zfs_readdir_entry_t names[2], entries[2];
+	size_t count;
+	EXPECT(zfs_fskit_remote_readdir_batch(r, file, 0, false, names, 2,
+	    &count), ENOTDIR);
+	EXPECT(zfs_fskit_remote_readdir_batch(r, dir, 0, false, names, 2,
+	    &count), 0);
+	REQUIRE(count == 2 && names[0].dirent.next_cookie != 0 &&
+	    names[1].dirent.next_cookie != names[0].dirent.next_cookie);
+	REQUIRE(names[0].attrs.obj_id == 0 && names[1].attrs.obj_id == 0);
+
+	/* A partially filled FSKit packer resumes inside the previous batch. */
+	EXPECT(zfs_fskit_remote_readdir_batch(r, dir,
+	    names[0].dirent.next_cookie, true, entries, 2, &count), 0);
+	REQUIRE(count == 2 && entries[0].dirent.obj_id == names[1].dirent.obj_id);
+	REQUIRE(entries[0].dirent.next_cookie == names[1].dirent.next_cookie);
+	REQUIRE((entries[0].attrs.mode & S_IFMT) == names[1].attrs.mode);
+	REQUIRE(entries[0].attrs.obj_id == entries[0].dirent.obj_id &&
+	    entries[1].attrs.obj_id == entries[1].dirent.obj_id);
+	const zfs_readdir_entry_t *items[] = { &names[0], &entries[0], &entries[1] };
+	unsigned seen = 0;
+	for (size_t i = 0; i < sizeof (items) / sizeof (items[0]); i++) {
+		const zfs_readdir_entry_t *entry = items[i];
+		uint32_t type = entry->attrs.mode & S_IFMT;
+		if (!strcmp(entry->dirent.name, "part")) {
+			REQUIRE(entry->dirent.obj_id == file && type == S_IFREG);
+			seen |= 1;
+		} else if (!strcmp(entry->dirent.name, "nested")) {
+			REQUIRE(entry->dirent.obj_id == subdirectory && type == S_IFDIR);
+			seen |= 2;
+		} else {
+			REQUIRE(!strcmp(entry->dirent.name, "soft") &&
+			    entry->dirent.obj_id == symlink && type == S_IFLNK);
+			seen |= 4;
+		}
+	}
+	REQUIRE(seen == 7);
+	EXPECT(zfs_fskit_remote_readdir_batch(r, dir,
+	    names[1].dirent.next_cookie, true, entries, 2, &count), 0);
+	REQUIRE(count == 1);
+	EXPECT(zfs_fskit_remote_readdir_batch(r, dir,
+	    entries[0].dirent.next_cookie, false, entries, 2, &count), 0);
+	REQUIRE(count == 0);
+}
+
+static void
+test_readdir_without_handles(zfs_fskit_remote_t *r, uint64_t root)
+{
+	zfs_readdir_entry_t entries[2];
+	size_t count;
+	EXPECT(zfs_fskit_remote_readdir_batch(r, root, 0, true, entries, 2,
+	    &count), 0);
+	REQUIRE(count == 1 && !strcmp(entries[0].dirent.name, "data"));
+	zfs_item_attrs_t attr = entries[0].attrs;
+	REQUIRE(attr.obj_id == entries[0].dirent.obj_id && S_ISREG(attr.mode));
+	REQUIRE(attr.size == sizeof (expected) && attr.uid == getuid());
+	EXPECT(zfs_fskit_remote_getattr(r, attr.obj_id, &attr), ESTALE);
+}
+
+static void
+test_truncate_getattr(zfs_fskit_remote_t *r, uint64_t file, uint64_t dir)
+{
+	zfs_item_attrs_t attr, current;
+	bool consumed = true;
+	EXPECT(zfs_fskit_remote_truncate_getattr(r, file, UINT64_MAX, &attr,
+	    &consumed), EFBIG);
+	REQUIRE(!consumed);
+	EXPECT(zfs_fskit_remote_truncate_getattr(r, dir, UINT64_MAX, &attr,
+	    &consumed), 0);
+	REQUIRE(!consumed && attr.obj_id == dir && S_ISDIR(attr.mode));
+	EXPECT(zfs_fskit_remote_truncate_getattr(r, file, sizeof (expected),
+	    &attr, &consumed), 0);
+	REQUIRE(consumed && attr.obj_id == file && S_ISREG(attr.mode));
+	REQUIRE(attr.size == sizeof (expected) && attr.uid == getuid());
+	EXPECT(zfs_fskit_remote_getattr(r, file, &current), 0);
+	REQUIRE(attr.mode == current.mode && attr.nlink == current.nlink &&
+	    attr.mtime.tv_sec == current.mtime.tv_sec &&
+	    attr.mtime.tv_nsec == current.mtime.tv_nsec &&
+	    attr.ctime.tv_sec == current.ctime.tv_sec &&
+	    attr.ctime.tv_nsec == current.ctime.tv_nsec);
+}
+
 static int
 test_handles(void)
 {
@@ -314,6 +399,10 @@ main(int argc, char **argv)
 		char target[FSR_MAX_LINK];
 		EXPECT(zfs_fskit_remote_symlink(r, dir, "soft", "../data",
 		    getuid(), getgid(), &a), 0);
+		uint64_t nested = create_directory(r, dir, "nested");
+		test_readdir_pages(r, dir, obj, nested, a);
+		EXPECT(zfs_fskit_remote_unlink(r, dir, "nested", nested, true), 0);
+		EXPECT(zfs_fskit_remote_reclaim(r, nested), 0);
 		EXPECT(zfs_fskit_remote_readlink(r, a, target, 4), ERANGE);
 		EXPECT(zfs_fskit_remote_readlink(r, a, target, sizeof (target)), 0);
 		REQUIRE(!strcmp(target, "../data"));
@@ -328,7 +417,13 @@ main(int argc, char **argv)
 		EXPECT(zfs_fskit_remote_read(r, obj, sizeof (expected), 33, got,
 		    &actual), 0);
 		REQUIRE(actual == 32 && !memcmp(got, (char[32]){0}, 32));
-		EXPECT(zfs_fskit_remote_truncate(r, obj, sizeof (expected)), 0);
+		test_truncate_getattr(r, obj, dir);
+		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
+		    expected, 31, 0), ERANGE);
+		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
+		    expected, 32, ZFS_FSKIT_XATTR_CREATE), 0);
+		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
+		    expected, 32, ZFS_FSKIT_XATTR_CREATE), EEXIST);
 		EXPECT(zfs_fskit_remote_rename(r, dir, "part", obj, root, "data",
 		    0, false), 0);
 		EXPECT(zfs_fskit_remote_unlink(r, root, "folder", dir, true), 0);
@@ -337,13 +432,37 @@ main(int argc, char **argv)
 		EXPECT(zfs_fskit_remote_reclaim(r, obj), 0);
 		EXPECT(zfs_fskit_remote_getattr(r, obj, &attr), ESTALE);
 	}
+	test_readdir_without_handles(r, root);
+	size_t attr_len = 0;
+	EXPECT(zfs_fskit_remote_getxattr(r, 1, "com.apple.FinderInfo", NULL,
+	    &attr_len), ESTALE);
 	EXPECT(zfs_fskit_remote_lookup(r, root, "data", &obj), 0);
+	EXPECT(zfs_fskit_remote_getxattr(r, obj, "com.apple.FinderInfo", NULL,
+	    &attr_len), 0);
+	REQUIRE(attr_len == 32);
+	attr_len = 1;
+	EXPECT(zfs_fskit_remote_getxattr(r, obj, "com.apple.FinderInfo", got,
+	    &attr_len), ERANGE);
+	REQUIRE(attr_len == 32);
+	EXPECT(zfs_fskit_remote_getxattr(r, obj, "com.apple.FinderInfo", got,
+	    &attr_len), 0);
+	REQUIRE(attr_len == 32 && !memcmp(got, expected, attr_len));
+	EXPECT(zfs_fskit_remote_listxattr(r, obj, NULL, &attr_len), 0);
+	REQUIRE(attr_len == sizeof ("com.apple.FinderInfo"));
 	if (read_only) {
+		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
+		    expected, 32, 0), EROFS);
+		EXPECT(zfs_fskit_remote_removexattr(r, obj,
+		    "com.apple.FinderInfo"), EROFS);
 		EXPECT(zfs_fskit_remote_create(r, root, "denied", S_IFREG | 0600,
 		    getuid(), getgid(), &a), EROFS);
 		EXPECT(zfs_fskit_remote_write(r, obj, 0, 1, expected, &actual),
 		    EROFS);
 		EXPECT(zfs_fskit_remote_truncate(r, obj, 0), EROFS);
+		bool consumed = true;
+		EXPECT(zfs_fskit_remote_truncate_getattr(r, obj, 0, &attr,
+		    &consumed), EROFS);
+		REQUIRE(!consumed);
 		EXPECT(zfs_fskit_remote_unlink(r, root, "data", obj, false), EROFS);
 		EXPECT(zfs_fskit_remote_link(r, obj, root, "denied"), EROFS);
 		EXPECT(zfs_fskit_remote_symlink(r, root, "denied", "data",

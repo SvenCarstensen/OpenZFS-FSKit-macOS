@@ -51,6 +51,7 @@
 #include <sys/spa_impl.h>
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
+#include <sys/dsl_pool.h>
 #include <sys/dsl_prop.h>
 #include <sys/txg.h>
 #include <sys/zap.h>
@@ -66,7 +67,29 @@
 #include <libzutil.h>
 
 /* Serializes namespace transactions, lookups, and write registration. */
-static pthread_mutex_t bridge_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_rwlock_t bridge_lock = PTHREAD_RWLOCK_INITIALIZER;
+
+/* Independent data I/O shares a bridge lease. Keep each object's size,
+ * block growth and contents consistent even for non-RPC callers. Namespace,
+ * metadata, sync and teardown always take the exclusive bridge lease. */
+static pthread_mutex_t data_locks[64];
+static pthread_once_t data_once = PTHREAD_ONCE_INIT;
+
+static void
+init_data_locks(void)
+{
+	for (size_t i = 0; i < ARRAY_SIZE(data_locks); i++)
+		VERIFY0(pthread_mutex_init(&data_locks[i], NULL));
+}
+
+static pthread_mutex_t *
+data_lock(uint64_t obj)
+{
+	pthread_once(&data_once, init_data_locks);
+	pthread_mutex_t *lock = &data_locks[obj % ARRAY_SIZE(data_locks)];
+	pthread_mutex_lock(lock);
+	return (lock);
+}
 static spa_mode_t bridge_mode;
 
 /* ------------------------------------------------------------------ */
@@ -76,9 +99,9 @@ static spa_mode_t bridge_mode;
 void
 zfs_fskit_init(void)
 {
-	pthread_mutex_lock(&bridge_lock);
+	pthread_rwlock_wrlock(&bridge_lock);
 	if (bridge_mode != 0) {
-		pthread_mutex_unlock(&bridge_lock);
+		pthread_rwlock_unlock(&bridge_lock);
 		return;
 	}
 	/*
@@ -98,7 +121,7 @@ zfs_fskit_init(void)
 	char *fake_argv[] = { empty_arg, debug_arg, NULL };
 	dprintf_setup(&fake_argc, fake_argv);
 	bridge_mode = SPA_MODE_READ;
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	fprintf(stderr, "zfs_fskit: ZFS engine initialised (read-only)\n");
 }
 
@@ -106,14 +129,14 @@ int
 zfs_fskit_init_writable_engine(void)
 {
 	int error = 0;
-	pthread_mutex_lock(&bridge_lock);
+	pthread_rwlock_wrlock(&bridge_lock);
 	if (bridge_mode == SPA_MODE_READ) {
 		error = EBUSY;
 	} else if (bridge_mode == 0) {
 		bridge_mode = SPA_MODE_READ | SPA_MODE_WRITE;
 		kernel_init(bridge_mode);
 	}
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -692,9 +715,9 @@ setup_dataset_sa(objset_t *os, sa_attr_type_t **table)
 }
 
 static int
-open_dataset_sa(const char *poolname, objset_t **osp, sa_attr_type_t **table)
+open_dataset_sa_locked(const char *poolname, objset_t **osp,
+    sa_attr_type_t **table)
 {
-	pthread_mutex_lock(&bridge_lock);
 	int error = dmu_objset_hold(poolname, ds_sa_tag, osp);
 	if (error == 0) {
 		error = setup_dataset_sa(*osp, table);
@@ -702,8 +725,15 @@ open_dataset_sa(const char *poolname, objset_t **osp, sa_attr_type_t **table)
 			dmu_objset_rele(*osp, ds_sa_tag);
 	}
 	if (error != 0)
-		pthread_mutex_unlock(&bridge_lock);
+		pthread_rwlock_unlock(&bridge_lock);
 	return (error);
+}
+
+static int
+open_dataset_sa(const char *name, objset_t **os, sa_attr_type_t **table)
+{
+	pthread_rwlock_wrlock(&bridge_lock);
+	return (open_dataset_sa_locked(name, os, table));
 }
 
 static void
@@ -711,7 +741,7 @@ close_dataset_sa(objset_t *os)
 {
 	/* The objset owns its SA tables until it is evicted. */
 	dmu_objset_rele(os, ds_sa_tag);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 }
 
 static int
@@ -884,26 +914,132 @@ zfs_fskit_read(const char *poolname, uint64_t obj,
 		return (EINVAL);
 	objset_t *os;
 	sa_attr_type_t *table;
-	int rc = open_dataset_sa(poolname, &os, &table);
-	if (rc != 0)
+	pthread_mutex_t *lock = data_lock(obj);
+	pthread_rwlock_rdlock(&bridge_lock);
+	int rc = open_dataset_sa_locked(poolname, &os, &table);
+	if (rc != 0) {
+		pthread_mutex_unlock(lock);
 		return (rc);
+	}
 
 	sa_handle_t *hdl;
 	rc = open_item_sa(os, obj, &hdl);
 	if (rc == 0) {
-		zfs_item_attrs_t attrs;
-		rc = fill_attrs_from_sa(hdl, obj, table, &attrs);
+		uint64_t mode, size;
+		int count = 0;
+		sa_bulk_attr_t bulk[2];
+		SA_ADD_BULK_ATTR(bulk, count, table[ZPL_MODE], NULL, &mode, 8);
+		SA_ADD_BULK_ATTR(bulk, count, table[ZPL_SIZE], NULL, &size, 8);
+		rc = sa_bulk_lookup(hdl, bulk, count);
 		sa_handle_destroy(hdl);
-		if (rc == 0 && !S_ISREG(attrs.mode))
-			rc = S_ISDIR(attrs.mode) ? EISDIR : EINVAL;
-		if (rc == 0 && (uint64_t)offset < attrs.size && length != 0) {
-			length = MIN(length, attrs.size - (uint64_t)offset);
+		if (rc == 0 && !S_ISREG(mode))
+			rc = S_ISDIR(mode) ? EISDIR : EINVAL;
+		if (rc == 0 && (uint64_t)offset < size && length != 0) {
+			length = MIN(length, size - (uint64_t)offset);
 			rc = dmu_read(os, obj, (uint64_t)offset, length, buf,
 			    DMU_READ_PREFETCH);
 			if (rc == 0)
 				*actual_out = length;
 		}
 	}
+	close_dataset_sa(os);
+	pthread_mutex_unlock(lock);
+	return (rc);
+}
+
+static uint32_t
+dirent_mode(uint64_t value)
+{
+	switch (ZFS_DIRENT_TYPE(value)) {
+	case DT_REG: return (S_IFREG);
+	case DT_DIR: return (S_IFDIR);
+	case DT_LNK: return (S_IFLNK);
+	case DT_BLK: return (S_IFBLK);
+	case DT_CHR: return (S_IFCHR);
+	case DT_FIFO: return (S_IFIFO);
+	case DT_SOCK: return (S_IFSOCK);
+	default: return (0);
+	}
+}
+
+static int
+read_dirent_attrs(objset_t *os, sa_attr_type_t *table, uint64_t obj,
+    uint64_t value, bool with_attrs, zfs_item_attrs_t *attrs)
+{
+	if (!with_attrs) {
+		attrs->mode = dirent_mode(value);
+		if (attrs->mode != 0)
+			return (0);
+	}
+
+	sa_handle_t *hdl;
+	int rc = open_item_sa(os, obj, &hdl);
+	if (rc == 0) {
+		if (with_attrs) {
+			rc = fill_attrs_from_sa(hdl, obj, table, attrs);
+		} else {
+			uint64_t mode;
+			rc = sa_lookup(hdl, table[ZPL_MODE], &mode, sizeof (mode));
+			if (rc == 0)
+				attrs->mode = (uint32_t)(mode & S_IFMT);
+		}
+		sa_handle_destroy(hdl);
+	}
+	return (rc == ENOENT ? EIO : rc);
+}
+
+int
+zfs_fskit_readdir_batch(const char *poolname, uint64_t dir_obj,
+    uint64_t cookie, bool with_attrs, zfs_readdir_entry_t *entries,
+    size_t capacity, size_t *count)
+{
+	*count = 0;
+	if (capacity == 0)
+		return (EINVAL);
+
+	objset_t *os;
+	sa_attr_type_t *table;
+	int rc = open_dataset_sa(poolname, &os, &table);
+	if (rc != 0)
+		return (rc);
+
+	zap_attribute_t *za = zap_attribute_long_alloc();
+	zap_cursor_t zc;
+	zap_cursor_init_serialized(&zc, os, dir_obj, cookie);
+
+	while (*count < capacity) {
+		rc = zap_cursor_retrieve(&zc, za);
+		if (rc != 0) {
+			if (rc == ENOENT)
+				rc = 0;
+			break;
+		}
+		zfs_readdir_entry_t *entry = &entries[*count];
+		memset(entry, 0, sizeof (*entry));
+		uint64_t value = za->za_first_integer;
+		entry->dirent.obj_id = ZFS_DIRENT_OBJ(value);
+		if (za->za_integer_length != 8 || za->za_num_integers != 1 ||
+		    entry->dirent.obj_id == 0 || za->za_name[0] == '\0') {
+			rc = EIO;
+			break;
+		}
+		if (strlcpy(entry->dirent.name, za->za_name,
+		    sizeof (entry->dirent.name)) >= sizeof (entry->dirent.name)) {
+			rc = ENAMETOOLONG;
+			break;
+		}
+		rc = read_dirent_attrs(os, table, entry->dirent.obj_id, value,
+		    with_attrs, &entry->attrs);
+		if (rc != 0)
+			break;
+		entry->dirent.is_dir = S_ISDIR(entry->attrs.mode);
+		zap_cursor_advance(&zc);
+		entry->dirent.next_cookie = zap_cursor_serialize(&zc);
+		++*count;
+	}
+
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
 	close_dataset_sa(os);
 	return (rc);
 }
@@ -912,65 +1048,16 @@ int
 zfs_fskit_readdir_next(const char *poolname, uint64_t dir_obj,
     uint64_t cookie, zfs_dirent_t *ent, zfs_item_attrs_t *attrs_out)
 {
-	objset_t *os = NULL;
-	sa_attr_type_t *sa_table = NULL;
-	zap_cursor_t zc;
-	zap_attribute_t *za;
-	int rc;
-
-	rc = open_dataset_sa(poolname, &os, &sa_table);
-	if (rc != 0)
-		return (rc);
-
-	za = zap_attribute_alloc();
-	if (za == NULL) {
-		close_dataset_sa(os);
-		return (ENOMEM);
-	}
-
-	/*
-	 * cookie == 0  → FSDirectoryCookieInitial, start from the beginning.
-	 * cookie  > 0  → resume from serialised ZAP cursor position.
-	 */
-	if (cookie == 0)
-		zap_cursor_init(&zc, os, dir_obj);
-	else
-		zap_cursor_init_serialized(&zc, os, dir_obj, cookie);
-
-	rc = zap_cursor_retrieve(&zc, za);
-	if (rc != 0) {
-		/* ENOENT = end of directory. */
-		zap_cursor_fini(&zc);
-		zap_attribute_free(za);
-		close_dataset_sa(os);
-		return (rc);
-	}
-
-	zap_cursor_advance(&zc);
-	ent->next_cookie = zap_cursor_serialize(&zc);
-	zap_cursor_fini(&zc);
-
-	uint64_t child_obj = ZFS_DIRENT_OBJ(za->za_first_integer);
-	strlcpy(ent->name, za->za_name, sizeof (ent->name));
-	ent->obj_id = child_obj;
-	ent->is_dir = ZFS_DIRENT_TYPE(za->za_first_integer) == DT_DIR;
-
-	if (attrs_out != NULL && sa_table != NULL) {
-		sa_handle_t *hdl = NULL;
-		rc = open_item_sa(os, child_obj, &hdl);
-		if (rc == 0) {
-			memset(attrs_out, 0, sizeof (*attrs_out));
-			rc = fill_attrs_from_sa(hdl, child_obj, sa_table,
-			    attrs_out);
-			if (rc == 0)
-				ent->is_dir = S_ISDIR(attrs_out->mode);
-			sa_handle_destroy(hdl);
-		}
-	}
-
-	zap_attribute_free(za);
-	close_dataset_sa(os);
-	return (rc);
+	zfs_readdir_entry_t entry;
+	size_t count;
+	int rc = zfs_fskit_readdir_batch(poolname, dir_obj, cookie,
+	    attrs_out != NULL, &entry, 1, &count);
+	if (rc != 0 || count == 0)
+		return (rc != 0 ? rc : ENOENT);
+	*ent = entry.dirent;
+	if (attrs_out != NULL)
+		*attrs_out = entry.attrs;
+	return (0);
 }
 
 typedef struct test_vdev {
@@ -1272,20 +1359,20 @@ enable_writes(const char *pool, uint64_t expected_guid,
 	    expected_guid == 0 || count == 0)
 		return (EINVAL);
 
-	pthread_mutex_lock(&bridge_lock);
+	pthread_rwlock_wrlock(&bridge_lock);
 	int error = 0;
 	if (!(bridge_mode & SPA_MODE_WRITE))
 		error = EROFS;
 	else if (find_writable_dataset(pool) != NULL)
 		error = EBUSY;
 	if (error != 0) {
-		pthread_mutex_unlock(&bridge_lock);
+		pthread_rwlock_unlock(&bridge_lock);
 		return (error);
 	}
 
 	writable_dataset_t *ds = calloc(1, sizeof (*ds));
 	if (ds == NULL) {
-		pthread_mutex_unlock(&bridge_lock);
+		pthread_rwlock_unlock(&bridge_lock);
 		return (ENOMEM);
 	}
 	ds->guid = expected_guid;
@@ -1367,7 +1454,7 @@ enable_writes(const char *pool, uint64_t expected_guid,
 	} else {
 		free_writable_dataset(ds);
 	}
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -1394,7 +1481,7 @@ zfs_fskit_enable_disk_writes(const char *pool, uint64_t guid, uint64_t top_guid,
 void
 zfs_fskit_disable_test_writes(const char *pool)
 {
-	pthread_mutex_lock(&bridge_lock);
+	pthread_rwlock_wrlock(&bridge_lock);
 	writable_dataset_t **link = &writable_datasets;
 	while (*link != NULL && strcmp((*link)->name, pool) != 0)
 		link = &(*link)->next;
@@ -1403,31 +1490,37 @@ zfs_fskit_disable_test_writes(const char *pool)
 		*link = ds->next;
 		free_writable_dataset(ds);
 	}
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 }
 
 void
 zfs_fskit_fini_writable_engine(void)
 {
-	pthread_mutex_lock(&bridge_lock);
+	pthread_rwlock_wrlock(&bridge_lock);
 	if ((bridge_mode & SPA_MODE_WRITE) && writable_datasets == NULL) {
 		kernel_fini();
 		bridge_mode = 0;
 	}
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
+}
+
+static int
+begin_mutation_locked(const char *pool, writable_dataset_t **ds_out)
+{
+	writable_dataset_t *ds = find_writable_dataset(pool);
+	int error = ds != NULL ? verify_writable_pool(ds, ds->os->os_spa) : EROFS;
+	if (error != 0)
+		pthread_rwlock_unlock(&bridge_lock);
+	else
+		*ds_out = ds;
+	return (error);
 }
 
 static int
 begin_mutation(const char *pool, writable_dataset_t **ds_out)
 {
-	pthread_mutex_lock(&bridge_lock);
-	writable_dataset_t *ds = find_writable_dataset(pool);
-	int error = ds != NULL ? verify_writable_pool(ds, ds->os->os_spa) : EROFS;
-	if (error != 0)
-		pthread_mutex_unlock(&bridge_lock);
-	else
-		*ds_out = ds;
-	return (error);
+	pthread_rwlock_wrlock(&bridge_lock);
+	return (begin_mutation_locked(pool, ds_out));
 }
 
 typedef struct mutation_item {
@@ -1730,8 +1823,7 @@ create_item(const char *pool, uint64_t parent, const char *name,
 		    DMU_OT_SA, bonus, dnodesize, tx);
 	} else {
 		obj = dmu_object_alloc_dnsize(ds->os, DMU_OT_PLAIN_FILE_CONTENTS,
-		    S_ISREG(mode) ? ds->os->os_recordsize : 0,
-		    DMU_OT_SA, bonus, dnodesize, tx);
+		    0, DMU_OT_SA, bonus, dnodesize, tx);
 	}
 	uint64_t timestamp[2];
 	mutation_time(timestamp);
@@ -1750,7 +1842,7 @@ create_item(const char *pool, uint64_t parent, const char *name,
 		*obj_out = obj;
 out:
 	mutation_item_close(&dir);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -1856,6 +1948,58 @@ update_file_data(writable_dataset_t *ds, const mutation_item_t *item,
 	VERIFY0(sa_bulk_update(item->hdl, bulk, count, tx));
 }
 
+static uint32_t
+file_block_size(const mutation_item_t *item)
+{
+	uint32_t size;
+	u_longlong_t blocks;
+	dmu_object_size_from_db(sa_get_db(item->hdl), &size, &blocks);
+	return (size);
+}
+
+/* A single data block can grow as the file extends, as in the ZPL. */
+static uint64_t
+file_block_growth(writable_dataset_t *ds, const mutation_item_t *item,
+    uint64_t end)
+{
+	if (end <= item->size)
+		return (0);
+	uint32_t current = file_block_size(item);
+	if (end <= current || item->size > current)
+		return (0);
+
+	uint64_t limit = ds->os->os_recordsize;
+	/* A lower recordsize can leave a non-power-of-two block in use. */
+	if (current > limit && !ISP2(current))
+		limit = 1ULL << highbit64(current);
+	if (limit <= current)
+		return (0);
+	return (MIN(limit, P2ROUNDUP(end, SPA_MINBLOCKSIZE)));
+}
+
+static void
+hold_file_block_growth(dmu_tx_t *tx, uint64_t obj, uint64_t size)
+{
+	if (size != 0) {
+		/* Check block zero for I/O errors before the resize reads it. */
+		dmu_tx_hold_write(tx, obj, 0, 1);
+		dmu_tx_hold_space(tx, size);
+	}
+}
+
+static int
+grow_file_block(writable_dataset_t *ds, const mutation_item_t *item,
+    uint64_t size, dmu_tx_t *tx)
+{
+	if (size == 0)
+		return (0);
+	int error = dmu_object_set_blocksize(ds->os, item->obj, size, 0, tx);
+	/* DMU can continue with the old geometry when it is a power of two. */
+	if (error == ENOTSUP && ISP2(file_block_size(item)))
+		return (0);
+	return (error);
+}
+
 int
 zfs_fskit_write(const char *pool, uint64_t obj, off_t offset, size_t length,
     const void *buf, size_t *actual)
@@ -1866,9 +2010,13 @@ zfs_fskit_write(const char *pool, uint64_t obj, off_t offset, size_t length,
 	if (length > INT64_MAX - (uint64_t)offset)
 		return (EFBIG);
 	writable_dataset_t *ds;
-	int error = begin_mutation(pool, &ds);
-	if (error != 0)
+	pthread_mutex_t *lock = data_lock(obj);
+	pthread_rwlock_rdlock(&bridge_lock);
+	int error = begin_mutation_locked(pool, &ds);
+	if (error != 0) {
+		pthread_mutex_unlock(lock);
 		return (error);
+	}
 
 	mutation_item_t item = {0};
 	error = mutation_item_open(ds, obj, &item);
@@ -1877,17 +2025,26 @@ zfs_fskit_write(const char *pool, uint64_t obj, off_t offset, size_t length,
 	if (error == 0 && (item.flags & ZFS_APPENDONLY) &&
 	    (uint64_t)offset != item.size)
 		error = EPERM;
+	uint64_t growth = error == 0 && length != 0 ?
+	    file_block_growth(ds, &item, (uint64_t)offset + length) : 0;
 	while (error == 0 && *actual < length) {
 		uint64_t start = (uint64_t)offset + *actual;
 		size_t chunk = MIN(length - *actual, DMU_MAX_ACCESS / 2);
 		dmu_tx_t *tx = dmu_tx_create(ds->os);
 		dmu_tx_hold_write(tx, obj, start, (int)chunk);
 		dmu_tx_hold_sa(tx, item.hdl, B_FALSE);
+		hold_file_block_growth(tx, obj, growth);
 		error = dmu_tx_assign(tx, DMU_TX_WAIT);
 		if (error != 0) {
 			dmu_tx_abort(tx);
 			break;
 		}
+		error = grow_file_block(ds, &item, growth, tx);
+		if (error != 0) {
+			error = commit_mutation(ds, tx, error);
+			break;
+		}
+		growth = 0;
 		dmu_write(ds->os, obj, start, chunk,
 		    (const char *)buf + *actual, tx, 0);
 		item.size = MAX(item.size, start + chunk);
@@ -1896,7 +2053,8 @@ zfs_fskit_write(const char *pool, uint64_t obj, off_t offset, size_t length,
 		error = commit_mutation(ds, tx, 0);
 	}
 	mutation_item_close(&item);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
+	pthread_mutex_unlock(lock);
 	return (error);
 }
 
@@ -1916,8 +2074,10 @@ zfs_fskit_truncate(const char *pool, uint64_t obj, uint64_t size)
 	if (error == 0 && (item.flags & ZFS_APPENDONLY))
 		error = EPERM;
 	if (error == 0 && size != item.size) {
+		uint64_t growth = file_block_growth(ds, &item, size);
 		dmu_tx_t *tx = dmu_tx_create(ds->os);
 		dmu_tx_hold_sa(tx, item.hdl, B_FALSE);
+		hold_file_block_growth(tx, obj, growth);
 		if (size < item.size) {
 			dmu_tx_hold_free(tx, obj, size, DMU_OBJECT_END);
 			dmu_tx_mark_netfree(tx);
@@ -1929,6 +2089,8 @@ zfs_fskit_truncate(const char *pool, uint64_t obj, uint64_t size)
 			if (size < item.size) {
 				error = dmu_free_range(ds->os, obj, size,
 				    DMU_OBJECT_END, tx);
+			} else {
+				error = grow_file_block(ds, &item, growth, tx);
 			}
 			if (error == 0)
 				update_file_data(ds, &item, size, tx);
@@ -1936,7 +2098,7 @@ zfs_fskit_truncate(const char *pool, uint64_t obj, uint64_t size)
 		}
 	}
 	mutation_item_close(&item);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -2057,7 +2219,7 @@ zfs_fskit_link(const char *pool, uint64_t obj, uint64_t parent,
 out:
 	mutation_item_close(&item);
 	mutation_item_close(&dir);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -2123,7 +2285,7 @@ zfs_fskit_unlink(const char *pool, uint64_t parent, const char *name,
 out:
 	mutation_item_close(&item);
 	mutation_item_close(&dir);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -2308,7 +2470,7 @@ out:
 	mutation_item_close(&moving);
 	mutation_item_close(&to);
 	mutation_item_close(&from);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -2363,7 +2525,7 @@ zfs_fskit_reclaim(const char *pool, uint64_t obj)
 		error = reclaim_unlinked(ds, obj);
 	else if (error == ENOENT)
 		error = 0;
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 
@@ -2402,14 +2564,585 @@ zfs_fskit_drain_unlinked(const char *pool)
 			error = EIO;
 	}
 	zap_attribute_free(entry);
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
+}
+
+#define	XATTR_MAC_PREFIX	"macos:"
+#define	XATTR_MAC_PREFIX_LEN	(sizeof (XATTR_MAC_PREFIX) - 1)
+#define	XATTR_FINDER_INFO	"com.apple.FinderInfo"
+#define	XATTR_RESOURCE_FORK	"com.apple.ResourceFork"
+
+typedef struct fskit_xattrs {
+	sa_handle_t *hdl;
+	nvlist_t *values;
+	uint64_t legacy_dir;
+	size_t packed_size;
+} fskit_xattrs_t;
+
+static bool
+xattr_has_prefix(const char *name, const char *prefix)
+{
+	return (strncmp(name, prefix, strlen(prefix)) == 0);
+}
+
+static int
+xattr_validate_name(const char *name)
+{
+	if (name == NULL || name[0] == '\0')
+		return (EINVAL);
+	if (strnlen(name, ZFS_FSKIT_XATTR_NAME_MAX + 1) >
+	    ZFS_FSKIT_XATTR_NAME_MAX)
+		return (ENAMETOOLONG);
+	if (strchr(name, '/') != NULL || strcmp(name, ".") == 0 ||
+	    strcmp(name, "..") == 0)
+		return (EINVAL);
+	if (xattr_has_prefix(name, XATTR_MAC_PREFIX) ||
+	    xattr_has_prefix(name, "com.apple.system.") ||
+	    xattr_has_prefix(name, "security.") ||
+	    xattr_has_prefix(name, "system.") ||
+	    xattr_has_prefix(name, "trusted."))
+		return (EPERM);
+	return (0);
+}
+
+static int
+xattr_mode_access(uint64_t mode, uint64_t uid, uint64_t gid, bool write)
+{
+	uid_t euid = geteuid();
+	if (euid == 0)
+		return (0);
+	unsigned int shift = 0;
+	if (uid == euid) {
+		shift = 6;
+	} else if (gid == getegid()) {
+		shift = 3;
+	} else {
+		int count = getgroups(0, NULL);
+		if (count < 0)
+			return (errno);
+		gid_t *groups = count > 0 ? calloc((size_t)count,
+		    sizeof (*groups)) : NULL;
+		if (count > 0 && groups == NULL)
+			return (ENOMEM);
+		int actual = count > 0 ? getgroups(count, groups) : 0;
+		int error = actual < 0 ? errno : 0;
+		for (int i = 0; i < actual; i++) {
+			if (gid == groups[i]) {
+				shift = 3;
+				break;
+			}
+		}
+		free(groups);
+		if (error != 0)
+			return (error);
+	}
+	return ((mode & ((write ? S_IWOTH : S_IROTH) << shift)) ?
+	    0 : EACCES);
+}
+
+static uint32_t
+xattr_xdr_word(const unsigned char *data)
+{
+	return (((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+	    ((uint32_t)data[2] << 8) | data[3]);
+}
+
+/*
+ * ZPL_DXATTR contains an XDR nvlist of byte arrays (zfs_sa_set_xattr()).
+ * The generic decoder accepts arbitrary nvpair types and does not check the
+ * encoded pair length. Check the flat DXATTR format before invoking it.
+ */
+static int
+xattr_unpack(char *packed, size_t length, nvlist_t **values)
+{
+	const unsigned char *data = (const unsigned char *)packed;
+	if (length < 20 || data[0] != NV_ENCODE_XDR || data[1] > 1 ||
+	    data[2] != 0 || data[3] != 0 ||
+	    xattr_xdr_word(data + 4) != NV_VERSION ||
+	    xattr_xdr_word(data + 8) != NV_UNIQUE_NAME)
+		return (EIO);
+
+	size_t remaining = length - 12;
+	size_t count = 0;
+	data += 12;
+	while (remaining > 8) {
+		if (remaining < 20)
+			return (EIO);
+		size_t encoded_size = xattr_xdr_word(data);
+		size_t decoded_size = xattr_xdr_word(data + 4);
+		size_t name_size = xattr_xdr_word(data + 8);
+		if (name_size == 0 || name_size >= INT16_MAX ||
+		    name_size > remaining - 20)
+			return (EIO);
+		size_t value_offset = 20 + NV_ALIGN4(name_size);
+		if (value_offset > encoded_size || encoded_size > remaining ||
+		    memchr(data + 12, '\0', name_size) != NULL ||
+		    xattr_xdr_word(data + value_offset - 8) != DATA_TYPE_BYTE_ARRAY)
+			return (EIO);
+		size_t value_size = xattr_xdr_word(data + value_offset - 4);
+		if (value_size > remaining - value_offset ||
+		    encoded_size != value_offset + NV_ALIGN4(value_size) ||
+		    decoded_size != NV_ALIGN(sizeof (nvpair_t) + name_size + 1) +
+		    NV_ALIGN(value_size))
+			return (EIO);
+		data += encoded_size;
+		remaining -= encoded_size;
+		count++;
+	}
+	if (remaining != 8 || xattr_xdr_word(data) != 0 ||
+	    xattr_xdr_word(data + 4) != 0)
+		return (EIO);
+
+	int error = nvlist_unpack(packed, length, values, KM_SLEEP);
+	if (error != 0)
+		return (error == ENOMEM ? error : EIO);
+
+	nvlist_t *seen;
+	error = nvlist_alloc(&seen, NV_UNIQUE_NAME, KM_SLEEP);
+	if (error != 0)
+		return (error);
+	size_t decoded_count = 0;
+	for (nvpair_t *pair = nvlist_next_nvpair(*values, NULL); pair != NULL;
+	    pair = nvlist_next_nvpair(*values, pair)) {
+		const char *name = nvpair_name(pair);
+		if (nvlist_lookup_boolean(seen, name) == 0) {
+			error = EIO;
+			break;
+		}
+		error = nvlist_add_boolean(seen, name);
+		if (error != 0)
+			break;
+		decoded_count++;
+	}
+	nvlist_free(seen);
+	return (error != 0 ? error : (count == decoded_count ? 0 : EIO));
+}
+
+static int
+xattr_legacy_item(objset_t *os, sa_attr_type_t *table, uint64_t obj,
+    uint64_t parent, bool directory, uint64_t *size)
+{
+	sa_handle_t *hdl;
+	int error = open_item_sa(os, obj, &hdl);
+	if (error != 0)
+		return (error == ENOENT ? EIO : error);
+	uint64_t mode, flags, stored_parent;
+	sa_bulk_attr_t bulk[4];
+	int count = 0;
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_MODE], NULL, &mode, 8);
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_FLAGS], NULL, &flags, 8);
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_PARENT], NULL, &stored_parent, 8);
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_SIZE], NULL, size, 8);
+	error = sa_bulk_lookup(hdl, bulk, count);
+	dmu_object_info_t info;
+	sa_object_info(hdl, &info);
+	sa_handle_destroy(hdl);
+	if (error == 0 && (stored_parent != parent || !(flags & ZFS_XATTR) ||
+	    (directory ? !S_ISDIR(mode) ||
+	    info.doi_type != DMU_OT_DIRECTORY_CONTENTS : !S_ISREG(mode) ||
+	    info.doi_type != DMU_OT_PLAIN_FILE_CONTENTS)))
+		error = EIO;
+	return (error == ENOENT ? EIO : error);
+}
+
+static int
+xattr_open(objset_t *os, sa_attr_type_t *table, uint64_t obj,
+    bool write, fskit_xattrs_t *attrs)
+{
+	uint64_t property;
+	const char *propname = zfs_prop_to_name(ZFS_PROP_XATTR);
+	/* Read handles already hold the DSL configuration lock. */
+	dsl_pool_t *dp = dmu_objset_pool(os);
+	if (write)
+		dsl_pool_config_enter(dp, FTAG);
+	int error = dsl_prop_get_int_ds(dmu_objset_ds(os), propname, &property);
+	if (write)
+		dsl_pool_config_exit(dp, FTAG);
+	if (error != 0)
+		return (error);
+	if (property == ZFS_XATTR_OFF || (write && property != ZFS_XATTR_SA))
+		return (ENOTSUP);
+
+	error = open_item_sa(os, obj, &attrs->hdl);
+	if (error != 0)
+		return (error);
+	uint64_t mode, flags, uid, gid;
+	sa_bulk_attr_t bulk[4];
+	int count = 0;
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_MODE], NULL, &mode, 8);
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_FLAGS], NULL, &flags, 8);
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_UID], NULL, &uid, 8);
+	SA_ADD_BULK_ATTR(bulk, count, table[ZPL_GID], NULL, &gid, 8);
+	error = sa_bulk_lookup(attrs->hdl, bulk, count);
+	if (error != 0)
+		return (error);
+	if ((flags & ZFS_XATTR) != 0)
+		return (ENOTSUP);
+	if (write && (flags & (ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY)))
+		return (EPERM);
+	/*
+	 * The service authenticates a single uid. Only trivial ACLs can be
+	 * authorized using that uid and its POSIX groups and mode bits.
+	 */
+	if (!(flags & ZFS_ACL_TRIVIAL) && geteuid() != 0)
+		return (EACCES);
+	error = xattr_mode_access(mode, uid, gid, write);
+	if (error != 0)
+		return (error);
+
+	error = sa_lookup(attrs->hdl, table[ZPL_XATTR], &attrs->legacy_dir, 8);
+	if (error != 0 && error != ENOENT)
+		return (error);
+	if (attrs->legacy_dir != 0) {
+		uint64_t size;
+		error = xattr_legacy_item(os, table, attrs->legacy_dir, obj,
+		    true, &size);
+		if (error != 0)
+			return (error);
+	}
+
+	if (SA_BONUSTYPE_FROM_DB(sa_get_db(attrs->hdl)) != DMU_OT_SA)
+		return (write ? ENOTSUP :
+		    nvlist_alloc(&attrs->values, NV_UNIQUE_NAME, KM_SLEEP));
+	int encoded_size;
+	error = sa_size(attrs->hdl, table[ZPL_DXATTR], &encoded_size);
+	if (error == ENOENT)
+		return (nvlist_alloc(&attrs->values, NV_UNIQUE_NAME, KM_SLEEP));
+	if (error != 0)
+		return (error);
+	if (encoded_size <= 0 || encoded_size > SA_ATTR_MAX_LEN)
+		return (EIO);
+	char *packed = malloc((size_t)encoded_size);
+	if (packed == NULL)
+		return (ENOMEM);
+	error = sa_lookup(attrs->hdl, table[ZPL_DXATTR], packed, encoded_size);
+	if (error == 0) {
+		attrs->packed_size = encoded_size;
+		error = xattr_unpack(packed, encoded_size, &attrs->values);
+	}
+	free(packed);
+	return (error);
+}
+
+static void
+xattr_close(fskit_xattrs_t *attrs)
+{
+	nvlist_free(attrs->values);
+	if (attrs->hdl != NULL)
+		sa_handle_destroy(attrs->hdl);
+}
+
+static int
+xattr_legacy_lookup(objset_t *os, uint64_t directory, const char *name,
+    uint64_t *obj)
+{
+	if (directory == 0)
+		return (ENOATTR);
+	uint64_t value;
+	int error = zap_lookup(os, directory, name, 8, 1, &value);
+	if (error == ENOENT)
+		return (ENOATTR);
+	if (error != 0)
+		return (error);
+	*obj = ZFS_DIRENT_OBJ(value);
+	return (*obj != 0 ? 0 : EIO);
+}
+
+static int
+xattr_read_value(objset_t *os, sa_attr_type_t *table, fskit_xattrs_t *attrs,
+    const char *name, void *value, size_t *size)
+{
+	uchar_t *bytes;
+	uint_t length;
+	int error = nvlist_lookup_byte_array(attrs->values, name, &bytes,
+	    &length);
+	size_t capacity = value == NULL ? 0 : *size;
+	if (error == 0) {
+		*size = length;
+		if (value != NULL && capacity < length)
+			return (ERANGE);
+		if (value != NULL && length != 0)
+			memcpy(value, bytes, length);
+		return (0);
+	}
+	if (error != ENOENT)
+		return (error);
+
+	uint64_t obj, legacy_size;
+	error = xattr_legacy_lookup(os, attrs->legacy_dir, name, &obj);
+	if (error == 0)
+		error = xattr_legacy_item(os, table, obj, attrs->legacy_dir,
+		    false, &legacy_size);
+	if (error != 0)
+		return (error);
+	if (legacy_size > ZFS_FSKIT_XATTR_MAX)
+		return (EFBIG);
+	*size = (size_t)legacy_size;
+	if (value == NULL || legacy_size == 0)
+		return (0);
+	if (capacity < legacy_size)
+		return (ERANGE);
+	return (dmu_read(os, obj, 0, legacy_size, value, DMU_READ_PREFETCH));
+}
+
+int
+zfs_fskit_getxattr(const char *pool, uint64_t obj, const char *name,
+    void *value, size_t *size)
+{
+	int error = xattr_validate_name(name);
+	if (error != 0)
+		return (error);
+	if (size == NULL)
+		return (EINVAL);
+
+	objset_t *os;
+	sa_attr_type_t *table;
+	error = open_dataset_sa(pool, &os, &table);
+	if (error != 0)
+		return (error);
+	fskit_xattrs_t attrs = {0};
+	error = xattr_open(os, table, obj, false, &attrs);
+	if (error == 0) {
+		char key[XATTR_MAC_PREFIX_LEN + ZFS_FSKIT_XATTR_NAME_MAX + 1];
+		(void) snprintf(key, sizeof (key), XATTR_MAC_PREFIX "%s", name);
+		error = xattr_read_value(os, table, &attrs, key, value, size);
+		if (error == ENOATTR)
+			error = xattr_read_value(os, table, &attrs, name, value, size);
+	}
+	xattr_close(&attrs);
+	close_dataset_sa(os);
+	return (error);
+}
+
+static int
+xattr_list_add(nvlist_t *names, const char *key, size_t *length)
+{
+	const char *name = xattr_has_prefix(key, XATTR_MAC_PREFIX) ?
+	    key + XATTR_MAC_PREFIX_LEN : key;
+	if (xattr_validate_name(name) != 0 ||
+	    nvlist_lookup_boolean(names, name) == 0)
+		return (0);
+	size_t stride = strlen(name) + 1;
+	if (stride > ZFS_FSKIT_XATTR_MAX - *length)
+		return (E2BIG);
+	*length += stride;
+	return (nvlist_add_boolean(names, name));
+}
+
+static int
+xattr_list_legacy(objset_t *os, uint64_t dir, nvlist_t *names, size_t *length)
+{
+	zap_cursor_t cursor;
+	zap_attribute_t *entry = zap_attribute_alloc();
+	zap_cursor_init(&cursor, os, dir);
+	int error;
+	while ((error = zap_cursor_retrieve(&cursor, entry)) == 0) {
+		if (entry->za_integer_length != 8 || entry->za_num_integers != 1 ||
+		    ZFS_DIRENT_OBJ(entry->za_first_integer) == 0) {
+			error = EIO;
+			break;
+		}
+		error = xattr_list_add(names, entry->za_name, length);
+		if (error != 0)
+			break;
+		zap_cursor_advance(&cursor);
+	}
+	zap_cursor_fini(&cursor);
+	zap_attribute_free(entry);
+	return (error == ENOENT ? 0 : error);
+}
+
+int
+zfs_fskit_listxattr(const char *pool, uint64_t obj, void *names, size_t *size)
+{
+	if (size == NULL)
+		return (EINVAL);
+	objset_t *os;
+	sa_attr_type_t *table;
+	int error = open_dataset_sa(pool, &os, &table);
+	if (error != 0)
+		return (error);
+	fskit_xattrs_t attrs = {0};
+	nvlist_t *visible = NULL;
+	size_t length = 0;
+	error = xattr_open(os, table, obj, false, &attrs);
+	if (error == 0)
+		error = nvlist_alloc(&visible, NV_UNIQUE_NAME, KM_SLEEP);
+	if (error == 0) {
+		for (nvpair_t *pair = nvlist_next_nvpair(attrs.values, NULL);
+		    pair != NULL && error == 0;
+		    pair = nvlist_next_nvpair(attrs.values, pair)) {
+			error = xattr_list_add(visible, nvpair_name(pair), &length);
+		}
+	}
+	if (error == 0 && attrs.legacy_dir != 0)
+		error = xattr_list_legacy(os, attrs.legacy_dir, visible, &length);
+	if (error == 0) {
+		if (names != NULL && *size < length) {
+			error = ERANGE;
+		} else if (names != NULL) {
+			char *out = names;
+			for (nvpair_t *pair = nvlist_next_nvpair(visible, NULL);
+			    pair != NULL; pair = nvlist_next_nvpair(visible, pair)) {
+				const char *name = nvpair_name(pair);
+				size_t stride = strlen(name) + 1;
+				memcpy(out, name, stride);
+				out += stride;
+			}
+		}
+		*size = length;
+	}
+	nvlist_free(visible);
+	xattr_close(&attrs);
+	close_dataset_sa(os);
+	return (error);
+}
+
+static int
+xattr_check_growth(fskit_xattrs_t *attrs, size_t size)
+{
+	if (size > SA_ATTR_MAX_LEN)
+		return (EFBIG);
+	if (size <= attrs->packed_size)
+		return (0);
+
+	/*
+	 * Leave room for other SAs and layout headers. A layout rewrite can
+	 * dirty the bonus buffer before discovering an oversized spill block.
+	 */
+	dmu_object_info_t info;
+	sa_object_info(attrs->hdl, &info);
+	size_t used = info.doi_bonus_size;
+	dmu_buf_t *spill;
+	int error = dmu_spill_hold_existing(sa_get_db(attrs->hdl), FTAG, &spill);
+	if (error == 0) {
+		used += spill->db_size;
+		dmu_buf_rele(spill, FTAG);
+	} else if (error != ENOENT) {
+		return (error);
+	}
+	size_t growth = NV_ALIGN(size) - NV_ALIGN(attrs->packed_size);
+	return (used + growth + 16 <= SPA_OLD_MAXBLOCKSIZE ? 0 : EFBIG);
+}
+
+static int
+xattr_store(writable_dataset_t *ds, fskit_xattrs_t *attrs, bool remove)
+{
+	size_t size;
+	int error = nvlist_size(attrs->values, &size, NV_ENCODE_XDR);
+	if (error == 0)
+		error = xattr_check_growth(attrs, size);
+	if (error != 0)
+		return (error);
+	char *packed = malloc(size);
+	if (packed == NULL)
+		return (ENOMEM);
+	error = nvlist_pack(attrs->values, &packed, &size, NV_ENCODE_XDR,
+	    KM_SLEEP);
+	if (error == 0) {
+		dmu_tx_t *tx = dmu_tx_create(ds->os);
+		dmu_tx_hold_sa(tx, attrs->hdl, B_TRUE);
+		if (remove)
+			dmu_tx_mark_netfree(tx);
+		error = dmu_tx_assign(tx, DMU_TX_WAIT);
+		if (error != 0) {
+			dmu_tx_abort(tx);
+		} else {
+			int count = 0;
+			uint64_t ctime[2];
+			sa_bulk_attr_t bulk[2];
+			mutation_time(ctime);
+			SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_DXATTR],
+			    NULL, packed, size);
+			SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CTIME],
+			    NULL, ctime, sizeof (ctime));
+			error = sa_bulk_update(attrs->hdl, bulk, count, tx);
+			error = commit_mutation(ds, tx, error);
+		}
+	}
+	free(packed);
+	return (error);
+}
+
+static int
+xattr_change(const char *pool, uint64_t obj, const char *name,
+    const void *value, size_t size, uint32_t flags, bool remove)
+{
+	int error = xattr_validate_name(name);
+	if (error != 0)
+		return (error);
+	if ((flags != 0 && flags != ZFS_FSKIT_XATTR_CREATE &&
+	    flags != ZFS_FSKIT_XATTR_REPLACE) || (value == NULL && size != 0))
+		return (EINVAL);
+	if (size > ZFS_FSKIT_XATTR_MAX)
+		return (EFBIG);
+	if (!remove && strcmp(name, XATTR_FINDER_INFO) == 0 && size != 32)
+		return (ERANGE);
+
+	writable_dataset_t *ds;
+	error = begin_mutation(pool, &ds);
+	if (error != 0)
+		return (error);
+	fskit_xattrs_t attrs = {0};
+	error = xattr_open(ds->os, ds->table, obj, true, &attrs);
+	if (error != 0)
+		goto out;
+
+	char key[XATTR_MAC_PREFIX_LEN + ZFS_FSKIT_XATTR_NAME_MAX + 1];
+	(void) snprintf(key, sizeof (key), XATTR_MAC_PREFIX "%s", name);
+	bool canonical = nvlist_exists(attrs.values, key);
+	bool unprefixed = nvlist_exists(attrs.values, name);
+	uint64_t legacy_obj;
+	int legacy = xattr_legacy_lookup(ds->os, attrs.legacy_dir, key, &legacy_obj);
+	if (legacy == ENOATTR) {
+		legacy = xattr_legacy_lookup(ds->os, attrs.legacy_dir, name,
+		    &legacy_obj);
+	}
+	if (legacy != 0 && legacy != ENOATTR) {
+		error = legacy;
+	} else if (flags == ZFS_FSKIT_XATTR_CREATE &&
+	    (canonical || unprefixed || legacy == 0)) {
+		error = EEXIST;
+	} else if (legacy == 0 || (remove && canonical && unprefixed)) {
+		error = ENOTSUP;
+	} else if (!canonical && !unprefixed &&
+	    (remove || flags == ZFS_FSKIT_XATTR_REPLACE)) {
+		error = ENOATTR;
+	} else if (!remove && strcmp(name, XATTR_RESOURCE_FORK) == 0) {
+		/* macOS kernel ZPL requires a directory entry for this stream. */
+		error = ENOTSUP;
+	} else {
+		const char *stored = unprefixed && !canonical ? name : key;
+		error = remove ? nvlist_remove(attrs.values, stored,
+		    DATA_TYPE_BYTE_ARRAY) : nvlist_add_byte_array(attrs.values,
+		    stored, (const uchar_t *)value, (uint_t)size);
+		if (error == 0)
+			error = xattr_store(ds, &attrs, remove);
+	}
+out:
+	xattr_close(&attrs);
+	pthread_rwlock_unlock(&bridge_lock);
+	return (error);
+}
+
+int
+zfs_fskit_setxattr(const char *pool, uint64_t obj, const char *name,
+    const void *value, size_t size, uint32_t flags)
+{
+	return (xattr_change(pool, obj, name, value, size, flags, false));
+}
+
+int
+zfs_fskit_removexattr(const char *pool, uint64_t obj, const char *name)
+{
+	return (xattr_change(pool, obj, name, NULL, 0, 0, true));
 }
 
 int
 zfs_fskit_sync(const char *pool)
 {
-	pthread_mutex_lock(&bridge_lock);
+	pthread_rwlock_wrlock(&bridge_lock);
 	writable_dataset_t *ds = find_writable_dataset(pool);
 	int error = 0;
 	if (ds != NULL) {
@@ -2419,7 +3152,7 @@ zfs_fskit_sync(const char *pool)
 			    TXG_WAIT_SUSPEND);
 		}
 	}
-	pthread_mutex_unlock(&bridge_lock);
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 

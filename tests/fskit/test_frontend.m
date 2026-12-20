@@ -4,7 +4,9 @@
 #import "ZFSVolume.h"
 #import "VolumeLabel.h"
 #include <assert.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,9 +14,18 @@
 
 static const uint64_t fixture_guid = 42;
 static const uint64_t root_object = 34, child_object = 35;
+static const uint64_t second_child_object = 36;
 static unsigned probe_count, open_count, close_count, export_count, reclaim_count;
 static unsigned remote_read_count, remote_write_count, remote_sync_count;
+static unsigned remote_getattr_count, remote_truncate_getattr_count;
 static int probe_error, sync_error;
+
+struct fixture_parallel_writes {
+	dispatch_semaphore_t entered[2];
+	dispatch_semaphore_t release[2];
+	unsigned created_files;
+	atomic_uint completed_writes;
+};
 
 struct zfs_fskit_remote {
 	char name[256];
@@ -27,7 +38,18 @@ struct zfs_fskit_remote {
 	uint64_t available_bytes;
 	unsigned char data[32];
 	size_t size;
+	struct fixture_parallel_writes *parallel_writes;
 };
+
+static void
+wait_for_event(dispatch_semaphore_t event, const char *description)
+{
+	if (dispatch_semaphore_wait(event,
+	    dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0) {
+		fprintf(stderr, "Timed out waiting for %s\n", description);
+		abort();
+	}
+}
 
 int
 zfs_fskit_remote_probe(const char *pool, uint64_t *guid)
@@ -84,9 +106,8 @@ zfs_fskit_remote_statfs(zfs_fskit_remote_t *remote, uint64_t *available,
 	return (0);
 }
 
-int
-zfs_fskit_remote_getattr(zfs_fskit_remote_t *remote, uint64_t object,
-    zfs_item_attrs_t *attrs)
+static int
+fixture_getattr(zfs_fskit_remote_t *remote, uint64_t object, zfs_item_attrs_t *attrs)
 {
 	if (object == child_object && !remote->created)
 		return (ENOENT);
@@ -102,6 +123,14 @@ zfs_fskit_remote_getattr(zfs_fskit_remote_t *remote, uint64_t object,
 }
 
 int
+zfs_fskit_remote_getattr(zfs_fskit_remote_t *remote, uint64_t object,
+    zfs_item_attrs_t *attrs)
+{
+	remote_getattr_count++;
+	return (fixture_getattr(remote, object, attrs));
+}
+
+int
 zfs_fskit_remote_lookup(zfs_fskit_remote_t *remote, uint64_t dir,
     const char *name, uint64_t *object)
 {
@@ -114,16 +143,26 @@ zfs_fskit_remote_lookup(zfs_fskit_remote_t *remote, uint64_t dir,
 }
 
 int
-zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *remote, uint64_t dir,
-    uint64_t cursor, zfs_dirent_t *entry, zfs_item_attrs_t *attrs)
+zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *remote, uint64_t dir,
+    uint64_t cursor, bool with_attrs, zfs_readdir_entry_t *entries,
+    size_t capacity, size_t *count)
 {
-	assert(dir == root_object);
-	if (!remote->linked || cursor != 0)
-		return (ENOENT);
-	strlcpy(entry->name, remote->name, sizeof (entry->name));
-	entry->obj_id = child_object;
-	entry->next_cookie = 16;
-	return (attrs != NULL ? zfs_fskit_remote_getattr(remote, child_object, attrs) : 0);
+	assert(dir == root_object && cursor <= 32 && cursor % 16 == 0);
+	const char *names[] = { remote->linked ? remote->name : "", remote->alias };
+	*count = 0;
+	for (size_t i = cursor / 16; i < 2 && *count < capacity; i++) {
+		if (names[i][0] == '\0')
+			continue;
+		zfs_readdir_entry_t *entry = &entries[(*count)++];
+		*entry = (zfs_readdir_entry_t){0};
+		strlcpy(entry->dirent.name, names[i], sizeof (entry->dirent.name));
+		entry->dirent.obj_id = child_object;
+		entry->dirent.next_cookie = (i + 1) * 16;
+		entry->attrs.mode = remote->mode & S_IFMT;
+		if (with_attrs)
+			assert(fixture_getattr(remote, child_object, &entry->attrs) == 0);
+	}
+	return (0);
 }
 
 int
@@ -144,6 +183,13 @@ zfs_fskit_remote_create(zfs_fskit_remote_t *remote, uint64_t dir,
     const char *name, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *object)
 {
 	assert(dir == root_object && uid == geteuid() && gid == getegid());
+	struct fixture_parallel_writes *writes = remote->parallel_writes;
+	if (writes != NULL) {
+		assert(writes->created_files < 2 && S_ISREG(mode));
+		*object = writes->created_files++ == 0 ? child_object :
+		    second_child_object;
+		return (0);
+	}
 	if (remote->linked)
 		return (EEXIST);
 	strlcpy(remote->name, name, sizeof (remote->name));
@@ -158,6 +204,17 @@ int
 zfs_fskit_remote_write(zfs_fskit_remote_t *remote, uint64_t object, off_t offset,
     size_t length, const void *buffer, size_t *actual)
 {
+	struct fixture_parallel_writes *writes = remote->parallel_writes;
+	if (writes != NULL) {
+		assert((object == child_object || object == second_child_object) &&
+		    offset == 0 && length > 1);
+		unsigned slot = object == child_object ? 0 : 1;
+		dispatch_semaphore_signal(writes->entered[slot]);
+		wait_for_event(writes->release[slot], "write release");
+		*actual = slot == 0 ? length - 1 : length;
+		atomic_fetch_add(&writes->completed_writes, 1);
+		return (slot == 0 ? ENOSPC : 0);
+	}
 	assert(object == child_object && remote->created && offset >= 0);
 	remote_write_count++;
 	if (remote->disconnected)
@@ -171,11 +228,19 @@ zfs_fskit_remote_write(zfs_fskit_remote_t *remote, uint64_t object, off_t offset
 }
 
 int
-zfs_fskit_remote_truncate(zfs_fskit_remote_t *remote, uint64_t object, uint64_t size)
+zfs_fskit_remote_truncate_getattr(zfs_fskit_remote_t *remote, uint64_t object,
+    uint64_t size, zfs_item_attrs_t *attrs, bool *consumed)
 {
-	assert(object == child_object && remote->created && size <= sizeof (remote->data));
+	remote_truncate_getattr_count++;
+	*consumed = false;
+	int rc = fixture_getattr(remote, object, attrs);
+	if (rc || !S_ISREG(attrs->mode))
+		return (rc);
+	if (size > sizeof (remote->data))
+		return (EFBIG);
 	remote->size = size;
-	return (0);
+	*consumed = true;
+	return (fixture_getattr(remote, object, attrs));
 }
 
 int
@@ -219,6 +284,8 @@ int
 zfs_fskit_remote_sync(zfs_fskit_remote_t *remote)
 {
 	remote_sync_count++;
+	if (remote->parallel_writes != NULL)
+		assert(atomic_load(&remote->parallel_writes->completed_writes) == 2);
 	if (remote->disconnected)
 		return (ESTALE);
 	if (remote->drop_on_sync) {
@@ -281,8 +348,9 @@ int zfs_fskit_getattr(const char *pool, uint64_t object, zfs_item_attrs_t *attrs
 }
 int zfs_fskit_lookup(const char *pool, uint64_t dir, const char *name,
     uint64_t *object) { abort(); }
-int zfs_fskit_readdir_next(const char *pool, uint64_t dir, uint64_t cursor,
-    zfs_dirent_t *entry, zfs_item_attrs_t *attrs) { abort(); }
+int zfs_fskit_readdir_batch(const char *pool, uint64_t dir, uint64_t cursor,
+    bool with_attrs, zfs_readdir_entry_t *entries, size_t capacity,
+    size_t *count) { abort(); }
 int zfs_fskit_readlink(const char *pool, uint64_t object, char *target,
     size_t capacity) { abort(); }
 int zfs_fskit_read(const char *pool, uint64_t object, off_t offset, size_t length,
@@ -298,6 +366,8 @@ int zfs_fskit_read(const char *pool, uint64_t object, off_t offset, size_t lengt
 @property (nonatomic) NSMutableArray<FSFileName *> *names;
 @property (nonatomic) NSUInteger capacity;
 @property (nonatomic) FSDirectoryCookie cookie;
+@property (nonatomic) FSItemType lastType;
+@property (nonatomic) FSItemAttributes *lastAttributes;
 @end
 @implementation FixturePacker
 - (BOOL)packEntryWithName:(FSFileName *)name itemType:(FSItemType)type
@@ -308,6 +378,8 @@ int zfs_fskit_read(const char *pool, uint64_t object, off_t offset, size_t lengt
 		return (NO);
 	[_names addObject:name];
 	_cookie = cookie;
+	_lastType = type;
+	_lastAttributes = attrs;
 	return (YES);
 }
 @end
@@ -458,10 +530,12 @@ test_operations(FSTaskOptions *options)
 	}];
 	[set invalidateAllProperties];
 	set.size = 2;
+	unsigned stats = remote_getattr_count, truncates = remote_truncate_getattr_count;
 	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(error == nil && attrs.size == 2);
 	}];
 	assert(set.consumedAttributes == FSItemAttributeSize);
+	assert(remote_getattr_count == stats && remote_truncate_getattr_count == truncates + 1);
 
 	FixturePacker *packer = [[FixturePacker alloc] init];
 	packer.names = [[NSMutableArray alloc] init];
@@ -483,6 +557,7 @@ test_operations(FSTaskOptions *options)
 	}];
 	assert(packer.names.count == 3 && [packer.names[1].string isEqualToString:@".."] &&
 	    [packer.names[2].string isEqualToString:@"sample"]);
+	assert(packer.lastType == FSItemTypeFile && packer.lastAttributes == nil);
 	[volume renameItem:child inDirectory:root named:name toNewName:renamed
 	    inDirectory:root overItem:nil replyHandler:^(FSFileName *used, NSError *error) {
 		assert(error == nil && used == renamed);
@@ -570,6 +645,27 @@ test_links(FSTaskOptions *options)
 	    replyHandler:^(FSFileName *used, NSError *error) {
 		assert(error == nil && used == alias);
 	}];
+	FixturePacker *packer = [[FixturePacker alloc] init];
+	packer.names = [[NSMutableArray alloc] init];
+	packer.capacity = 1;
+	FSItemGetAttributesRequest *get = [[FSItemGetAttributesRequest alloc] init];
+	__block FSDirectoryVerifier verifier;
+	[volume enumerateDirectory:root startingAtCookie:FSDirectoryCookieInitial
+	    verifier:FSDirectoryVerifierInitial providingAttributes:get
+	    usingPacker:(FSDirectoryEntryPacker *)packer
+	    replyHandler:^(FSDirectoryVerifier current, NSError *error) {
+		assert(error == nil);
+		verifier = current;
+	}];
+	assert(packer.names.count == 1 && [packer.names[0].data isEqual:name.data]);
+	assert(packer.lastType == FSItemTypeSymlink && packer.lastAttributes.linkCount == 2);
+	packer.capacity = 2;
+	[volume enumerateDirectory:root startingAtCookie:packer.cookie
+	    verifier:verifier providingAttributes:get usingPacker:(FSDirectoryEntryPacker *)packer
+	    replyHandler:^(FSDirectoryVerifier current, NSError *error) {
+		assert(error == nil && current == verifier);
+	}];
+	assert(packer.names.count == 2 && [packer.names[1].data isEqual:alias.data]);
 	[volume lookupItemNamed:alias inDirectory:root
 	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
 		assert(error == nil && item == symlink && used == alias);
@@ -580,6 +676,79 @@ test_links(FSTaskOptions *options)
 	[volume readSymbolicLink:symlink replyHandler:^(FSFileName *contents, NSError *error) {
 		assert(error == nil && [contents.data isEqual:target.data]);
 	}];
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
+test_parallel_writes(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	struct fixture_parallel_writes writes = {
+		.entered = {dispatch_semaphore_create(0), dispatch_semaphore_create(0)},
+		.release = {dispatch_semaphore_create(0), dispatch_semaphore_create(0)},
+	};
+	remote->parallel_writes = &writes;
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSItemSetAttributesRequest *attrs = [[FSItemSetAttributesRequest alloc] init];
+	NSMutableArray<FSItem *> *files = [[NSMutableArray alloc] init];
+	for (NSString *name in @[@"first", @"second"]) {
+		[volume createItemNamed:[FSFileName nameWithString:name]
+		    type:FSItemTypeFile inDirectory:root attributes:attrs
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			assert(error == nil && item != nil);
+			[files addObject:item];
+		}];
+	}
+	assert(files.count == 2 && files[0] != files[1]);
+
+	NSData *data = [@"ZFS" dataUsingEncoding:NSUTF8StringEncoding];
+	dispatch_queue_t queue = dispatch_queue_create("org.openzfs.fskit.test.io",
+	    DISPATCH_QUEUE_CONCURRENT);
+	dispatch_group_t requests = dispatch_group_create();
+	dispatch_semaphore_t write_replies[] = {dispatch_semaphore_create(0),
+	    dispatch_semaphore_create(0)};
+	for (unsigned i = 0; i < 2; i++) {
+		FSItem *file = files[i];
+		dispatch_semaphore_t replied = write_replies[i];
+		dispatch_group_async(requests, queue, ^{
+			[volume writeContents:data toFile:file atOffset:0
+			    replyHandler:^(size_t actual, NSError *error) {
+				assert(actual == data.length - (i == 0));
+				expect_error(error, i == 0 ? ENOSPC : 0);
+				dispatch_semaphore_signal(replied);
+			}];
+		});
+		/* Do not release the first write before the second enters. */
+		wait_for_event(writes.entered[i], i == 0 ? "first write" : "overlapping write");
+	}
+
+	unsigned syncs = remote_sync_count;
+	dispatch_semaphore_t sync_started = dispatch_semaphore_create(0);
+	dispatch_semaphore_t sync_reply = dispatch_semaphore_create(0);
+	dispatch_group_async(requests, queue, ^{
+		dispatch_semaphore_signal(sync_started);
+		[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+			assert(error == nil);
+			dispatch_semaphore_signal(sync_reply);
+		}];
+	});
+	wait_for_event(sync_started, "sync start");
+	assert(dispatch_semaphore_wait(sync_reply,
+	    dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0);
+	dispatch_semaphore_signal(writes.release[0]);
+	wait_for_event(write_replies[0], "partial write reply");
+	assert(dispatch_semaphore_wait(sync_reply,
+	    dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) != 0);
+	dispatch_semaphore_signal(writes.release[1]);
+	wait_for_event(write_replies[1], "complete write reply");
+	wait_for_event(sync_reply, "sync reply after both writes");
+	assert(dispatch_group_wait(requests,
+	    dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+	assert(remote_sync_count == syncs + 1);
+	remote->parallel_writes = NULL;
 	assert([volume finishWithForce:NO] == 0);
 }
 
@@ -669,8 +838,20 @@ main(void)
 		test_statistics();
 		assert(rmdir(dir) == 0);
 		test_links((FSTaskOptions *)options);
+		test_parallel_writes((FSTaskOptions *)options);
 		test_disconnect((FSTaskOptions *)options);
 		puts("FSKit frontend callbacks passed");
 	}
 	return (0);
 }
+
+/* Native xattr round trips are exercised in test_volume.m. */
+int zfs_fskit_remote_getxattr(zfs_fskit_remote_t *r, uint64_t obj,
+    const char *name, void *val, size_t *len) { return (ENOATTR); }
+int zfs_fskit_remote_listxattr(zfs_fskit_remote_t *r, uint64_t obj,
+    void *val, size_t *len) { *len = 0; return (0); }
+int zfs_fskit_remote_setxattr(zfs_fskit_remote_t *r, uint64_t obj,
+    const char *name, const void *val, size_t len, uint32_t flags)
+{ return (ENOTSUP); }
+int zfs_fskit_remote_removexattr(zfs_fskit_remote_t *r, uint64_t obj,
+    const char *name) { return (ENOTSUP); }

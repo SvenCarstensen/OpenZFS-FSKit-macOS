@@ -111,6 +111,8 @@ static const FSDirectoryCookie after_dotdot = 2;
 	zfs_fskit_remote_t *_remote;
 	BOOL _readOnly;
 	BOOL _finished;
+	dispatch_group_t _activeIO;
+	NSObject *_ioLocks[64];
 	uint64_t _root;
 	FSDirectoryVerifier _lastVerifier;
 	NSMutableDictionary<NSNumber *, ZFSItem *> *_items;
@@ -134,6 +136,9 @@ static const FSDirectoryCookie after_dotdot = 2;
 	self = [super initWithVolumeID:vid
 	    volumeName:[FSFileName nameWithString:label ?: poolName]];
 	if (self) {
+		_activeIO = dispatch_group_create();
+		for (unsigned i = 0; i < 64; i++)
+			_ioLocks[i] = [NSObject new];
 		_poolName = [poolName copy];
 		_poolGUID = poolGUID;
 		_remote = remote;
@@ -153,7 +158,9 @@ static const FSDirectoryCookie after_dotdot = 2;
 		zfs_fskit_remote_close(_remote);
 }
 
-/* Handle access and backing operations run under the volume lock. */
+/* Metadata, namespace operations and deactivation hold the volume monitor
+ * and drain any admitted file I/O. File I/O leaves the group before a
+ * callback and never re-enters the monitor while it owns a group lease. */
 - (ZFSItem *)itemForObject:(uint64_t)object parent:(uint64_t)parent
 {
 	ZFSItem *item = _items[@(object)];
@@ -235,6 +242,7 @@ static const FSDirectoryCookie after_dotdot = 2;
 - (int)finishWithForce:(BOOL)force
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		if (_finished)
 			return (0);
 		if (_remote != NULL) {
@@ -269,6 +277,7 @@ static const FSDirectoryCookie after_dotdot = 2;
                replyHandler:(void (^)(FSItem *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		if (_finished) {
 			reply(nil, posix_error(ENODEV));
 			return;
@@ -299,6 +308,7 @@ static const FSDirectoryCookie after_dotdot = 2;
             replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		_readOnly |= ZFSReadOnlyMountRequested(options);
 		reply(posix_error(_finished ? ENODEV : 0));
 	}
@@ -314,6 +324,7 @@ static const FSDirectoryCookie after_dotdot = 2;
 - (FSMountOptions)requestedMountOptions API_AVAILABLE(macos(26.4))
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		return (_readOnly ? FSMountOptionsReadOnly : 0);
 	}
 }
@@ -324,6 +335,7 @@ static const FSDirectoryCookie after_dotdot = 2;
                 replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = _finished ? ENODEV : 0;
 		if (rc == 0 && !_readOnly)
 			rc = zfs_fskit_remote_sync(_remote);
@@ -334,6 +346,7 @@ static const FSDirectoryCookie after_dotdot = 2;
 - (BOOL)isVolumeRenameInhibited
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		return (_finished || !_remote || _readOnly);
 	}
 }
@@ -342,6 +355,7 @@ static const FSDirectoryCookie after_dotdot = 2;
          replyHandler:(void (^)(FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		NSString *label = [[NSString alloc] initWithData:name.data encoding:NSUTF8StringEncoding];
 		if (_finished || !_remote || _readOnly || !zfs_valid_volume_label(label)) {
 			reply(nil, posix_error(_finished ? ESTALE : _readOnly ? EROFS : EINVAL));
@@ -384,6 +398,7 @@ static const FSDirectoryCookie after_dotdot = 2;
 	FSStatFSResult *st = [[FSStatFSResult alloc] initWithFileSystemTypeName:@"zfs"];
 	st.blockSize = 4096;
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		uint64_t avail, used, availObjs, usedObjs;
 		if (_remote != NULL && zfs_fskit_remote_statfs(_remote, &avail,
 		    &used, &availObjs, &usedObjs) == 0) {
@@ -407,6 +422,7 @@ static const FSDirectoryCookie after_dotdot = 2;
          replyHandler:(void (^)(FSItemAttributes *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		ZFSItem *zitem = [self liveItem:item];
 		zfs_item_attrs_t raw = {0};
 		int rc = zitem != nil ? [self statObject:zitem.object into:&raw] : ESTALE;
@@ -420,20 +436,21 @@ static const FSDirectoryCookie after_dotdot = 2;
          replyHandler:(void (^)(FSItemAttributes *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		newAttributes.consumedAttributes = 0;
 		int rc = [self mutationError];
 		ZFSItem *zitem = [self liveItem:item];
 		if (rc == 0 && zitem == nil)
 			rc = ESTALE;
 		zfs_item_attrs_t raw = {0};
-		if (rc == 0)
-			rc = [self statObject:zitem.object into:&raw];
-		if (rc == 0 && S_ISREG(raw.mode) &&
-		    [newAttributes isValid:FSItemAttributeSize]) {
-			rc = zfs_fskit_remote_truncate(_remote, zitem.object,
-			    newAttributes.size);
-			if (rc == 0) {
-				newAttributes.consumedAttributes = FSItemAttributeSize;
+		if (rc == 0) {
+			if ([newAttributes isValid:FSItemAttributeSize]) {
+				bool consumed;
+				rc = zfs_fskit_remote_truncate_getattr(_remote,
+				    zitem.object, newAttributes.size, &raw, &consumed);
+				if (consumed)
+					newAttributes.consumedAttributes = FSItemAttributeSize;
+			} else {
 				rc = [self statObject:zitem.object into:&raw];
 			}
 		}
@@ -447,6 +464,7 @@ static const FSDirectoryCookie after_dotdot = 2;
            replyHandler:(void (^)(FSItem *, FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		ZFSItem *dir = [self liveItem:directory];
 		char component[NAME_MAX + 1];
 		int rc = dir != nil ? copy_component(name, component, YES) : ESTALE;
@@ -473,6 +491,7 @@ static const FSDirectoryCookie after_dotdot = 2;
 - (void)reclaimItem:(FSItem *)item replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		ZFSItem *zitem = [self liveItem:item];
 		if (zitem == nil || zitem.object == _root) {
 			reply(nil);
@@ -500,6 +519,7 @@ static const FSDirectoryCookie after_dotdot = 2;
     replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = (modes & FSVolumeOpenModesWrite) ? [self mutationError] : 0;
 		if (rc == 0 && [self liveItem:item] == nil)
 			rc = ESTALE;
@@ -511,7 +531,41 @@ static const FSDirectoryCookie after_dotdot = 2;
      replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		reply(posix_error([self liveItem:item] == nil ? ESTALE : 0));
+	}
+}
+
+/* Keep multi-frame operations on the same item together without holding
+ * the volume monitor during a blocking transfer. The fixed stripes avoid
+ * an additional lock allocation for every item in a large Finder copy. */
+- (int)transferItem:(FSItem *)item writing:(BOOL)write
+             offset:(off_t)offset length:(size_t)length
+          operation:(int (^)(uint64_t object))operation
+{
+	uint64_t object;
+	@synchronized (self) {
+		int rc = write ? [self mutationError] : 0;
+		ZFSItem *live = [self liveItem:item];
+		if (rc)
+			return (rc);
+		if (live == nil)
+			return (ESTALE);
+		if (offset < 0)
+			return (EINVAL);
+		if (length > (uint64_t)INT64_MAX - offset)
+			return (write ? EFBIG : EINVAL);
+		if (length == 0)
+			return (0);
+		object = live.object;
+		dispatch_group_enter(_activeIO);
+	}
+	@try {
+		@synchronized (_ioLocks[object % 64]) {
+			return (operation(object));
+		}
+	} @finally {
+		dispatch_group_leave(_activeIO);
 	}
 }
 
@@ -519,41 +573,171 @@ static const FSDirectoryCookie after_dotdot = 2;
           intoBuffer:(FSMutableFileDataBuffer *)buffer
         replyHandler:(void (^)(size_t, NSError *))reply
 {
-	@synchronized (self) {
-		ZFSItem *zitem = [self liveItem:item];
-		size_t actual = 0;
-		int rc = zitem != nil ? 0 : ESTALE;
-		if (rc == 0 && offset < 0)
-			rc = EINVAL;
-		size_t count = MIN(length, buffer.length);
-		if (rc == 0 && count != 0) {
-			void *dst = buffer.mutableBytes;
-			rc = _remote != NULL ? zfs_fskit_remote_read(_remote,
-			    zitem.object, offset, count, dst, &actual) : zfs_fskit_read(
-			    _poolName.UTF8String, zitem.object, offset, count, dst, &actual);
-		}
-		reply(actual, posix_error(rc));
-	}
+	__block size_t actual = 0;
+	size_t count = MIN(length, buffer.length);
+	int rc = [self transferItem:item writing:NO offset:offset length:count
+	    operation:^int(uint64_t obj) {
+		void *dst = buffer.mutableBytes;
+		return (self->_remote != NULL ? zfs_fskit_remote_read(self->_remote,
+		    obj, offset, count, dst, &actual) : zfs_fskit_read(
+		    self->_poolName.UTF8String, obj, offset, count, dst, &actual));
+	}];
+	reply(actual, posix_error(rc));
 }
 
 - (void)writeContents:(NSData *)contents toFile:(FSItem *)item
              atOffset:(off_t)offset
          replyHandler:(void (^)(size_t, NSError *))reply
 {
+	__block size_t actual = 0;
+	int rc = [self transferItem:item writing:YES offset:offset length:contents.length
+	    operation:^int(uint64_t obj) {
+		return (zfs_fskit_remote_write(self->_remote, obj, offset,
+		    contents.length, contents.bytes, &actual));
+	}];
+	reply(actual, posix_error(rc));
+}
+
+#pragma mark - Native Finder metadata
+
+/* Declare limited support: a ResourceFork is a named stream, not a
+ * small SA. Never claim it or other unimplemented attributes to FSKit. */
+- (BOOL)xattrOperationsInhibited
+{
+	return (_remote == NULL);
+}
+
+- (NSArray<FSFileName *> *)supportedXattrNamesForItem:(FSItem *)item
+{
+	static NSArray<FSFileName *> *names;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		names = @[
+		    [FSFileName nameWithCString:"com.apple.FinderInfo"],
+		    [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemFinderComment"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemWhereFroms"],
+		    [FSFileName nameWithCString:"com.apple.TextEncoding"],
+		    [FSFileName nameWithCString:"com.apple.lastuseddate#PS"],
+		    [FSFileName nameWithCString:"com.apple.quarantine"]
+		];
+	});
+	return (names);
+}
+
+- (FSFileName *)supportedXattr:(NSData *)data ofItem:(FSItem *)item
+{
+	for (FSFileName *name in [self supportedXattrNamesForItem:item])
+		if ([data isEqualToData:name.data])
+			return (name);
+	return (nil);
+}
+
+- (NSData *)readXattr:(FSFileName *)name ofItem:(FSItem *)item error:(int *)err
+{
+	ZFSItem *live = [self liveItem:item];
+	if (!live || !_remote) {
+		*err = live ? ENOTSUP : ESTALE;
+		return (nil);
+	}
+	char key[NAME_MAX + 1];
+	if (name && (![self supportedXattr:name.data ofItem:item] ||
+	    copy_component(name, key, NO))) {
+		*err = ENOTSUP;
+		return (nil);
+	}
+	/* Small attributes take a single RPC. Retry only a read whose
+	 * response supplied a larger, bounded size. */
+	NSMutableData *buf = [NSMutableData dataWithLength:512];
+	for (int i = 0; i < 2; i++) {
+		size_t len = buf.length;
+		*err = name ? zfs_fskit_remote_getxattr(_remote, live.object,
+		    key, buf.mutableBytes, &len) : zfs_fskit_remote_listxattr(
+		    _remote, live.object, buf.mutableBytes, &len);
+		if (*err == ERANGE && len > buf.length && len <= ZFS_FSKIT_XATTR_MAX) {
+			buf.length = len;
+			continue;
+		}
+		if (*err)
+			return (nil);
+		if (len > buf.length) {
+			*err = EPROTO;
+			return (nil);
+		}
+		buf.length = len;
+		return (buf);
+	}
+	return (nil);
+}
+
+- (void)getXattrNamed:(FSFileName *)name ofItem:(FSItem *)item
+         replyHandler:(void (^)(NSData *, NSError *))reply
+{
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
+		int rc = 0;
+		NSData *value = [self readXattr:name ofItem:item error:&rc];
+		reply(value, posix_error(rc));
+	}
+}
+
+- (void)listXattrsOfItem:(FSItem *)item
+            replyHandler:(void (^)(NSArray<FSFileName *> *, NSError *))reply
+{
+	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
+		int rc = 0;
+		NSData *data = [self readXattr:nil ofItem:item error:&rc];
+		NSMutableArray *names = [NSMutableArray array];
+		const char *bytes = data.bytes;
+		for (size_t n = 0; n < data.length; ) {
+			size_t len = strnlen(bytes + n, data.length - n);
+			if (!len || len == data.length - n) {
+				rc = EPROTO;
+				break;
+			}
+			FSFileName *name = [self supportedXattr:[NSData
+			    dataWithBytes:bytes + n length:len] ofItem:item];
+			if (name)
+				[names addObject:name];
+			n += len + 1;
+		}
+		reply(rc ? nil : names, posix_error(rc));
+	}
+}
+
+- (void)setXattrNamed:(FSFileName *)name toData:(NSData *)value
+               onItem:(FSItem *)item policy:(FSSetXattrPolicy)policy
+         replyHandler:(void (^)(NSError *))reply
+{
+	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = [self mutationError];
-		ZFSItem *zitem = [self liveItem:item];
-		if (rc == 0 && zitem == nil)
+		ZFSItem *live = [self liveItem:item];
+		char key[NAME_MAX + 1];
+		if (!rc && !live)
 			rc = ESTALE;
-		if (rc == 0 && offset < 0)
-			rc = EINVAL;
-		if (rc == 0 && contents.length > (uint64_t)INT64_MAX - offset)
-			rc = EFBIG;
-		size_t actual = 0;
-		if (rc == 0 && contents.length != 0)
-			rc = zfs_fskit_remote_write(_remote, zitem.object, offset,
-			    contents.length, contents.bytes, &actual);
-		reply(actual, posix_error(rc));
+		if (!rc && ![self supportedXattr:name.data ofItem:item])
+			rc = ENOTSUP;
+		if (!rc)
+			rc = copy_component(name, key, NO);
+		if (!rc && policy == FSSetXattrPolicyDelete)
+			rc = zfs_fskit_remote_removexattr(_remote, live.object, key);
+		else if (!rc) {
+			uint32_t flags = 0;
+			switch (policy) {
+			case FSSetXattrPolicyAlwaysSet: break;
+			case FSSetXattrPolicyMustCreate: flags = ZFS_FSKIT_XATTR_CREATE; break;
+			case FSSetXattrPolicyMustReplace: flags = ZFS_FSKIT_XATTR_REPLACE; break;
+			default: rc = EINVAL; break;
+			}
+			if (!rc && !value)
+				rc = EINVAL;
+			if (!rc)
+				rc = zfs_fskit_remote_setxattr(_remote, live.object, key,
+				    value.bytes, value.length, flags);
+		}
+		reply(posix_error(rc));
 	}
 }
 
@@ -567,6 +751,7 @@ static const FSDirectoryCookie after_dotdot = 2;
               replyHandler:(void (^)(FSDirectoryVerifier, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		ZFSItem *dir = [self liveItem:directory];
 		if (dir == nil) {
 			reply(FSDirectoryVerifierInitial, posix_error(ESTALE));
@@ -609,32 +794,44 @@ static const FSDirectoryCookie after_dotdot = 2;
 		}
 		uint64_t cursor = initial || cookie <= after_dotdot ?
 		    0 : cookie - after_dotdot;
+		zfs_readdir_entry_t entries[32];
+		const size_t capacity = sizeof (entries) / sizeof (entries[0]);
+		bool with_attrs = attributes != nil;
 		for (;;) {
-			zfs_dirent_t entry = {0};
-			zfs_item_attrs_t raw = {0};
-			int rc = _remote != NULL ? zfs_fskit_remote_readdir_next(_remote,
-			    dir.object, cursor, &entry, &raw) : zfs_fskit_readdir_next(
-			    _poolName.UTF8String, dir.object, cursor, &entry, &raw);
+			size_t count;
+			int rc = _remote != NULL ? zfs_fskit_remote_readdir_batch(_remote,
+			    dir.object, cursor, with_attrs, entries, capacity, &count) :
+			    zfs_fskit_readdir_batch(_poolName.UTF8String, dir.object,
+			    cursor, with_attrs, entries, capacity, &count);
 			if (rc != 0) {
-				reply(dir.verifier, posix_error(rc == ENOENT ? 0 : rc));
+				reply(dir.verifier, posix_error(rc));
 				return;
 			}
-			size_t length = strnlen(entry.name, sizeof (entry.name));
-			if (entry.obj_id == 0 || entry.next_cookie == 0 ||
-			    entry.next_cookie == cursor || entry.next_cookie > UINT64_MAX - after_dotdot ||
-			    length == 0 ||
-			    length == sizeof (entry.name)) {
-				reply(dir.verifier, posix_error(EIO));
-				return;
+			for (size_t i = 0; i < count; i++) {
+				zfs_dirent_t *entry = &entries[i].dirent;
+				zfs_item_attrs_t *raw = &entries[i].attrs;
+				size_t length = strnlen(entry->name, sizeof (entry->name));
+				if (entry->obj_id == 0 || entry->next_cookie == 0 ||
+				    entry->next_cookie == cursor ||
+				    entry->next_cookie > UINT64_MAX - after_dotdot ||
+				    length == 0 || length == sizeof (entry->name) ||
+				    (with_attrs && raw->obj_id != entry->obj_id)) {
+					reply(dir.verifier, posix_error(EIO));
+					return;
+				}
+				FSItemAttributes *attrs = with_attrs ?
+				    [self attributesFor:raw parent:dir.object] : nil;
+				FSFileName *name = [FSFileName nameWithBytes:entry->name length:length];
+				if (![packer packEntryWithName:name itemType:item_type(raw->mode)
+				    itemID:[self fileID:entry->obj_id]
+				    nextCookie:entry->next_cookie + after_dotdot attributes:attrs]) {
+					reply(dir.verifier, nil);
+					return;
+				}
+				cursor = entry->next_cookie;
 			}
-			FSItemAttributes *attrs = attributes != nil ?
-			    [self attributesFor:&raw parent:dir.object] : nil;
-			FSFileName *name = [FSFileName nameWithBytes:entry.name length:length];
-			if (![packer packEntryWithName:name itemType:item_type(raw.mode)
-			    itemID:[self fileID:entry.obj_id] nextCookie:entry.next_cookie + after_dotdot
-			    attributes:attrs])
+			if (count < capacity)
 				break;
-			cursor = entry.next_cookie;
 		}
 		reply(dir.verifier, nil);
 	}
@@ -648,6 +845,7 @@ static const FSDirectoryCookie after_dotdot = 2;
            replyHandler:(void (^)(FSItem *, FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		newAttributes.consumedAttributes = 0;
 		int rc = [self mutationError];
 		ZFSItem *dir = [self liveItem:directory];
@@ -685,6 +883,7 @@ static const FSDirectoryCookie after_dotdot = 2;
             replyHandler:(void (^)(FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		ZFSItem *zitem = [self liveItem:item];
 		char target[PATH_MAX];
 		int rc = ESTALE;
@@ -711,6 +910,7 @@ static const FSDirectoryCookie after_dotdot = 2;
                    replyHandler:(void (^)(FSItem *, FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		newAttributes.consumedAttributes = 0;
 		int rc = [self mutationError];
 		ZFSItem *dir = [self liveItem:directory];
@@ -750,6 +950,7 @@ static const FSDirectoryCookie after_dotdot = 2;
             replyHandler:(void (^)(FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = [self mutationError];
 		ZFSItem *zitem = [self liveItem:item];
 		ZFSItem *dir = [self liveItem:directory];
@@ -768,6 +969,7 @@ static const FSDirectoryCookie after_dotdot = 2;
      fromDirectory:(FSItem *)directory replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = [self mutationError];
 		ZFSItem *zitem = [self liveItem:item];
 		ZFSItem *dir = [self liveItem:directory];
@@ -796,6 +998,7 @@ static const FSDirectoryCookie after_dotdot = 2;
       replyHandler:(void (^)(FSFileName *, NSError *))reply
 {
 	@synchronized (self) {
+		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = [self mutationError];
 		ZFSItem *zitem = [self liveItem:item];
 		ZFSItem *source = [self liveItem:sourceDirectory];

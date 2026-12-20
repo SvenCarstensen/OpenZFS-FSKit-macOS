@@ -176,6 +176,8 @@ clean-local:
 	rm -rf ZFSFSKit.appex
 
 dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
+	tests/fskit/test_xattr_engine.h tests/fskit/test_rpc_errors.c \
+	tests/fskit/test_copy_perf.c tests/fskit/test_copy_perf.sh \
 	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \
 	scripts/fskit-local.py tests/fskit/test_local.py tests/fskit/LOCAL.md \
 	scripts/fskit-disks.py tests/fskit/test_disks.py tests/fskit/DISKS.md \

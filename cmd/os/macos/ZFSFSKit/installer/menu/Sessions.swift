@@ -234,6 +234,14 @@ struct Session {
         } catch { return nil }
     }
 
+    static func poolService() -> Process {
+        let service = Process()
+        // The extension waits synchronously for this child, even on a
+        // login-independent mount. Do not inherit the launcher's utility QoS.
+        service.qualityOfService = .userInitiated
+        return service
+    }
+
     func connect(background: BootPlan? = nil) throws {
         let bootLog = background.map { _ in Logger(subsystem: "org.openzfsonosx.fskit.boot", category: "session") }
         try checkAbsent()
@@ -271,7 +279,7 @@ struct Session {
             throw PoolFailure("OpenZFS – Finder")
         }
         let priorLabel = tools.label(record)
-        let service = Process()
+        let service = Self.poolService()
         service.executableURL = background == nil ? sudo : BootPlan.broker
         service.arguments = background?.command("serve") ?? (["-n","--",tools.broker.path,"serve",pool] + record.slots)
         service.standardInput = FileHandle.nullDevice
