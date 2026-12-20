@@ -5,10 +5,10 @@ Install
 Open “OpenZFS Installer.app” from the disk image or the extracted archive. The app
 includes the menu bar icon. The command-line tools are optional.
 
-Open the installed “OpenZFS FSKit” app. Choose “File System Extension Settings…”
-and enable “OpenZFS Filesystem Extension”. You can also find it in System Settings →
-General → Login Items & Extensions → By Category → File System Extensions. If the
-menu bar icon is missing, open the installed app again.
+Enable “OpenZFS Filesystem Extension” in System Settings → General → Login Items
+& Extensions → By Category → File System Extensions. If the menu bar icon is
+missing, eject any active ZFS volumes, wait for export, and then open the installed
+“OpenZFS FSKit” app.
 
 Move and mount an existing pool
 
@@ -19,17 +19,33 @@ Move and mount an existing pool
    From the OpenZFS menu bar icon, choose “Register existing pool…”, select the file,
    and click “Register”.
 3. Wait for registration to complete successfully. Select your pool in the menu and
-   choose “Mount…”. The volume appears under Locations in Finder. You can also use
-   “Open in Finder” or press Command-Shift-G and enter the path shown in Terminal.
+   choose “Mount…”. The volume appears under Locations in Finder. You can also choose
+   “Open in Finder” from the pool menu.
 
-Terminal opens for registration, mounting, and maintenance. If prompted, authorize
-the action as a local Mac administrator. Keep the window open until the operation
-completes successfully. For a mounted pool, keep it open until the export is complete.
+Terminal may open for registration and maintenance. If prompted, authorize the
+action as a local Mac administrator and keep the window open until the operation
+completes successfully.
 
 Close open files and eject the volume in Finder or choose “Eject…” in the pool menu.
-This ends a session started from the menu and exports the pool automatically. Wait
-for Terminal to report a successful export before disconnecting the enclosure.
-Eject any other active ZFS volume before mounting.
+Wait for the pool to finish exporting before disconnecting the enclosure. Eject any
+other active ZFS volume before mounting.
+
+Connect at startup
+
+On the installer’s last page, you can select a registered pool and enable automatic
+startup. If no pool is registered yet, register it from the OpenZFS menu and then
+choose “Connect at startup…” in the pool menu. Automatic startup supports one pool
+per Mac. macOS may ask for administrator approval during setup.
+
+At startup, macOS connects the pool in the background under your user account when
+its four authorized SSDs and the file system extension are ready. If startup cannot
+connect, macOS tries again at login. The background session runs without an open
+Terminal window. If FSKit still needs approval, enable the extension in System
+Settings and choose “Mount…” in the pool menu.
+
+Ejecting manually ends the session until you restart or choose “Mount…” again.
+After ejecting, wait for export before choosing “Disable automatic startup…” from
+the pool menu.
 
 Maintenance and SSD replacement
 

@@ -66,7 +66,7 @@ enum InstallerEntry {
                 print(step)
             }
             notes.forEach { print($0) }
-            let menu = InstallEngine.destination.appendingPathComponent("Contents/Helpers/OpenZFSMenu.app")
+            let menu = InstallEngine.destination.appendingPathComponent(InstallEngine.menuRelativePath)
             let start = Process()
             start.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             start.arguments = ["-g", menu.path]
@@ -129,7 +129,7 @@ private final class InstallerDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if model.isInstalling {
+        if model.isBusy {
             NSSound.beep()
             return .terminateCancel
         }
@@ -167,6 +167,42 @@ private enum MenuLaunchStatus {
     case starting, launched, failed
 }
 
+private enum StartupPools {
+    case loading, available([String]), unavailable
+}
+
+private enum StartupStatus {
+    case idle, configuring, enabled, failed
+}
+
+private enum StartupHelper {
+    static func registeredPools() throws -> [String] {
+        let data = try run(["--list-registered-pools"], captureOutput: true)
+        return try JSONDecoder().decode([String].self, from: data)
+    }
+
+    static func enable(for pool: String) throws {
+        _ = try run(["--enable-boot", pool], captureOutput: false)
+    }
+
+    private static func run(_ arguments: [String], captureOutput: Bool) throws -> Data {
+        let process = Process()
+        let output = captureOutput ? Pipe() : nil
+        process.executableURL = try InstallEngine.verifiedMenuExecutable()
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardOutput = output.map { $0 as Any } ?? FileHandle.nullDevice
+        try process.run()
+        let data = output?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw CocoaError(.executableLoad)
+        }
+        return data
+    }
+}
+
 @MainActor
 private final class InstallerModel: ObservableObject {
     @Published var language: InstallLanguage
@@ -182,6 +218,9 @@ private final class InstallerModel: ObservableObject {
     @Published private(set) var preflightNotes: [String] = []
     @Published private(set) var installNotes: [String] = []
     @Published private(set) var menuLaunchStatus: MenuLaunchStatus = .starting
+    @Published private(set) var startupPools: StartupPools = .loading
+    @Published private(set) var startupStatus: StartupStatus = .idle
+    @Published var startupPool: String?
     @Published private(set) var failure: String?
     @Published private(set) var progress = 0.0
     @Published private(set) var progressLabel = ""
@@ -191,6 +230,12 @@ private final class InstallerModel: ObservableObject {
     }
 
     var usesPath: Bool { includeCLI && updatePath }
+
+    var isBusy: Bool { isInstalling || startupStatus == .configuring }
+
+    var canConfigureStartup: Bool {
+        startupPool != nil && (startupStatus == .idle || startupStatus == .failed)
+    }
 
     var canGoBack: Bool {
         switch step {
@@ -294,12 +339,13 @@ private final class InstallerModel: ObservableObject {
             progress = 1
             step = .complete
             await launchMenuBarApp()
+            await loadStartupPools()
         }
     }
 
     private func launchMenuBarApp() async {
         let url = InstallEngine.destination
-            .appendingPathComponent("Contents/Helpers/OpenZFSMenu.app", isDirectory: true)
+            .appendingPathComponent(InstallEngine.menuRelativePath, isDirectory: true)
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.addsToRecentItems = false
@@ -311,6 +357,32 @@ private final class InstallerModel: ObservableObject {
             menuLaunchStatus = application.isTerminated ? .failed : .launched
         } catch {
             menuLaunchStatus = .failed
+        }
+    }
+
+    private func loadStartupPools() async {
+        do {
+            startupPools = .available(try await Task.detached(priority: .utility) {
+                try StartupHelper.registeredPools()
+            }.value)
+        } catch {
+            startupPools = .unavailable
+        }
+    }
+
+    func configureStartup() {
+        guard step == .complete, canConfigureStartup, let pool = startupPool,
+              case .available(let pools) = startupPools, pools.contains(pool) else { return }
+        startupStatus = .configuring
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try StartupHelper.enable(for: pool)
+                }.value
+                startupStatus = .enabled
+            } catch {
+                startupStatus = .failed
+            }
         }
     }
 }
@@ -355,12 +427,12 @@ private struct InstallerView: View {
         .tint(palette.accent)
         .environment(\.locale, Locale(identifier: model.language.rawValue))
         .navigationTitle(t(.windowTitle))
-        .windowDismissBehavior(model.isInstalling ? .disabled : .enabled)
+        .windowDismissBehavior(model.isBusy ? .disabled : .enabled)
         .onChange(of: model.failure) { _, _ in copied = false }
         .alert(t(.cannotOpen), isPresented: $launchFailed) {
             Button(t(.ok), role: .cancel) {}
         } message: {
-            if let launchNotice { Text(launchNotice) }
+            Text(launchNotice ?? t(.cannotOpenDetail))
         }
     }
 
@@ -630,6 +702,8 @@ private struct InstallerView: View {
 
             menuBarNotice
 
+            startupSetup
+
             HStack(spacing: 12) {
                 Button(t(.showApp), systemImage: "finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([InstallEngine.destination])
@@ -658,8 +732,56 @@ private struct InstallerView: View {
         }
     }
 
+    private var startupSetup: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label(t(.startupTitle), systemImage: "power")
+                .font(.system(size: 13, weight: .semibold))
+            Text(t(.startupDetail))
+                .foregroundStyle(.secondary)
+            switch model.startupPools {
+            case .loading:
+                ProgressView(t(.startupLoading)).controlSize(.small)
+            case .unavailable:
+                Text(t(.startupListFailed)).foregroundStyle(.secondary)
+            case .available(let pools) where pools.isEmpty:
+                Text(t(.startupRegister)).foregroundStyle(.secondary)
+            case .available(let pools):
+                HStack(spacing: 10) {
+                    Picker(t(.startupPool), selection: $model.startupPool) {
+                        Text(t(.startupChoose)).tag(nil as String?)
+                        ForEach(pools, id: \.self) { pool in
+                            Text(verbatim: pool).tag(Optional(pool))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 340)
+                    .disabled(model.isBusy || model.startupStatus == .enabled)
+
+                    Button(t(.startupConfigure), action: model.configureStartup)
+                        .disabled(isLaunchingHost || !model.canConfigureStartup)
+                }
+                switch model.startupStatus {
+                case .idle:
+                    Text(t(.startupAuthorization)).foregroundStyle(.secondary)
+                case .configuring:
+                    ProgressView(t(.startupConfiguring)).controlSize(.small)
+                case .enabled:
+                    Label(t(.startupEnabled), systemImage: "checkmark.circle")
+                case .failed:
+                    Label(t(.startupFailed), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(palette.warning)
+                }
+            }
+        }
+        .font(.system(size: 13))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .installerCard(palette)
+    }
+
     private func openInstalledHost() async {
-        guard !isLaunchingHost else { return }
+        guard !isLaunchingHost, !model.isBusy else { return }
         isLaunchingHost = true
         launchNotice = nil
         defer { isLaunchingHost = false }
@@ -736,6 +858,7 @@ private struct InstallerView: View {
                     Button(t(.goBack)) { model.goBack() }
                 } else if model.step == .complete {
                     Button(t(.done)) { NSApplication.shared.terminate(nil) }
+                        .disabled(model.isBusy)
                 }
 
                 Spacer()
@@ -750,7 +873,7 @@ private struct InstallerView: View {
                     }
                     .buttonStyle(InstallerPrimaryButton(palette: palette))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(model.isChecking || isLaunchingHost)
+                    .disabled(model.isChecking || model.isBusy || isLaunchingHost)
                 }
             }
             .controlSize(.large)

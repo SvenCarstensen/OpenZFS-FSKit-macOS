@@ -36,6 +36,10 @@ int fskit_pool_import_readonly(const char *pool,
 int fskit_pool_open_disks(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], int create, int read_only);
+/* Require this GUID and four healthy members before importing read-write. */
+int fskit_pool_open_disks_checked(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid);
 /*
  * Check or rebuild an exported disk pool. The zero-based target indexes
  * the replacement in the supplied paths and fds. ZFS identifies the

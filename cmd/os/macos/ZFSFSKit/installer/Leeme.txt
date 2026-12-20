@@ -5,10 +5,10 @@ Instalación
 Abre «OpenZFS Installer.app» desde la imagen de disco o el archivo descomprimido. La app
 incluye el icono de la barra de menús. Las herramientas de línea de comandos son opcionales.
 
-Abre la app «OpenZFS FSKit» instalada. Elige «File System Extension Settings…» y activa
-«OpenZFS Filesystem Extension». También puedes encontrarla en Ajustes del Sistema → General →
-Ítems de inicio y extensiones, en la categoría de extensiones del sistema de archivos.
-Si no aparece el icono en la barra de menús, vuelve a abrir la app instalada.
+Activa «OpenZFS Filesystem Extension» en Ajustes del Sistema → General → Ítems de inicio
+y extensiones, en la categoría de extensiones del sistema de archivos. Si no aparece
+el icono en la barra de menús, expulsa los volúmenes ZFS activos, espera a que se exporten
+y abre entonces la app «OpenZFS FSKit» instalada.
 
 Trasladar y montar un pool existente
 
@@ -19,17 +19,33 @@ Trasladar y montar un pool existente
    del pool. Abre el icono de OpenZFS en la barra de menús, elige «Registrar pool existente…»,
    selecciona el archivo y pulsa «Registrar».
 3. Espera a que termine el registro. Selecciona el pool en el menú y elige «Montar…».
-   El volumen aparece bajo «Ubicaciones» en el Finder. También puedes usar «Abrir en Finder»
-   o pulsar Comando-Mayús-G e introducir la ruta que muestra Terminal.
+   El volumen aparece bajo «Ubicaciones» en el Finder. También puedes elegir
+   «Abrir en Finder» en el menú del pool.
 
-Terminal se abre para el registro, el montaje y el mantenimiento. Si macOS lo solicita,
-autoriza la acción como administrador local. Mantén abierta la ventana hasta que se confirme
-que la operación ha terminado correctamente. Si el pool queda montado, espera hasta que se exporte.
+Terminal puede abrirse durante el registro y el mantenimiento. Si macOS lo solicita,
+autoriza la acción como administrador local y mantén abierta la ventana hasta que se
+confirme que la operación ha terminado correctamente.
 
 Cierra los archivos abiertos y expulsa el volumen en el Finder o con «Expulsar…» en el menú
-del pool. Cuando la sesión se inicia desde el menú, el pool se exporta automáticamente al
-expulsar el volumen. Desconecta la carcasa solo cuando Terminal confirme la exportación.
-Expulsa cualquier otro volumen ZFS activo antes de montar el pool.
+del pool. Espera a que termine la exportación antes de desconectar la carcasa. Expulsa
+cualquier otro volumen ZFS activo antes de montar el pool.
+
+Conectar al iniciar
+
+En la última página del instalador puedes seleccionar un pool registrado y activar el
+inicio automático. Si aún no hay un pool registrado, regístralo en el menú de OpenZFS
+y elige «Conectar al iniciar…» en el menú del pool. Cada Mac admite un solo pool con
+inicio automático. macOS puede pedir autorización de un administrador al configurarlo.
+
+Al arrancar, macOS monta el pool en segundo plano con tu cuenta de usuario cuando están
+listos sus cuatro SSD autorizados y la extensión del sistema de archivos. Si no puede
+montarlo al arrancar, vuelve a intentarlo al iniciar sesión. La sesión en segundo plano
+funciona sin una ventana de Terminal abierta. Si FSKit sigue pendiente de autorización,
+activa la extensión en Ajustes del Sistema y elige «Montar…» en el menú del pool.
+
+La expulsión manual termina la sesión hasta que reinicies o vuelvas a elegir «Montar…».
+Después de expulsar el volumen, espera a que termine la exportación para elegir
+«Desactivar inicio automático…» en el menú del pool.
 
 Mantenimiento y sustitución de un SSD
 

@@ -6,17 +6,22 @@ cd "$(dirname "$0")/../.."
 mkdir -p .local-build
 fixture=$(mktemp -d .local-build/menu-tests.XXXXXXXX)
 cleanup() {
-    rm -f "$fixture/test-menu"
+    rm -f "$fixture/test-menu" "$fixture/test-boot-broker"
     rmdir "$fixture"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
+xcrun clang -Wall -Wextra -Werror -fblocks -std=gnu99 \
+    -framework Security -framework CoreFoundation -framework DiskArbitration -framework IOKit \
+    tests/fskit/test_boot_broker.c cmd/os/macos/zfsd/fskit_disks.c -o "$fixture/test-boot-broker"
+(cd "$fixture" && ./test-boot-broker)
+
 installer=cmd/os/macos/ZFSFSKit/installer
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
-    "$installer/menu/Actions.swift" \
+    "$installer/menu/Actions.swift" "$installer/menu/Boot.swift" "$installer/menu/BootInstall.swift" \
     tests/fskit/test_menu.swift -o "$fixture/test-menu"
 "$fixture/test-menu"
 python3 -B - "$fixture/test-menu" <<'PY'

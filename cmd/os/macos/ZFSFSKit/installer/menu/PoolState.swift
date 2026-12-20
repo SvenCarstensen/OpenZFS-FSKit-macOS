@@ -83,6 +83,7 @@ struct Inventory {
     }
 
     var sizes: [String: Int64] = [:]
+    private var devices: [String: String] = [:]
     var duplicates = Set<String>()
     var failing = Set<String>()
     var choices: [Partition] = []
@@ -97,19 +98,23 @@ struct Inventory {
     static func read(_ data: Data, choose: Bool, details: (String) throws -> Data) throws -> Inventory {
         let listing = try PropertyListDecoder().decode(List.self, from: data)
         var inventory = Inventory()
+        var seenDevices = Set<String>(), duplicateDevices = Set<String>()
         for disk in listing.AllDisksAndPartitions where disk.Content == "GUID_partition_scheme" {
             let parent = disk.DeviceIdentifier
-            guard parent.range(of: #"^disk[0-9]+$"#, options: .regularExpression) != nil else { continue }
+            guard parent.range(of: #"\Adisk[0-9]+\z"#, options: .regularExpression) != nil else { continue }
             let parts = disk.Partitions ?? []
             for part in parts {
+                let device = part.DeviceIdentifier
+                let validDevice = device.range(of: #"\A\#(parent)s[0-9]+\z"#, options: .regularExpression) != nil
+                if validDevice && !seenDevices.insert(device).inserted { duplicateDevices.insert(device) }
                 guard let id = part.DiskUUID.flatMap(UUID.init(uuidString:))?.uuidString else { continue }
                 if inventory.sizes[id] != nil { inventory.duplicates.insert(id) }
                 let zfs = ["ZFS", "APPLE_ZFS", "6A898CC3-1DD2-11B2-99A6-080020736631"].contains(part.Content?.uppercased() ?? "")
                 inventory.sizes[id] = zfs ? (part.Size ?? 0) : 0
-                guard zfs, choose, (part.MountPoint ?? "").isEmpty,
-                      let size = part.Size, size >= 67108864, size.isMultiple(of: 4096),
+                guard zfs, validDevice, let size = part.Size, size >= 67108864, size.isMultiple(of: 4096) else { continue }
+                inventory.devices[id] = device
+                guard choose, (part.MountPoint ?? "").isEmpty,
                       parts.filter({ $0.Content != "EFI" }).count == 1,
-                      part.DeviceIdentifier.range(of: "^\(parent)s[0-9]+$", options: .regularExpression) != nil,
                       let raw = try? details(parent),
                       let meta = try? PropertyListSerialization.propertyList(from: raw, format: nil) as? [String: Any],
                       meta["IORegistryEntryName"] as? String == "TerraMas TDAS Media",
@@ -122,11 +127,32 @@ struct Inventory {
                     inventory.failing.insert(id)
                     continue
                 }
-                inventory.choices.append(Partition(uuid: id, device: part.DeviceIdentifier, parent: parent, size: size))
+                inventory.choices.append(Partition(uuid: id, device: device, parent: parent, size: size))
             }
         }
-        inventory.choices.removeAll { inventory.duplicates.contains($0.uuid) }
+        let duplicates = inventory.duplicates
+        inventory.devices = inventory.devices.filter { !duplicates.contains($0.key) && !duplicateDevices.contains($0.value) }
+        let devices = inventory.devices
+        inventory.choices.removeAll { devices[$0.uuid] != $0.device }
         return inventory
+    }
+
+    func members(of record: PoolRecord) -> (devices: [String: String], missing: [String], suspect: Set<String>) {
+        var devices: [String: String] = [:]
+        var missing: [String] = []
+        var suspect = Set<String>()
+        for (id, expectedSize) in zip(record.members, record.sizes) {
+            guard let size = sizes[id] else {
+                missing.append(id)
+                continue
+            }
+            guard size == expectedSize, let device = self.devices[id], !failing.contains(id) else {
+                suspect.insert(id)
+                continue
+            }
+            devices[id] = device
+        }
+        return (devices, missing, suspect)
     }
 
     func available(excluding used: Set<String>) -> [Partition] {
@@ -145,11 +171,41 @@ enum HostAction: Equatable {
     }
 }
 
+struct VolumeUsage: Equatable, Sendable {
+    let used: Int64
+    let available: Int64
+
+    static func from(_ volume: statfs) -> Self? {
+        let blockSize = Int64(volume.f_bsize)
+        guard blockSize > 0, volume.f_blocks > 0,
+              volume.f_bavail <= volume.f_bfree, volume.f_bfree <= volume.f_blocks,
+              let usedBlocks = Int64(exactly: volume.f_blocks - volume.f_bfree),
+              let availableBlocks = Int64(exactly: volume.f_bavail) else { return nil }
+        let (used, usedOverflow) = usedBlocks.multipliedReportingOverflow(by: blockSize)
+        let (available, availableOverflow) = availableBlocks.multipliedReportingOverflow(by: blockSize)
+        guard !usedOverflow, !availableOverflow else { return nil }
+        return Self(used: used, available: available)
+    }
+}
+
 struct Mounted: Equatable, Sendable {
     let pool: String
     let path: String
     let id: [Int32]
     let readOnly: Bool
+    let usage: VolumeUsage?
+
+    init(pool: String, path: String, id: [Int32], readOnly: Bool, usage: VolumeUsage? = nil) {
+        self.pool = pool
+        self.path = path
+        self.id = id
+        self.readOnly = readOnly
+        self.usage = usage
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pool == rhs.pool && lhs.path == rhs.path && lhs.id == rhs.id && lhs.readOnly == rhs.readOnly
+    }
 
     static func all() throws -> [Mounted] {
         var entries: UnsafeMutablePointer<statfs>?
@@ -168,7 +224,7 @@ struct Mounted: Equatable, Sendable {
             let path = field(v.f_mntonname)
             guard nameOK(pool), path.hasPrefix("/Volumes/"), path.split(separator: "/").count == 2 else { return nil }
             return Mounted(pool: pool, path: path, id: [v.f_fsid.val.0, v.f_fsid.val.1],
-                           readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0)
+                           readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0, usage: VolumeUsage.from(v))
         }
     }
 
@@ -207,6 +263,21 @@ struct Row: Sendable {
     let mismatch: Bool
     let activity: Activity?
     let unregistered: Bool
+    let devices: [String: String]
+    let suspect: Set<String>
+
+    init(pool: String, record: PoolRecord?, mount: Mounted?, missing: [String], mismatch: Bool,
+         activity: Activity?, unregistered: Bool, devices: [String: String] = [:], suspect: Set<String> = []) {
+        self.pool = pool
+        self.record = record
+        self.mount = mount
+        self.missing = missing
+        self.mismatch = mismatch
+        self.activity = activity
+        self.unregistered = unregistered
+        self.devices = devices
+        self.suspect = suspect
+    }
 
     var warning: Bool {
         if mismatch || (record == nil && !unregistered) { return true }
@@ -227,6 +298,7 @@ struct Row: Sendable {
             switch activity?.operation {
             case "replace": return word("SSD wird wiederaufgebaut", "Rebuilding SSD", "Reconstruction du SSD", "Reconstruyendo SSD")
             case "scrub": return word("Datenprüfung läuft", "Scrub in progress", "Vérification en cours", "Verificando datos")
+            case "export": return word("Export läuft", "Exporting", "Exportation en cours", "Exportando")
             default: return word("Vorgang läuft", "In progress", "En cours", "En curso")
             }
         }

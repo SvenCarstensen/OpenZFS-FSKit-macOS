@@ -55,6 +55,18 @@ enum UIString {
     case menuLaunchFailed
     case menuUsage
     case menuRestart
+    case startupTitle
+    case startupDetail
+    case startupLoading
+    case startupListFailed
+    case startupRegister
+    case startupPool
+    case startupChoose
+    case startupConfigure
+    case startupAuthorization
+    case startupConfiguring
+    case startupEnabled
+    case startupFailed
     case showApp
     case showTools
     case goBack
@@ -411,10 +423,10 @@ enum UIString {
             )
         case .installedDetail:
             (
-                "Open OpenZFS FSKit to enable the file system extension.",
-                "Öffne OpenZFS FSKit, um die Dateisystemerweiterung zu aktivieren.",
-                "Ouvrez OpenZFS FSKit pour activer l’extension de système de fichiers.",
-                "Abre OpenZFS FSKit para activar la extensión del sistema de archivos."
+                "Enable the file system extension to use your pools in Finder.",
+                "Aktiviere die Dateisystemerweiterung, um deine Pools im Finder zu verwenden.",
+                "Activez l’extension de système de fichiers pour utiliser vos pools dans le Finder.",
+                "Activa la extensión del sistema de archivos para usar tus pools en Finder."
             )
         case .enableExtension:
             (
@@ -425,10 +437,10 @@ enum UIString {
             )
         case .enableExtensionDetail:
             (
-                "In OpenZFS FSKit, choose “File System Extension Settings…”. Then enable “OpenZFS Filesystem Extension” in System Settings.",
-                "Wähle in OpenZFS FSKit „File System Extension Settings…“. Aktiviere anschließend „OpenZFS Filesystem Extension“ in den Systemeinstellungen.",
-                "Dans OpenZFS FSKit, choisissez « File System Extension Settings… ». Activez ensuite « OpenZFS Filesystem Extension » dans Réglages Système.",
-                "En OpenZFS FSKit, elige «File System Extension Settings…». Después activa «OpenZFS Filesystem Extension» en Ajustes del Sistema."
+                "In System Settings, go to General → Login Items & Extensions. Under File System Extensions, enable “OpenZFS Filesystem Extension”. Then choose “Mount…” from the OpenZFS menu if you want to connect now.",
+                "Öffne in den Systemeinstellungen „Allgemein“ → „Anmeldeobjekte & Erweiterungen“. Aktiviere unter „Dateisystemerweiterungen“ die „OpenZFS Filesystem Extension“. Wenn du den Pool jetzt verbinden möchtest, wähle anschließend im OpenZFS-Menü „Verbinden…“.",
+                "Dans Réglages Système, ouvrez Général → Ouverture et extensions. Sous Extensions de système de fichiers, activez « OpenZFS Filesystem Extension ». Pour monter le pool maintenant, choisissez ensuite « Monter… » dans le menu OpenZFS.",
+                "En Ajustes del Sistema, abre General → Ítems de inicio y extensiones. En Extensiones del sistema de archivos, activa «OpenZFS Filesystem Extension». Si quieres montar el pool ahora, elige después «Montar…» en el menú de OpenZFS."
             )
         case .menuStarting:
             (
@@ -453,17 +465,101 @@ enum UIString {
             )
         case .menuUsage:
             (
-                "Use the OpenZFS icon in the menu bar to manage pools and open the app.",
-                "Über das OpenZFS-Symbol in der Menüleiste kannst du Pools verwalten und die App öffnen.",
-                "Utilisez l’icône OpenZFS dans la barre des menus pour gérer les pools et ouvrir l’app.",
-                "Usa el icono de OpenZFS en la barra de menús para gestionar pools y abrir la app."
+                "Use the OpenZFS icon in the menu bar to register, mount and manage pools.",
+                "Über das OpenZFS-Symbol in der Menüleiste kannst du Pools registrieren, verbinden und verwalten.",
+                "Utilisez l’icône OpenZFS dans la barre des menus pour enregistrer, monter et gérer les pools.",
+                "Usa el icono de OpenZFS en la barra de menús para registrar, montar y gestionar pools."
             )
         case .menuRestart:
             (
-                "Open OpenZFS FSKit to try starting the menu bar app again.",
-                "Öffne OpenZFS FSKit, um die Menüleisten-App erneut zu starten.",
-                "Ouvrez OpenZFS FSKit pour relancer l’app de la barre des menus.",
-                "Abre OpenZFS FSKit para volver a iniciar la app de la barra de menús."
+                "Eject any active ZFS volumes and wait for export before opening OpenZFS FSKit to retry.",
+                "Wirf aktive ZFS-Volumes aus und warte auf den Export. Öffne dann OpenZFS FSKit, um es erneut zu versuchen.",
+                "Éjectez les volumes ZFS actifs et attendez la fin de l’export avant de rouvrir OpenZFS FSKit.",
+                "Expulsa los volúmenes ZFS activos y espera a que se exporten antes de volver a abrir OpenZFS FSKit."
+            )
+        case .startupTitle:
+            (
+                "Connect at startup (optional)",
+                "Beim Systemstart verbinden (optional)",
+                "Connecter au démarrage (facultatif)",
+                "Conectar al iniciar (opcional)"
+            )
+        case .startupDetail:
+            (
+                "One registered pool per Mac can connect in the background when its four authorized SSDs and the file system extension are ready. If startup cannot connect, macOS tries again at login.",
+                "Pro Mac kann ein registrierter Pool im Hintergrund verbunden werden, sobald seine vier autorisierten SSDs und die Dateisystemerweiterung bereit sind. Falls die Verbindung beim Start nicht möglich ist, versucht es macOS bei der Anmeldung erneut.",
+                "Un seul pool enregistré par Mac peut être monté en arrière-plan lorsque ses quatre SSD autorisés et l’extension de système de fichiers sont prêts. Si le montage échoue au démarrage, macOS réessaie à l’ouverture de session.",
+                "Un pool registrado por Mac puede montarse en segundo plano cuando estén listos sus cuatro SSD autorizados y la extensión del sistema de archivos. Si no se puede montar al arrancar, macOS vuelve a intentarlo al iniciar sesión."
+            )
+        case .startupLoading:
+            (
+                "Looking for registered pools…",
+                "Registrierte Pools werden gesucht …",
+                "Recherche des pools enregistrés…",
+                "Buscando pools registrados…"
+            )
+        case .startupListFailed:
+            (
+                "Could not read the local pool registrations. You can set up automatic startup from the OpenZFS menu.",
+                "Die lokalen Pool-Registrierungen konnten nicht gelesen werden. Du kannst den Autostart im OpenZFS-Menü einrichten.",
+                "Impossible de lire les enregistrements locaux. Vous pouvez configurer le démarrage automatique dans le menu OpenZFS.",
+                "No se pudieron leer los registros locales. Puedes configurar el inicio automático en el menú de OpenZFS."
+            )
+        case .startupRegister:
+            (
+                "Register an existing pool from the OpenZFS menu, then choose “Connect at startup…” in its pool menu.",
+                "Wähle im OpenZFS-Menü „Pool übernehmen…“ und danach im Poolmenü „Beim Systemstart verbinden…“.",
+                "Dans le menu OpenZFS, choisissez « Enregistrer un pool… », puis « Connecter au démarrage… » dans le menu du pool.",
+                "En el menú de OpenZFS, elige «Registrar pool existente…» y después «Conectar al iniciar…» en el menú del pool."
+            )
+        case .startupPool:
+            (
+                "Pool",
+                "Pool",
+                "Pool",
+                "Pool"
+            )
+        case .startupChoose:
+            (
+                "Select a pool…",
+                "Pool auswählen …",
+                "Sélectionner un pool…",
+                "Seleccionar un pool…"
+            )
+        case .startupConfigure:
+            (
+                "Enable",
+                "Aktivieren",
+                "Activer",
+                "Activar"
+            )
+        case .startupAuthorization:
+            (
+                "macOS may ask for administrator approval.",
+                "macOS kann nach einer Adminfreigabe fragen.",
+                "macOS peut demander une autorisation d’administrateur.",
+                "macOS puede pedir autorización de un administrador."
+            )
+        case .startupConfiguring:
+            (
+                "Setting up automatic startup…",
+                "Autostart wird eingerichtet …",
+                "Configuration du démarrage automatique…",
+                "Configurando el inicio automático…"
+            )
+        case .startupEnabled:
+            (
+                "Automatic startup is enabled for this pool.",
+                "Autostart ist für diesen Pool aktiviert.",
+                "Le démarrage automatique est activé pour ce pool.",
+                "El inicio automático está activado para este pool."
+            )
+        case .startupFailed:
+            (
+                "Could not finish setup. Check that all four registered SSDs are connected and the pool is ejected, then retry here or use the OpenZFS menu.",
+                "Die Einrichtung konnte nicht abgeschlossen werden. Prüfe, ob alle vier registrierten SSDs angeschlossen sind und der Pool ausgeworfen ist. Versuche es hier erneut oder nutze das OpenZFS-Menü.",
+                "La configuration n’a pas abouti. Vérifiez que les quatre SSD enregistrés sont branchés et que le pool est éjecté, puis réessayez ici ou dans le menu OpenZFS.",
+                "No se pudo completar la configuración. Comprueba que los cuatro SSD registrados estén conectados y que el pool esté expulsado. Vuelve a intentarlo aquí o desde el menú de OpenZFS."
             )
         case .showApp:
             (
@@ -530,10 +626,10 @@ enum UIString {
             )
         case .cannotOpenDetail:
             (
-                "Find the installed app in Finder and open it from there.",
-                "Zeige die installierte App im Finder und öffne sie von dort.",
-                "Recherchez l’app installée dans le Finder et ouvrez-la depuis celui-ci.",
-                "Localiza la app instalada en Finder y ábrela desde allí."
+                "You can manage pools from the OpenZFS menu bar icon.",
+                "Über das OpenZFS-Symbol in der Menüleiste kannst du Pools verwalten.",
+                "Vous pouvez gérer les pools depuis l’icône OpenZFS dans la barre des menus.",
+                "Puedes gestionar los pools desde el icono de OpenZFS en la barra de menús."
             )
         case .checkingPackage:
             (

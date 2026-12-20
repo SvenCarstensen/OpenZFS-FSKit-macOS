@@ -60,6 +60,7 @@ static zfs_fskit_disk_t disk_manifest[FSKIT_POOL_VDEVS];
 
 static void create_zpl(objset_t *, nvlist_t *, dmu_tx_t *);
 static int wait_for_replacement(const char *, const char *, const char *);
+static int check_disk_io_errors(const char *, boolean_t);
 
 static int
 open_pinned_vdev(const char *path, int flags, int *fd)
@@ -998,7 +999,8 @@ check_disk_pool(const char *pool)
 
 static int
 open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
-    const int fds[FSKIT_POOL_VDEVS], boolean_t create, boolean_t read_only)
+    const int fds[FSKIT_POOL_VDEVS], boolean_t create, boolean_t read_only,
+    uint64_t expected_guid)
 {
 	nvlist_t *config = NULL, *props = NULL;
 	int error = 0;
@@ -1035,6 +1037,11 @@ open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		error = read_disk_config(pool, gaps != 0 ? missing_path : NULL, &config);
 		if (error != 0)
 			goto out;
+		if (expected_guid != 0 && disk_pool_guid != expected_guid) {
+			fprintf(stderr, "%s: pool GUID mismatch\n", pool);
+			error = EPERM;
+			goto out;
+		}
 
 		/* The label tree must match the imported MOS before RW import. */
 		fnvlist_add_uint64(props, zpool_prop_to_name(ZPOOL_PROP_READONLY),
@@ -1046,6 +1053,8 @@ open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		(void) strlcpy(pool_name, pool, sizeof (pool_name));
 		pool_read_only = B_TRUE;
 		error = check_disk_pool(pool);
+		if (error == 0 && expected_guid != 0)
+			error = check_disk_io_errors(pool, B_TRUE);
 		if (error == 0 && read_only)
 			goto out;
 
@@ -1098,7 +1107,21 @@ fskit_pool_open_disks(const char *pool,
     const int fds[FSKIT_POOL_VDEVS], int create, int read_only)
 {
 	pthread_mutex_lock(&pool_lock);
-	int error = open_disk_pool(pool, paths, fds, create != 0, read_only != 0);
+	int error = open_disk_pool(pool, paths, fds, create != 0, read_only != 0, 0);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
+int
+fskit_pool_open_disks_checked(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid)
+{
+	if (expected_guid == 0)
+		return (EINVAL);
+	pthread_mutex_lock(&pool_lock);
+	int error = open_disk_pool(pool, paths, fds, B_FALSE, B_FALSE,
+	    expected_guid);
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
@@ -1876,7 +1899,7 @@ verify_disk_rebuild_result(const char *pool, size_t replacement)
 }
 
 static int
-check_disk_io_errors(const char *pool)
+check_disk_io_errors(const char *pool, boolean_t require_online)
 {
 	nvlist_t *config = NULL, **leaves;
 	uint64_t count;
@@ -1896,7 +1919,8 @@ check_disk_io_errors(const char *pool)
 			break;
 		}
 		const vdev_stat_t *vdev = (const vdev_stat_t *)stats;
-		if (vdev->vs_read_errors != 0 || vdev->vs_write_errors != 0 ||
+		if ((require_online && vdev->vs_state != VDEV_STATE_HEALTHY) ||
+		    vdev->vs_read_errors != 0 || vdev->vs_write_errors != 0 ||
 		    vdev->vs_checksum_errors != 0)
 			error = EIO;
 	}
@@ -1953,7 +1977,7 @@ run_disk_rebuild(const char *pool, nvlist_t *config, size_t replacement)
 	if (error == 0)
 		error = wait_disk_rebuild_scan(pool, POOL_SCAN_SCRUB, before_txg);
 	if (error == 0)
-		error = check_disk_io_errors(pool);
+		error = check_disk_io_errors(pool, B_FALSE);
 	return (error);
 }
 
@@ -1983,7 +2007,7 @@ verify_disk_rebuild_reimport(const char *pool)
 	if (error == 0)
 		error = verify_scan(pool, POOL_SCAN_SCRUB);
 	if (error == 0)
-		error = check_disk_io_errors(pool);
+		error = check_disk_io_errors(pool, B_FALSE);
 	return (disk_maintenance_export(pool, error));
 }
 
@@ -2096,7 +2120,7 @@ fskit_pool_destroy_disks(const char *pool,
 	if (error == 0)
 		error = check_disk_pool(pool);
 	if (error == 0)
-		error = check_disk_io_errors(pool);
+		error = check_disk_io_errors(pool, B_FALSE);
 	error = disk_maintenance_export(pool, error);
 
 	if (error == 0)
@@ -2106,7 +2130,7 @@ fskit_pool_destroy_disks(const char *pool,
 	if (error == 0)
 		error = check_disk_pool(pool);
 	if (error == 0)
-		error = check_disk_io_errors(pool);
+		error = check_disk_io_errors(pool, B_FALSE);
 	if (error == 0)
 		error = check_disk_descriptors(B_FALSE);
 	if (error == 0) {

@@ -554,7 +554,7 @@ refresh_finder_cli(const char *pool_name, const char *path)
 }
 
 static int
-mount_cli(const char *address, BOOL readOnly)
+mount_cli(const char *address, BOOL readOnly, BOOL startup)
 {
 	NSString *string = [NSString stringWithUTF8String:address];
 	NSURL *url = string != nil ? [NSURL URLWithString:string encodingInvalidCharacters:NO] : nil;
@@ -578,8 +578,27 @@ mount_cli(const char *address, BOOL readOnly)
 	}
 	__block int status = -1;
 	return (wait_for_cli(^{
+		/* A pre-login client may not have a usable FSKit bootstrap
+		 * context yet. Leave the login agent a chance to take over.
+		 * Finder registration belongs to that agent in both cases. */
+		if (startup) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_SEC),
+			    dispatch_get_main_queue(), ^{
+				if (status == -1)
+					status = ETIMEDOUT;
+			});
+		}
 		request_mount(client, url, readOnly, ^(NSURL *path, NSError *error) {
 			dispatch_async(dispatch_get_main_queue(), ^{
+				if (startup) {
+					if (error || !path.isFileURL) {
+						status = 1;
+						return;
+					}
+					printf("%s\n", path.fileSystemRepresentation);
+					status = 0;
+					return;
+				}
 				status = complete_mount_cli(path, error, pool);
 			});
 		});
@@ -1435,7 +1454,9 @@ main(int argc, char *argv[])
 			return (list_cli(FSClient.sharedInstance));
 		if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "ro"))) &&
 		    !strcmp(argv[1], "mount"))
-			return (mount_cli(argv[2], argc == 4));
+			return (mount_cli(argv[2], argc == 4, NO));
+		if (argc == 3 && !strcmp(argv[1], "mount-startup"))
+			return (mount_cli(argv[2], NO, YES));
 		if (argc == 4 && !strcmp(argv[1], "refresh-finder"))
 			return (refresh_finder_cli(argv[2], argv[3]));
 		fprintf(stderr, "Usage: %s [list | mount zfs://localhost/<pool> [ro] | refresh-finder POOL PATH]\n", argv[0]);

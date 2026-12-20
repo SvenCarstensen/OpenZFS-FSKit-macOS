@@ -15,7 +15,8 @@ struct Tools: Sendable {
         return Tools(host: parent)
     }
 
-    func verify() throws {
+    @discardableResult
+    func verify() throws -> String {
         let expected = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications/ZFSFSKit.app").resolvingSymlinksInPath()
         guard host.path == expected.path, host.path == host.resolvingSymlinksInPath().path,
@@ -48,6 +49,7 @@ struct Tools: Sendable {
                 throw PoolFailure("\(url.lastPathComponent) – signature")
             }
         }
+        return team
     }
 
     func record(_ pool: String) throws -> PoolRecord {
@@ -127,15 +129,11 @@ struct Catalog: Sendable {
             let path = folder.appendingPathComponent("pool.json")
             let record = try? read(path, as: PoolRecord.self).checked(pool)
             let matches = mounts.filter { $0.pool == pool }
-            let missing = record?.members.filter { drives.sizes[$0] == nil } ?? []
+            let members = record.map { drives.members(of: $0) }
             let state = try? read(statusFile(pool), as: Activity.self)
-            var mismatch = matches.count > 1
+            var mismatch = matches.count > 1 || members?.suspect.isEmpty == false
             if let record {
                 used.formUnion(record.members)
-                for (id, size) in zip(record.members, record.sizes) {
-                    if drives.duplicates.contains(id) || drives.failing.contains(id) ||
-                        (drives.sizes[id] != nil && drives.sizes[id] != size) { mismatch = true }
-                }
                 let journal = folder.appendingPathComponent("replace-pending.json")
                 if fm.fileExists(atPath: journal.path) {
                     if let p = try? read(journal, as: Pending.self), (0..<4).contains(p.slot),
@@ -146,9 +144,10 @@ struct Catalog: Sendable {
                     } else { mismatch = true }
                 }
             }
-            return Row(pool: pool, record: record, mount: matches.first, missing: missing,
+            return Row(pool: pool, record: record, mount: matches.first, missing: members?.missing ?? [],
                        mismatch: mismatch, activity: state?.guid == record?.guid ? state : nil,
-                       unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path))
+                       unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path),
+                       devices: members?.devices ?? [:], suspect: members?.suspect ?? [])
         }
         return Catalog(rows: rows, pending: pending, options: drives.available(excluding: used))
     }
@@ -172,12 +171,19 @@ struct Session {
         }
     }
 
-    func connect() throws {
+    func connect(background: BootPlan? = nil) throws {
         try checkAbsent()
         let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
-        let authorization = try runForeground(sudo.path, ["-v"], capture: false)
-        guard authorization.status == 0 else { throw PoolFailure("sudo") }
-        let status = String(decoding: try tools.runCLI(["zpool","status",pool], capture: true), as: UTF8.self)
+        let report: Data
+        if let background {
+            guard background.record == record, background.installed else { throw PoolFailure("OpenZFS – configuration") }
+            report = try capture(BootPlan.broker, background.command("status"))
+        } else {
+            let authorization = try runForeground(sudo.path, ["-v"], capture: false)
+            guard authorization.status == 0 else { throw PoolFailure("sudo") }
+            report = try tools.runCLI(["zpool","status",pool], capture: true)
+        }
+        let status = String(decoding: report, as: UTF8.self)
         guard status.hasPrefix("\(pool) guid=\(record.guid) RAIDZ1\nroot  ONLINE read=0 write=0 checksum=0\n"),
               status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == 4,
               try tools.record(pool) == record else { throw PoolFailure(status) }
@@ -195,8 +201,8 @@ struct Session {
             return String(decoding: buffer.prefix(max(0,n)), as: UTF8.self)
         }
         let service = Process()
-        service.executableURL = sudo
-        service.arguments = ["-n","--",tools.broker.path,"serve",pool] + record.members
+        service.executableURL = background == nil ? sudo : BootPlan.broker
+        service.arguments = background?.command("serve") ?? (["-n","--",tools.broker.path,"serve",pool] + record.members)
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
         service.standardError = output
@@ -223,18 +229,41 @@ struct Session {
             }
             guard Activity.parseHealth(context, record: record) == "ONLINE" else { throw PoolFailure(context) }
             try checkAbsent()
-            let data = try capture(tools.activator, ["mount","zfs://localhost/\(pool)"])
-            let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            let path: String
+            do {
+                let mode = background == nil ? "mount" : "mount-startup"
+                let data = try capture(tools.activator, [mode,"zfs://localhost/\(pool)"])
+                path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            } catch {
+                // A late FSKit completion may already have published the volume.
+                let current = try Mounted.all()
+                guard background != nil, current.count == 1, current[0].pool == pool else { throw error }
+                path = current[0].path
+            }
             guard let volume = try Mounted.all().first(where: { $0.pool == pool && $0.path == path }) else {
                 throw PoolFailure("FSKit mount verification")
             }
-            print(word("Terminal geöffnet lassen. Vor dem Trennen auswerfen und den Export abwarten.",
-                       "Keep Terminal open. Eject and wait for export before disconnecting.",
-                       "Gardez le Terminal ouvert. Éjectez le volume et attendez la fin de l’export.",
-                       "Mantén Terminal abierto. Expulsa y espera a que termine la exportación."), path)
-            _ = try? capture(URL(fileURLWithPath:"/usr/bin/open"), [volume.path])
+            if let background {
+                // A failed preference write must not interrupt a mounted volume.
+                try? background.rememberMount()
+            } else {
+                print(word("Terminal geöffnet lassen. Vor dem Trennen auswerfen und den Export abwarten.",
+                           "Keep Terminal open. Eject and wait for export before disconnecting.",
+                           "Gardez le Terminal ouvert. Éjectez le volume et attendez la fin de l’export.",
+                           "Mantén Terminal abierto. Expulsa y espera a que termine la exportación."), path)
+                _ = try? capture(URL(fileURLWithPath:"/usr/bin/open"), [volume.path])
+            }
+            // launchd sends SIGTERM on shutdown. Only detach this exact mount,
+            // without forcing it. Keep serving until the filesystem lets go.
+            let stop = background.map { _ in
+                let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+                source.setEventHandler { try? volume.eject() }
+                source.resume()
+                return source
+            }
+            defer { stop?.cancel() }
             let refreshAfter = ProcessInfo.processInfo.systemUptime + 3
-            var refreshed = false
+            var refreshed = background?.early == true
             var lastSize: off_t = 0, lastUpdate = Date.distantPast
             var lastReport = Date.distantPast
             while service.isRunning {
@@ -267,6 +296,7 @@ struct Session {
             }
         }
         guard service.isRunning else { throw PoolFailure("OpenZFS: " + recent()) }
+        try? note("export", "running")
         service.terminate()
         service.waitUntilExit()
         guard service.terminationReason == .exit, service.terminationStatus == 0 else {

@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -197,10 +197,11 @@ class VirtualDiskTests(unittest.TestCase):
                 process.wait(timeout=10)
                 raise TimeoutError("Test process did not stop after SIGINT") from None
 
-    def run_tool(self, args, expected, *, timeout=COMMAND_TIMEOUT):
+    def run_tool(self, args, expected, *, timeout=COMMAND_TIMEOUT, pass_fds=()):
         with tempfile.TemporaryFile() as output:
             process = subprocess.Popen(args, env=self.env, stdout=output, stderr=output,
-                                       stdin=subprocess.DEVNULL, start_new_session=True)
+                                       stdin=subprocess.DEVNULL, start_new_session=True,
+                                       pass_fds=pass_fds)
             try:
                 result = process.wait(timeout=timeout)
             finally:
@@ -223,12 +224,37 @@ class VirtualDiskTests(unittest.TestCase):
         return self.run_tool(command, expected, timeout=timeout)
 
     @contextmanager
-    def serving(self, operation, *, missing_slot=None):
+    def checked_service(self, guid, *, missing_slot=None):
+        refs, fds = [], []
+        flags = os.O_RDWR | os.O_NOFOLLOW_ANY | os.O_EXLOCK | os.O_EXCL | os.O_NONBLOCK
+        with ExitStack() as stack:
+            for slot, image in enumerate(self.images):
+                if slot == missing_slot:
+                    refs.append("-")
+                    fds.append(-1)
+                    continue
+                self.assertIsNotNone(image.devices)
+                self.assertEqual(self.attached(image), image.devices)
+                raw_path = Path("/dev") / f"r{Path(image.devices[1]).name}"
+                node = raw_path.lstat()
+                self.assertTrue(stat.S_ISCHR(node.st_mode))
+                fd = os.open(raw_path, flags)
+                stack.callback(os.close, fd)
+                opened = os.fstat(fd)
+                self.assertTrue(os.path.samestat(node, opened) and node.st_rdev == opened.st_rdev)
+                self.assertEqual(self.attached(image), image.devices)
+                refs.append(image.partition_uuid)
+                fds.append(fd)
+            args = [ROOT / "zfs-fskit-pool", "--virtual-fds", "serve-checked",
+                    self.pool, *refs, *map(str, fds), str(guid)]
+            yield args, tuple(fd for fd in fds if fd >= 0)
+
+    @contextmanager
+    def serving(self, args, pass_fds=()):
         with tempfile.TemporaryFile() as log:
-            args = self.operator_args(operation, "--socket", self.endpoint,
-                                      missing_slot=missing_slot)
             process = subprocess.Popen(args, env=self.env, stdout=log, stderr=log,
-                                       stdin=subprocess.DEVNULL, start_new_session=True)
+                                       stdin=subprocess.DEVNULL, start_new_session=True,
+                                       pass_fds=pass_fds)
 
             def output():
                 size = os.fstat(log.fileno()).st_size
@@ -240,7 +266,7 @@ class VirtualDiskTests(unittest.TestCase):
                 while ready not in output().splitlines():
                     self.assertIsNone(process.poll(), diagnostics(output()))
                     self.assertLess(time.monotonic(), deadline,
-                                    f"Timed out waiting for {operation}\n{diagnostics(output())}")
+                                    f"Timed out waiting for {self.pool}\n{diagnostics(output())}")
                     time.sleep(0.1)
                 self.assertTrue(stat.S_ISSOCK(self.endpoint.lstat().st_mode))
                 yield output
@@ -275,7 +301,9 @@ class VirtualDiskTests(unittest.TestCase):
         return int(header[1])
 
     def assert_readonly_rpc(self, *, missing_slot=None):
-        with self.serving("serve-ro", missing_slot=missing_slot):
+        args = self.operator_args("serve-ro", "--socket", self.endpoint,
+                                  missing_slot=missing_slot)
+        with self.serving(args):
             self.remote("verify")
             denied = self.remote("write", suffix=uuid4().hex, expected=1)
             self.assertIn(f"returned {errno.EROFS} (", denied)
@@ -300,7 +328,18 @@ class VirtualDiskTests(unittest.TestCase):
         self.assertRegex(refusal, rf"(?m)^disk pool: .* \({errno.EEXIST}\)$")
         self.assertEqual(self.hashes(), created, "Refused overwrite changed a fixture")
 
-        with self.serving("serve") as output:
+        wrong_guid = guid - 1 if guid > 1 else guid + 1
+        for expected_guid, omitted, code in ((0, None, errno.EINVAL),
+                                             (guid, 1, errno.EINVAL),
+                                             (wrong_guid, None, errno.EPERM)):
+            with self.subTest(expected_guid=expected_guid, omitted=omitted):
+                with self.checked_service(expected_guid, missing_slot=omitted) as (args, fds):
+                    refusal = self.run_tool(args, 1, pass_fds=fds)
+                self.assertRegex(refusal, rf"(?m)^disk pool: .* \({code}\)$")
+                self.assertFalse(os.path.lexists(self.endpoint), "Refused start created a socket")
+        self.assertEqual(self.hashes(), created, "Refused start changed a fixture")
+
+        with self.checked_service(guid) as (args, fds), self.serving(args, fds) as output:
             self.remote("write")
             self.remote("verify")
             health = f"FSKIT_HEALTH {self.pool} {guid} ONLINE"
@@ -347,7 +386,7 @@ class VirtualDiskTests(unittest.TestCase):
             self.attach(image)
         self.assertEqual(self.assert_status(scrubbed=True), guid)
         self.assert_readonly_rpc()
-        with self.serving("serve"):
+        with self.serving(self.operator_args("serve", "--socket", self.endpoint)):
             self.remote("remove")
             missing = self.remote("verify", expected=1)
             self.assertIn(f"returned {errno.ENOENT} (", missing)

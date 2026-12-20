@@ -5,10 +5,10 @@ Installation
 Öffne „OpenZFS Installer.app“ aus dem Disk-Image oder dem entpackten Archiv.
 Das Menüleistensymbol gehört zur App. Die Kommandozeilenwerkzeuge sind optional.
 
-Öffne die installierte App „OpenZFS FSKit“. Wähle „File System Extension Settings…“
-und aktiviere „OpenZFS Filesystem Extension“. Die Einstellung findest du auch unter
-Systemeinstellungen → Allgemein → Anmeldeobjekte & Erweiterungen → Nach Kategorie →
-Dateisystemerweiterungen. Fehlt das Menüleistensymbol, öffne die installierte App erneut.
+Aktiviere „OpenZFS Filesystem Extension“ unter Systemeinstellungen → Allgemein →
+Anmeldeobjekte & Erweiterungen → Nach Kategorie → Dateisystemerweiterungen.
+Fehlt das Menüleistensymbol, wirf aktive ZFS-Volumes aus, warte auf den Export und
+öffne dann die installierte App „OpenZFS FSKit“.
 
 Pool übernehmen und verbinden
 
@@ -18,17 +18,34 @@ Pool übernehmen und verbinden
    unter ~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json. POOL ist der Poolname.
    Wähle im OpenZFS-Menüleistensymbol „Pool übernehmen…“, dann die Datei und „Übernehmen“.
 3. Warte auf den erfolgreichen Abschluss der Übernahme. Wähle den Pool im Menü und
-   „Verbinden…“. Das Volume erscheint im Finder unter „Orte“. Du kannst es auch über
-   „Im Finder öffnen“ oder mit Cmd-Umschalt-G und dem in Terminal angezeigten Pfad öffnen.
+   „Verbinden…“. Das Volume erscheint im Finder unter „Orte“. Du kannst im Poolmenü
+   auch „Im Finder öffnen“ wählen.
 
-Für die Übernahme, das Verbinden und die Wartung öffnet sich Terminal. Bestätige bei
-Bedarf die lokale Adminabfrage und lass das Fenster bis zum erfolgreichen Abschluss
-offen. Bei einer Verbindung bleibt es bis zum Export geöffnet.
+Bei der Übernahme und Wartung kann sich Terminal öffnen. Bestätige bei Bedarf die
+lokale Adminabfrage und lass das Fenster bis zum erfolgreichen Abschluss offen.
 
 Schließe offene Dateien und wirf das Volume im Finder oder über „Auswerfen…“ im
-Poolmenü aus. Bei einer vom Menü gestarteten Verbindung endet die Sitzung automatisch
-und der Pool wird exportiert. Trenne das Gehäuse erst, wenn Terminal den erfolgreichen
-Export meldet. Wirf ein anderes aktives ZFS-Volume vor dem Verbinden aus.
+Poolmenü aus. Warte vor dem Trennen des Gehäuses auf den vollständigen Export.
+Wirf ein anderes aktives ZFS-Volume vor dem Verbinden aus.
+
+Beim Systemstart verbinden
+
+Auf der Abschlussseite des Installers kannst du einen registrierten Pool auswählen
+und den Autostart aktivieren. Wenn noch kein Pool registriert ist, übernimm ihn zuerst
+im OpenZFS-Menü und wähle anschließend im Poolmenü „Beim Systemstart verbinden…“.
+Pro Mac ist ein Pool möglich. macOS kann für die Einrichtung eine Adminfreigabe
+anfordern.
+
+Sobald die vier autorisierten SSDs und die Dateisystemerweiterung bereit sind, baut
+macOS die Sitzung beim Start unter deinem Benutzerkonto im Hintergrund auf. Falls
+das beim Start nicht möglich ist, versucht es macOS bei deiner Anmeldung erneut.
+Für die Hintergrundsitzung muss kein Terminalfenster geöffnet bleiben. Fehlt die
+FSKit-Freigabe, aktiviere die Erweiterung in den Systemeinstellungen und wähle
+„Verbinden…“ im Poolmenü.
+
+Manuelles Auswerfen beendet die Sitzung bis zum nächsten Systemstart oder bis du
+erneut „Verbinden…“ wählst. Warte nach dem Auswerfen auf den Export. Danach kannst
+du im Poolmenü „Autostart deaktivieren…“ wählen.
 
 Wartung und Ersatz-SSD
 

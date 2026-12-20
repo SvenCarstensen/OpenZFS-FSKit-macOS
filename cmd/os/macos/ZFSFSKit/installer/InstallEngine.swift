@@ -6,6 +6,8 @@ import Foundation
 import Security
 
 enum InstallEngine {
+    static let menuRelativePath = "Contents/Helpers/OpenZFSMenu.app"
+
     static var destination: URL {
         home.appendingPathComponent("Applications/ZFSFSKit.app", isDirectory: true)
     }
@@ -37,7 +39,28 @@ enum InstallEngine {
         FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
     }
 
-    private static func transaction(language: InstallLanguage) throws -> InstallTransaction {
+    static func verifiedMenuExecutable() throws -> URL {
+        guard getuid() > 0, getuid() == geteuid() else { throw InstallerError(.configuration) }
+        let (id, team, channel) = try installerIdentity(language: .preferred)
+        let menu = destination.appendingPathComponent(menuRelativePath, isDirectory: true)
+        let executable = menu.appendingPathComponent("Contents/MacOS/OpenZFSMenu")
+        guard executable.resolvingSymlinksInPath().path == executable.path,
+              Bundle(url: menu)?.executableURL?.path == executable.path else {
+            throw InstallerError(.configuration)
+        }
+
+        let label = "OpenZFS Menu"
+        let payload = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ZFSFSKit.app")
+            .appendingPathComponent(menuRelativePath)
+        let installed = try SignedCode(menu, label: label)
+        try installed.verify(team: team, channel: channel, identifier: "\(id).menu")
+        guard try installed.codeDirectoryHash() == SignedCode(payload, label: label).codeDirectoryHash() else {
+            throw InstallerError(.signatureMismatch, label)
+        }
+        return executable
+    }
+
+    private static func installerIdentity(language: InstallLanguage) throws -> (String, String, SigningChannel) {
         let bundle = Bundle.main
         guard let id = bundle.object(forInfoDictionaryKey: "TargetBundleID") as? String,
               id.range(of: #"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\z"#,
@@ -47,7 +70,12 @@ enum InstallEngine {
         let installer = try SignedCode(bundle.bundleURL, label: EngineMessage.installer.text(language))
         let team = try installer.team()
         let channel = try installer.channel(team: team)
-        let payload = bundle.bundleURL.appendingPathComponent("Contents/Helpers/ZFSFSKit.app")
+        return (id, team, channel)
+    }
+
+    private static func transaction(language: InstallLanguage) throws -> InstallTransaction {
+        let (id, team, channel) = try installerIdentity(language: language)
+        let payload = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ZFSFSKit.app")
         let searchPath = (ProcessInfo.processInfo.environment["PATH"] ?? "")
             .split(separator: ":").filter { $0.hasPrefix("/") }.map(String.init)
         let usualPath = ["/usr/local/bin", "/usr/local/sbin", "/opt/homebrew/bin",
@@ -126,7 +154,7 @@ enum InstallEngine {
         try SignedCode(broker, label: EngineMessage.deviceHelper.text(language)).verify(
             team: team, channel: channel, identifier: "\(id).pool.disks")
         if expectedChannel != nil {
-            let menu = contents.appendingPathComponent("Helpers/OpenZFSMenu.app")
+            let menu = app.appendingPathComponent(menuRelativePath)
             try SignedCode(menu, label: "OpenZFS Menu").verify(
                 team: team, channel: channel, identifier: "\(id).menu")
             for tool in InstallTransaction.cliTools.prefix(2) {
@@ -252,6 +280,13 @@ private struct SignedCode {
             throw InstallerError(.noTeam, label)
         }
         return team
+    }
+
+    func codeDirectoryHash() throws -> Data {
+        guard let hash = try information()[kSecCodeInfoUnique] as? Data, !hash.isEmpty else {
+            throw InstallerError(.readSignature, label)
+        }
+        return hash
     }
 
     func leafCertificate() throws -> Data {

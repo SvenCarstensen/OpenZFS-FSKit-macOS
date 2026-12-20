@@ -2,14 +2,35 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 
 @main
 struct OpenZFSMenu {
     @MainActor static func main() {
         umask(0o077)
-        if CommandLine.arguments.dropFirst().first == "--action" {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if !arguments.isEmpty, arguments != ["--login-menu"], arguments[0].hasPrefix("--") {
             do {
-                try Request.run(Array(CommandLine.arguments.dropFirst(2)))
+                switch arguments.first {
+                case "--action": try Request.run(Array(arguments.dropFirst()))
+                case "--boot-mount": try BootPlan.run(Array(arguments.dropFirst()))
+                case "--list-registered-pools" where arguments.count == 1:
+                    try Tools.installed.verify()
+                    let directory: [String]
+                    do { directory = try FileManager.default.contentsOfDirectory(atPath: Catalog.base.path) }
+                    catch CocoaError.fileReadNoSuchFile { directory = [] }
+                    let names = directory
+                        .filter { name in
+                            guard nameOK(name) else { return false }
+                            let path = Catalog.base.appendingPathComponent(name).appendingPathComponent("pool.json")
+                            return (try? Catalog.read(path, as: PoolRecord.self).checked(name)) != nil
+                        }.sorted()
+                    FileHandle.standardOutput.write(try JSONEncoder().encode(names) + Data([10]))
+                case "--enable-boot" where arguments.count == 2 && nameOK(arguments[1]):
+                    try Tools.installed.verify()
+                    try BootPlan(Tools.installed.record(arguments[1])).enable()
+                default: throw PoolFailure("OpenZFS – arguments")
+                }
                 exit(0)
             } catch {
                 FileHandle.standardError.write(Data(("✗ " + error.localizedDescription + "\n").utf8))
@@ -24,6 +45,10 @@ struct OpenZFSMenu {
     }
 }
 
+private final class DetailsWindow: NSWindow {
+    override func cancelOperation(_ sender: Any?) { performClose(sender) }
+}
+
 @MainActor
 final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -32,6 +57,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var catalog: Catalog?
     private var failure: String?
     private var refreshing = false
+    private var lastScan = Date.distantPast
+    private var detailsWindow: NSWindow?
+    private var selectedPool: String?
+    private var sidebarVolume: Mounted?
+    private var bootSetup = false
     private var cancelTitle: String { word("Abbrechen","Cancel","Annuler","Cancelar") }
     private var nextTitle: String { word("Weiter","Continue","Continuer","Continuar") }
     private var warning: Bool {
@@ -72,8 +102,25 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             defer { refreshing = false; draw() }
             do {
                 catalog = try await Task.detached(priority: .utility) { try Catalog.scan() }.value
+                lastScan = Date()
+                // An early mount can predate Finder. Refresh it once in the
+                // Aqua session, without opening a new window on every login.
+                let current = catalog?.rows.first(where: { $0.mount != nil })?.mount
+                if current != sidebarVolume {
+                    sidebarVolume = current
+                    if let current, CommandLine.arguments.contains("--login-menu") {
+                        Task.detached(priority: .utility) {
+                            try? await Task.sleep(for: .seconds(4))
+                            let tools = Tools.installed
+                            if (try? tools.verify()) != nil { tools.refreshFinder(current) }
+                        }
+                    }
+                }
                 failure = nil
             } catch { failure = error.localizedDescription }
+            if let pool = selectedPool, detailsWindow?.isVisible == true {
+                updateDetails(pool)
+            }
         }
     }
 
@@ -103,6 +150,48 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.informativeText = detail
         alert.addButton(withTitle:"OK")
         alert.runModal()
+    }
+
+    private func reveal(_ volume: Mounted) throws {
+        let tools = Tools.installed
+        try tools.verify()
+        tools.refreshFinder(volume)
+        guard try Mounted.all().contains(volume),
+              NSWorkspace.shared.open(URL(fileURLWithPath: volume.path)) else {
+            throw PoolFailure(word("Volume nicht verfügbar.", "Volume unavailable.",
+                                   "Volume indisponible.", "Volumen no disponible."))
+        }
+    }
+
+    private func updateDetails(_ pool: String) {
+        guard failure == nil, let row = catalog?.rows.first(where: { $0.pool == pool }),
+              let record = row.record else {
+            detailsWindow?.close()
+            selectedPool = nil
+            show(pool, failure ?? word("Pool nicht mehr registriert.", "Pool no longer registered.",
+                                        "Le pool n’est plus enregistré.", "El pool ya no está registrado."))
+            return
+        }
+        let view = PoolDetails(row: row, record: record, pending: catalog?.pending[pool],
+                               refreshed: lastScan, openFinder: { [weak self] in
+            guard let volume = row.mount else { return }
+            do { try self?.reveal(volume) } catch { self?.show(pool, error.localizedDescription) }
+        }, close: { [weak self] in self?.detailsWindow?.close() })
+        if pool == selectedPool, let window = detailsWindow, window.isVisible,
+           let controller = window.contentViewController as? NSHostingController<PoolDetails> {
+            controller.rootView = view
+            return
+        }
+        let controller = NSHostingController(rootView: view)
+        let window = DetailsWindow(contentViewController: controller)
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.title = word("Pooldetails", "Pool details", "Détails du pool", "Detalles del pool")
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 570, height: 610))
+        window.center()
+        detailsWindow?.close()
+        selectedPool = pool
+        detailsWindow = window
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -186,37 +275,73 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         show("OpenZFS FSKit", (volumes + [hint]).joined(separator: "\n\n"))
     }
 
+    private func startup(_ record: PoolRecord, disable: Bool = false) {
+        let prompt = NSAlert()
+        prompt.messageText = record.pool
+        prompt.informativeText = disable ? word(
+            "Beim nächsten Systemstart bleibt dieser Pool getrennt. Die Daten bleiben erhalten.",
+            "This pool will stay disconnected on the next boot. Its data will be preserved.",
+            "Ce pool restera déconnecté au prochain démarrage. Ses données seront conservées.",
+            "El pool seguirá desconectado en el próximo arranque. Sus datos se conservarán.") : word(
+            "macOS benötigt einmalig deine Adminfreigabe für diese vier SSDs. Der Pool wird jetzt und bei jedem Systemstart im Hintergrund verbunden. Falls nötig, wird es bei der Anmeldung erneut versucht.",
+            "Approve these four SSDs once as an administrator. The pool connects in the background now and at startup, with a second attempt at login if needed.",
+            "Autorisez ces quatre SSD une fois avec un compte administrateur. Le pool sera connecté en arrière-plan maintenant et au démarrage. Si nécessaire, un nouvel essai aura lieu à l’ouverture de session.",
+            "Autoriza estos cuatro SSD una vez como administrador. El pool se conectará en segundo plano ahora y al iniciar el sistema. Si es necesario, se intentará de nuevo al iniciar sesión.")
+        prompt.addButton(withTitle: disable ? word("Deaktivieren", "Disable", "Désactiver", "Desactivar") :
+                             word("Einrichten", "Set up", "Configurer", "Configurar"))
+        prompt.addButton(withTitle: cancelTitle)
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        bootSetup = true
+        Task {
+            defer { bootSetup = false; refresh() }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let plan = BootPlan(record)
+                    if disable { try plan.disable() } else { try plan.enable() }
+                }.value
+            } catch { show(record.pool, error.localizedDescription) }
+        }
+    }
+
     private func populate(_ sub: NSMenu, _ row: Row, _ pending: Pending?) {
         let name = row.pool
         if let volume = row.mount {
-            add(sub,word("Im Finder öffnen","Open in Finder","Afficher dans le Finder","Abrir en Finder"),"folder") {
-                try Tools.installed.verify()
-                Tools.installed.refreshFinder(volume)
-                guard try Mounted.all().contains(volume) else { throw PoolFailure("Mount changed") }
-                NSWorkspace.shared.open(URL(fileURLWithPath: volume.path))
+            add(sub,word("Im Finder öffnen","Open in Finder","Afficher dans le Finder","Abrir en Finder"),"folder") { [weak self] in
+                try self?.reveal(volume)
             }
             add(sub,word("Auswerfen…","Eject…","Éjecter…","Expulsar…"),"eject") { [weak self] in
                 try volume.eject()
-                self?.show(name,word("Warte auf den erfolgreichen Export im Terminal, bevor du das Gehäuse trennst.",
-                    "Wait for a successful export in Terminal before disconnecting.",
-                    "Attendez la confirmation de l’export dans Terminal avant de débrancher le boîtier.",
-                    "Espera a que Terminal confirme la exportación antes de desconectar."))
+                self?.show(name,word("Der Pool wird exportiert. Trenne das Gehäuse erst, wenn im Menü „Ausgeworfen“ steht und keine Warnung angezeigt wird.",
+                    "Exporting the pool. Wait for Unmounted with no warnings in the menu before unplugging.",
+                    "Exportation en cours. Avant de débrancher, attendez que le menu affiche « Démonté » sans avertissement.",
+                    "Exportando el pool. Antes de desconectar, espera a que el menú muestre «Desmontado» sin avisos."))
             }
         }
         guard let record = row.record else { return }
         let idle = row.mount == nil && row.activity?.active != true && !row.mismatch
         let all = idle && row.missing.isEmpty && pending == nil
+        let plan = BootPlan(record)
+        let configured = plan.installed
         if row.mount == nil {
-            add(sub,word("Verbinden…","Mount…","Monter…","Montar…"),"externaldrive.badge.plus",enabled:all) {
-                try Request.launch(["mount",name])
+            add(sub,word("Verbinden…","Mount…","Monter…","Montar…"),"externaldrive.badge.plus",enabled:all && !bootSetup) { [weak self] in
+                if configured { try plan.reconnect() }
+                else { self?.startup(record) }
             }
+        }
+        let toggleTitle = configured ?
+            word("Autostart deaktivieren…", "Disable automatic startup…",
+                 "Désactiver le démarrage automatique…", "Desactivar inicio automático…") :
+            word("Beim Systemstart verbinden…", "Connect at startup…",
+                 "Connecter au démarrage…", "Conectar al iniciar…")
+        add(sub, toggleTitle, configured ? "checkmark.circle.fill" : "power",
+            enabled: !bootSetup && (configured ? row.mount == nil && row.activity?.active != true :
+                !row.mismatch && row.missing.isEmpty && pending == nil && row.activity?.active != true)) { [weak self] in
+            self?.startup(record, disable: configured)
         }
         add(sub,word("Details und Laufwerke…","Details and drives…","Détails et disques…","Detalles y discos…"),
             "info.circle") { [weak self] in
-            let members = record.members.enumerated().map { index, id in
-                "\(index + 1)  \(row.missing.contains(id) ? "⚠ " : "")\(id)"
-            }.joined(separator:"\n")
-            self?.show("\(name) · \(row.status)", "RAIDZ1  ·  GUID \(record.guid)\n\(row.mount?.path ?? "")\n\n\(members)")
+            self?.updateDetails(name)
+            self?.detailsWindow?.makeKeyAndOrderFront(nil)
         }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
@@ -237,14 +362,18 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         add(sub,word("Ersatz-SSD wiederaufbauen…","Rebuild on replacement SSD…","Reconstruire sur un SSD de remplacement…",
-                     "Reconstruir en un SSD de repuesto…"),"arrow.triangle.2.circlepath",enabled:idle && row.missing.count == 1) { [weak self] in
+                     "Reconstruir en un SSD de repuesto…"),"arrow.triangle.2.circlepath",enabled:idle && !configured && row.missing.count == 1) { [weak self] in
                 try self?.replace(row, record, pending)
         }
         if row.mount != nil {
             add(sub,word("Für Wartung zuerst auswerfen","Eject before maintenance","Éjecter avant la maintenance","Expulsar antes del mantenimiento"))
         }
         sub.addItem(.separator())
-        add(sub,word("Pool löschen…","Destroy pool…","Détruire le pool…","Eliminar pool…"),"trash",enabled:all) { [weak self] in
+        if configured {
+            add(sub,word("Vor Austausch oder Löschen Autostart deaktivieren", "Disable startup before replacement or deletion",
+                         "Désactiver le démarrage avant remplacement ou suppression", "Desactiva el inicio antes de sustituir o eliminar"))
+        }
+        add(sub,word("Pool löschen…","Destroy pool…","Détruire le pool…","Eliminar pool…"),"trash",enabled:all && !configured) { [weak self] in
             let message = word("Alle Daten und Snapshots dieses Pools gehen verloren. Die Partitionstabellen bleiben erhalten.",
                                "All data and snapshots in this pool will be lost. Partition tables are preserved.",
                                "Les données et instantanés de ce pool seront perdus. Les tables de partition seront conservées.",

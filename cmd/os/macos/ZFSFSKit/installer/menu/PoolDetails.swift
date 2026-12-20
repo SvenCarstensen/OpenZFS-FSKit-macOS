@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: CDDL-1.0
+import AppKit
+import SwiftUI
+
+struct PoolDetails: View {
+    let row: Row
+    let record: PoolRecord
+    let pending: Pending?
+    let refreshed: Date
+    let openFinder: () -> Void
+    let close: () -> Void
+
+    @State private var showsTechnicalDetails = false
+
+    private struct Status {
+        let title: String
+        let icon: String
+        let color: Color
+    }
+
+    private enum DriveState {
+        case detected, missing, check
+
+        var title: String {
+            switch self {
+            case .detected: word("Erkannt", "Detected", "Détecté", "Detectado")
+            case .missing: word("Fehlt", "Missing", "Absent", "Falta")
+            case .check: word("Prüfen", "Check", "À vérifier", "Revisar")
+            }
+        }
+
+        var icon: String {
+            switch self {
+            case .detected: "checkmark.circle.fill"
+            case .missing: "minus.circle.fill"
+            case .check: "exclamationmark.triangle.fill"
+            }
+        }
+    }
+
+    private var outdated: Bool { Date().timeIntervalSince(refreshed) > 45 }
+    private var busy: Bool { row.activity?.active == true }
+    private var inconsistent: Bool { row.mismatch || !row.suspect.isEmpty }
+    private var canOpenFinder: Bool {
+        row.mount != nil && !inconsistent && !row.warning && !busy && !outdated && pending == nil
+    }
+    private var online: Bool {
+        guard let activity = row.activity, activity.operation == "mount", activity.state == "ONLINE" else { return false }
+        return canOpenFinder && row.mount?.readOnly == false && row.missing.isEmpty &&
+            record.members.allSatisfy { row.devices[$0] != nil }
+    }
+
+    private var status: Status {
+        if outdated {
+            return Status(title: word("Stand veraltet", "Out of date", "État obsolète", "Estado desactualizado"),
+                          icon: "clock.badge.exclamationmark", color: .orange)
+        }
+        if inconsistent {
+            return Status(title: word("Laufwerke prüfen", "Check drives", "Vérifier les disques", "Revisar discos"),
+                          icon: "exclamationmark.triangle.fill", color: .orange)
+        }
+        if busy { return Status(title: row.status, icon: "arrow.triangle.2.circlepath", color: .blue) }
+        if pending != nil {
+            return Status(title: word("Austausch offen", "Replacement pending", "Remplacement en attente", "Sustitución pendiente"),
+                          icon: "arrow.triangle.2.circlepath", color: .orange)
+        }
+        if row.warning { return Status(title: row.status, icon: "exclamationmark.triangle.fill", color: .orange) }
+        if row.mount?.readOnly == true { return Status(title: row.status, icon: "lock.fill", color: .orange) }
+        if online {
+            return Status(title: word("Online", "Online", "En ligne", "En línea"),
+                          icon: "checkmark.circle.fill", color: .green)
+        }
+        if row.mount != nil {
+            return Status(title: word("Eingehängt", "Mounted", "Monté", "Montado"), icon: "externaldrive", color: .secondary)
+        }
+        return Status(title: row.status, icon: "externaldrive", color: .secondary)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    storage
+                    drives
+                    technicalDetails
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 19)
+            }
+            Divider()
+            footer
+        }
+        .frame(width: 570, height: 610)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onExitCommand(perform: close)
+    }
+
+    private var header: some View {
+        HStack(spacing: 15) {
+            Image(systemName: "externaldrive.connected.to.line.below.fill")
+                .font(.system(size: 28, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(Color.blue.gradient)
+                .frame(width: 62, height: 62)
+                .background(Color.blue.opacity(0.10).gradient, in: RoundedRectangle(cornerRadius: 16))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 16).strokeBorder(Color.blue.opacity(0.12))
+                }
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        poolName.fixedSize()
+                        Spacer(minLength: 0)
+                        statusBadge
+                    }
+                    VStack(alignment: .leading, spacing: 5) {
+                        poolName
+                        statusBadge
+                    }
+                }
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text("RAIDZ1")
+                        .fontWeight(.semibold)
+                    if online {
+                        Text("·").accessibilityHidden(true)
+                        Text(word("Schutz beim Ausfall einer SSD", "Tolerates the failure of one SSD",
+                                  "Protection en cas de panne d’un SSD", "Protección ante el fallo de un SSD"))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.bottom, 2)
+    }
+
+    private var poolName: some View {
+        Text(verbatim: record.pool)
+            .font(.system(size: 29, weight: .semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .truncationMode(.middle)
+            .help(record.pool)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private var statusBadge: some View {
+        let state = status
+        return Label {
+            Text(state.title)
+        } icon: {
+            Image(systemName: state.icon).foregroundStyle(state.color)
+        }
+        .font(.caption.weight(.semibold))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(state.color.opacity(0.12), in: Capsule())
+        .fixedSize()
+    }
+
+    private var storage: some View {
+        let usage = row.mount?.usage
+        let used = usage.map { Double($0.used) }
+        let available = usage.map { Double($0.available) }
+        let total: Double? = if let used, let available, used >= 0, available >= 0 {
+            used + available
+        } else { nil }
+        let fraction: Double = if let used, let total, total > 0 { used / total } else { 0 }
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionTitle(word("Speicher", "Storage", "Stockage", "Almacenamiento"))
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 14) {
+                    metric(word("Belegt", "Used", "Utilisé", "Usado"), used, dot: .blue)
+                    metric(word("Frei", "Available", "Disponible", "Libre"), available,
+                           dot: Color(nsColor: .tertiaryLabelColor))
+                    metric(word("Gesamt", "Total", "Total", "Total"), total)
+                }
+                GeometryReader { geometry in
+                    let width = geometry.size.width
+                    Capsule().fill(Color(nsColor: .quaternaryLabelColor))
+                        .overlay(alignment: .leading) {
+                            if fraction > 0 {
+                                Capsule().fill(Color.blue.gradient).frame(width: min(width, max(3, width * fraction)))
+                            }
+                        }
+                }
+                .frame(height: 7)
+                .accessibilityHidden(true)
+                Divider()
+                Label {
+                    Text(verbatim: row.mount?.path ?? word("Nicht eingehängt", "Not mounted", "Non monté", "Sin montar"))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(row.mount?.path ?? "")
+                        .textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "folder")
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .modifier(DetailsCard())
+        }
+    }
+
+    private func metric(_ title: String, _ bytes: Double?, dot: Color? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                if let dot {
+                    Circle().fill(dot).frame(width: 6, height: 6).accessibilityHidden(true)
+                }
+                Text(title).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(byteCount(bytes))
+                .font(.system(size: 21, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var drives: some View {
+        let detected = record.members.count { row.devices[$0] != nil }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                sectionTitle(word("Laufwerke", "Drives", "Disques", "Unidades"))
+                Spacer()
+                Text(word("\(detected) von 4 erkannt", "\(detected) of 4 detected", "\(detected) sur 4 détectés", "\(detected) de 4 detectadas"))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            VStack(spacing: 0) {
+                ForEach(record.members.indices, id: \.self) { slot in
+                    if slot > 0 { Divider().padding(.leading, 14) }
+                    drive(slot)
+                }
+            }
+            .modifier(DetailsCard())
+        }
+    }
+
+    private func drive(_ slot: Int) -> some View {
+        let id = record.members[slot]
+        let device = row.devices[id]
+        let state: DriveState = if row.suspect.contains(id) { .check }
+        else if row.missing.contains(id) { .missing }
+        else if device != nil { .detected }
+        else { .check }
+        let color: Color = switch state {
+        case .detected: online ? .green : .secondary
+        case .missing: row.mount == nil && row.missing.count == record.members.count ? .secondary : .orange
+        case .check: .orange
+        }
+        return HStack(spacing: 10) {
+            Image(systemName: "internaldrive")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 19)
+                .accessibilityHidden(true)
+            Text(driveName(slot))
+                .fontWeight(.medium)
+            Text(verbatim: device ?? "–")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(byteCount(Double(record.sizes[slot])))
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(minWidth: 76, alignment: .trailing)
+            Label {
+                Text(state.title).foregroundStyle(.secondary)
+            } icon: {
+                Image(systemName: state.icon).foregroundStyle(color)
+            }
+            .font(.subheadline)
+            .fixedSize()
+            .frame(width: 110, alignment: .leading)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var technicalDetails: some View {
+        DisclosureGroup(isExpanded: $showsTechnicalDetails) {
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 8) {
+                identifier(word("Pool-GUID", "Pool GUID", "GUID du pool", "GUID del pool"), record.guid)
+                ForEach(record.members.indices, id: \.self) { slot in
+                    let name = driveName(slot)
+                    identifier(word("\(name) · Partitions-UUID", "\(name) · Partition UUID",
+                                    "\(name) · UUID de partition", "\(name) · UUID de partición"), record.members[slot])
+                }
+            }
+            .padding(.top, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Text(word("Technische Details", "Technical details", "Détails techniques", "Detalles técnicos"))
+                .font(.subheadline.weight(.semibold))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .modifier(DetailsCard())
+    }
+
+    private func identifier(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .font(.system(.caption, design: .monospaced))
+                .fixedSize(horizontal: true, vertical: false)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            Label(word("Aktualisiert um \(refreshTime)", "Updated at \(refreshTime)",
+                       "Mis à jour à \(refreshTime)", "Actualizado a las \(refreshTime)"), systemImage: "clock")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            Spacer()
+            if canOpenFinder {
+                Button(action: openFinder) {
+                    Label(word("Im Finder öffnen", "Open in Finder", "Afficher dans le Finder", "Abrir en Finder"),
+                          systemImage: "folder")
+                        .labelStyle(.titleAndIcon)
+                }
+            }
+            Button(word("Schließen", "Close", "Fermer", "Cerrar"), action: close)
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        }
+        .buttonStyle(.bordered)
+        .padding(.horizontal, 24)
+        .frame(height: 53)
+    }
+
+    private var refreshTime: String { refreshed.formatted(date: .omitted, time: .standard) }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+    }
+
+    private func driveName(_ slot: Int) -> String {
+        "SSD \(slot + 1)"
+    }
+
+    private func byteCount(_ bytes: Double?) -> String {
+        guard let bytes, bytes >= 0 else { return "–" }
+        let units: [UnitInformationStorage] = [.bytes, .kilobytes, .megabytes, .gigabytes, .terabytes,
+                                               .petabytes, .exabytes]
+        let unit = units.last { bytes >= $0.converter.baseUnitValue(fromValue: 1) } ?? .bytes
+        return Measurement(value: bytes, unit: UnitInformationStorage.bytes)
+            .converted(to: unit)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
+                                    numberFormatStyle: .number.precision(.fractionLength(0...2))))
+    }
+}
+
+private struct DetailsCard: ViewModifier {
+    private let shape = RoundedRectangle(cornerRadius: 10)
+
+    func body(content: Content) -> some View {
+        content
+            .background(Color(nsColor: .controlBackgroundColor), in: shape)
+            .overlay { shape.strokeBorder(Color.primary.opacity(0.09)).allowsHitTesting(false) }
+    }
+}

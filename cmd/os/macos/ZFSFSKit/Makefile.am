@@ -64,8 +64,8 @@ fskit_flags = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS) -I$(srcdir)/%D% -I$(srcdir)/cm
 fskit_disks = cmd/os/macos/zfsd/fskit_disks.c cmd/os/macos/zfsd/fskit_disks.h
 zfs_fskit_disks_SOURCES = $(fskit_disks) cmd/os/macos/zfsd/fskit_broker.c
 zfs_fskit_disks_CPPFLAGS = -I$(srcdir)/cmd/os/macos/zfsd
-zfs_fskit_disks_CFLAGS = -Wall -Wextra -std=gnu99
-zfs_fskit_disks_LDFLAGS = -framework IOKit -framework CoreFoundation -framework DiskArbitration
+zfs_fskit_disks_CFLAGS = -Wall -Wextra -std=gnu99 -fblocks
+zfs_fskit_disks_LDFLAGS = -framework IOKit -framework CoreFoundation -framework DiskArbitration -framework Security
 
 zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c
 zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
@@ -189,6 +189,8 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
 	%D%/installer/menu/Menu.swift %D%/installer/menu/Actions.swift \
 	%D%/installer/menu/PoolState.swift %D%/installer/menu/Sessions.swift \
+	%D%/installer/menu/PoolDetails.swift %D%/installer/menu/Boot.swift \
+	%D%/installer/menu/BootInstall.swift tests/fskit/test_boot_broker.c \
 	%D%/installer/Hinweise.txt %D%/installer/Readme.txt \
 	%D%/installer/Lisez-moi.txt %D%/installer/Leeme.txt \
 	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \

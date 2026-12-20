@@ -542,13 +542,16 @@ show_vdev(nvlist_t *node, int level)
 
 static int
 run(const char *op, const char *pool, const char *const *paths, char **extra,
-    uint64_t bytes)
+    uint64_t bytes, uint64_t expected_guid)
 {
 	int err;
 	uint64_t guid;
 	if (pool_namecheck(pool, NULL, NULL))
 		return (EINVAL);
-	if (disk_fds) {
+	if (expected_guid != 0) {
+		err = fskit_pool_open_disks_checked(pool, paths, disk_fds,
+		    expected_guid);
+	} else if (disk_fds) {
 		err = fskit_pool_open_disks(pool, paths, disk_fds,
 		    !strcmp(op, "create"), read_only);
 	} else if (!strcmp(op, "recover")) {
@@ -645,13 +648,14 @@ disk_request(int argc, char **argv)
 		return (EINVAL);
 	const char *op = argv[2];
 	bool serve_readonly = strcmp(op, "serve-ro") == 0;
-	bool serving = strcmp(op, "serve") == 0 || serve_readonly;
+	bool serve_checked = strcmp(op, "serve-checked") == 0;
+	bool serving = strcmp(op, "serve") == 0 || serve_readonly || serve_checked;
 	bool create = strcmp(op, "create-confirmed") == 0;
 	bool snapshot = strcmp(op, "snapshot") == 0;
 	bool rebuild = strcmp(op, "rebuild-confirmed") == 0;
 	bool plan = strcmp(op, "plan-rebuild") == 0;
 	bool destroy = strcmp(op, "destroy-confirmed") == 0;
-	int extras = rebuild || plan ? 4 : snapshot || destroy;
+	int extras = rebuild || plan ? 4 : snapshot || destroy || serve_checked;
 	if (argc != 12 + extras ||
 	    (!serving && !create && !snapshot && !rebuild && !plan &&
 	    !destroy && strcmp(op, "status") && strcmp(op, "scrub")) ||
@@ -667,9 +671,9 @@ disk_request(int argc, char **argv)
 			return (err);
 		absent = replacement.old_uuid;
 	}
-	uint64_t destroy_guid;
-	if (destroy) {
-		err = fskit_disk_parse_pool_guid(argv[3], argv[12], &destroy_guid);
+	uint64_t expected_guid = 0;
+	if (destroy || serve_checked) {
+		err = fskit_disk_parse_pool_guid(argv[3], argv[12], &expected_guid);
 		if (err)
 			return (err);
 	}
@@ -734,7 +738,7 @@ disk_request(int argc, char **argv)
 	if (!err && !(err = fskit_pool_init())) {
 		if (destroy) {
 			err = fskit_pool_destroy_disks(argv[3], paths, fds,
-			    destroy_guid);
+			    expected_guid);
 		} else if (rebuild) {
 			err = fskit_pool_rebuild_disks(argv[3], paths, fds,
 			    replacement.target, replacement.expected_guid,
@@ -746,7 +750,7 @@ disk_request(int argc, char **argv)
 		} else {
 			disk_fds = fds;
 			err = run(create ? "create" : serving ? "serve" : op,
-			    argv[3], paths, argv + 12, 0);
+			    argv[3], paths, argv + 12, 0, expected_guid);
 			disk_fds = NULL;
 		}
 		fskit_pool_fini();
@@ -824,7 +828,7 @@ main(int argc, char **argv)
 	int err = fskit_pool_init();
 	if (!err) {
 		err = run(op, argv[2], (const char *const *)&argv[3], argv + 7,
-		    bytes);
+		    bytes, 0);
 		fskit_pool_fini();
 	}
 	if (err)
