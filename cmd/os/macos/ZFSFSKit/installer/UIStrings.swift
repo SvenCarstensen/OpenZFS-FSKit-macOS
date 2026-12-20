@@ -486,10 +486,10 @@ enum UIString {
             )
         case .startupDetail:
             (
-                "One registered pool per Mac can connect in the background when its four authorized SSDs and the file system extension are ready. If startup cannot connect, macOS tries again at login.",
-                "Pro Mac kann ein registrierter Pool im Hintergrund verbunden werden, sobald seine vier autorisierten SSDs und die Dateisystemerweiterung bereit sind. Falls die Verbindung beim Start nicht möglich ist, versucht es macOS bei der Anmeldung erneut.",
-                "Un seul pool enregistré par Mac peut être monté en arrière-plan lorsque ses quatre SSD autorisés et l’extension de système de fichiers sont prêts. Si le montage échoue au démarrage, macOS réessaie à l’ouverture de session.",
-                "Un pool registrado por Mac puede montarse en segundo plano cuando estén listos sus cuatro SSD autorizados y la extensión del sistema de archivos. Si no se puede montar al arrancar, macOS vuelve a intentarlo al iniciar sesión."
+                "One registered pool per Mac can connect in the background when all its authorized drives and the file system extension are ready. If startup cannot connect, macOS tries again at login.",
+                "Pro Mac kann ein registrierter Pool im Hintergrund verbunden werden, sobald alle seine autorisierten Laufwerke und die Dateisystemerweiterung bereit sind. Falls die Verbindung beim Start nicht möglich ist, versucht es macOS bei der Anmeldung erneut.",
+                "Un seul pool enregistré par Mac peut être monté en arrière-plan lorsque tous ses disques autorisés et l’extension de système de fichiers sont prêts. Si le montage échoue au démarrage, macOS réessaie à l’ouverture de session.",
+                "Un pool registrado por Mac puede montarse en segundo plano cuando estén listas todas sus unidades autorizadas y la extensión del sistema de archivos. Si no se puede montar al arrancar, macOS vuelve a intentarlo al iniciar sesión."
             )
         case .startupLoading:
             (
@@ -556,10 +556,10 @@ enum UIString {
             )
         case .startupFailed:
             (
-                "Could not finish setup. Check that all four registered SSDs are connected and the pool is ejected, then retry here or use the OpenZFS menu.",
-                "Die Einrichtung konnte nicht abgeschlossen werden. Prüfe, ob alle vier registrierten SSDs angeschlossen sind und der Pool ausgeworfen ist. Versuche es hier erneut oder nutze das OpenZFS-Menü.",
-                "La configuration n’a pas abouti. Vérifiez que les quatre SSD enregistrés sont branchés et que le pool est éjecté, puis réessayez ici ou dans le menu OpenZFS.",
-                "No se pudo completar la configuración. Comprueba que los cuatro SSD registrados estén conectados y que el pool esté expulsado. Vuelve a intentarlo aquí o desde el menú de OpenZFS."
+                "Could not finish setup. Check that all registered drives are connected and the pool is ejected, then retry here or use the OpenZFS menu.",
+                "Die Einrichtung konnte nicht abgeschlossen werden. Prüfe, ob alle registrierten Laufwerke angeschlossen sind und der Pool ausgeworfen ist. Versuche es hier erneut oder nutze das OpenZFS-Menü.",
+                "La configuration n’a pas abouti. Vérifiez que tous les disques enregistrés sont branchés et que le pool est éjecté, puis réessayez ici ou dans le menu OpenZFS.",
+                "No se pudo completar la configuración. Comprueba que todas las unidades registradas estén conectadas y que el pool esté expulsado. Vuelve a intentarlo aquí o desde el menú de OpenZFS."
             )
         case .showApp:
             (

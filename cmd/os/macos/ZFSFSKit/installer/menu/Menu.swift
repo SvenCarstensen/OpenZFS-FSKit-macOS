@@ -59,9 +59,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var refreshing = false
     private var lastScan = Date.distantPast
     private var detailsWindow: NSWindow?
+    private var creationWindow: NSWindow?
     private var selectedPool: String?
     private var sidebarVolume: Mounted?
     private var bootSetup = false
+    private var restoreStartup: (target: String, guid: String, since: Date)?
     private var cancelTitle: String { word("Abbrechen","Cancel","Annuler","Cancelar") }
     private var nextTitle: String { word("Weiter","Continue","Continuer","Continuar") }
     private var warning: Bool {
@@ -121,6 +123,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let pool = selectedPool, detailsWindow?.isVisible == true {
                 updateDetails(pool)
             }
+            if failure == nil, !bootSetup, let catalog { checkRenameOffers(catalog) }
         }
     }
 
@@ -198,7 +201,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === self.menu else { return }
         jobs.removeAll()
         menu.removeAllItems()
-        menu.addItem(.sectionHeader(title: "OpenZFS FSKit  ·  RAIDZ1"))
+        menu.addItem(.sectionHeader(title: "OpenZFS FSKit"))
         if let failure {
             add(menu, failure, "exclamationmark.triangle")
         } else if let catalog {
@@ -222,7 +225,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, word("Laufwerke werden geprüft …","Checking drives…","Vérification des disques…","Comprobando discos…"))
         }
         menu.addItem(.separator())
-        add(menu,word("RAIDZ1-Pool anlegen…","Create RAIDZ1 pool…","Créer un pool RAIDZ1…","Crear pool RAIDZ1…"),"plus.circle") { [weak self] in
+        add(menu,word("Pool anlegen…","Create pool…","Créer un pool…","Crear pool…"),"plus.circle") { [weak self] in
             try self?.create()
         }
         add(menu,word("Pool übernehmen…","Register existing pool…","Enregistrer un pool…","Registrar pool existente…"),
@@ -283,10 +286,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "This pool will stay disconnected on the next boot. Its data will be preserved.",
             "Ce pool restera déconnecté au prochain démarrage. Ses données seront conservées.",
             "El pool seguirá desconectado en el próximo arranque. Sus datos se conservarán.") : word(
-            "macOS benötigt einmalig deine Adminfreigabe für diese vier SSDs. Der Pool wird jetzt und bei jedem Systemstart im Hintergrund verbunden. Falls nötig, wird es bei der Anmeldung erneut versucht.",
-            "Approve these four SSDs once as an administrator. The pool connects in the background now and at startup, with a second attempt at login if needed.",
-            "Autorisez ces quatre SSD une fois avec un compte administrateur. Le pool sera connecté en arrière-plan maintenant et au démarrage. Si nécessaire, un nouvel essai aura lieu à l’ouverture de session.",
-            "Autoriza estos cuatro SSD una vez como administrador. El pool se conectará en segundo plano ahora y al iniciar el sistema. Si es necesario, se intentará de nuevo al iniciar sesión.")
+            "macOS benötigt einmalig deine Adminfreigabe für die ausgewählten Laufwerke. Der Pool wird jetzt und bei jedem Systemstart im Hintergrund verbunden. Falls nötig, wird es bei der Anmeldung erneut versucht.",
+            "Approve the selected drives once as an administrator. The pool connects in the background now and at startup, with a second attempt at login if needed.",
+            "Autorisez les disques sélectionnés une fois avec un compte administrateur. Le pool sera connecté en arrière-plan maintenant et au démarrage. Si nécessaire, un nouvel essai aura lieu à l’ouverture de session.",
+            "Autoriza las unidades seleccionadas una vez como administrador. El pool se conectará en segundo plano ahora y al iniciar el sistema. Si es necesario, se intentará de nuevo al iniciar sesión.")
         prompt.addButton(withTitle: disable ? word("Deaktivieren", "Disable", "Désactiver", "Desactivar") :
                              word("Einrichten", "Set up", "Configurer", "Configurar"))
         prompt.addButton(withTitle: cancelTitle)
@@ -300,6 +303,76 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if disable { try plan.disable() } else { try plan.enable() }
                 }.value
             } catch { show(record.pool, error.localizedDescription) }
+        }
+    }
+
+    private var renameTitle: String {
+        word("Pool umbenennen…", "Rename pool…", "Renommer le pool…", "Renombrar pool…")
+    }
+
+    private func checkRenameOffers(_ catalog: Catalog) {
+        if let restore = restoreStartup {
+            if let record = catalog.rows.compactMap(\.record).first(where: {
+                $0.pool == restore.target && $0.guid == restore.guid
+            }) {
+                restoreStartup = nil
+                NSApp.activate()
+                startup(record)
+                return
+            }
+            if Date().timeIntervalSince(restore.since) > 600 { restoreStartup = nil }
+        }
+        for row in catalog.rows where row.mount == nil && catalog.pending[row.pool] == nil {
+            let path = RenameOffer.path(row.pool)
+            guard let offer = try? Catalog.read(path, as: RenameOffer.self), offer.matches(row),
+                  unlink(path.path) == 0 else { continue }
+            NSApp.activate()
+            renamePool(offer.record, suggested: offer.label.name)
+            return
+        }
+    }
+
+    private func renamePool(_ record: PoolRecord, suggested: String? = nil) {
+        let plan = BootPlan(record)
+        let configured = plan.installed
+        let question = word("Auch den ZFS-Pool umbenennen?", "Rename the ZFS pool too?",
+                            "Renommer aussi le pool ZFS ?", "¿Renombrar también el pool ZFS?")
+        let intro = word("Der Finder-Name ist bereits gespeichert. Mit „Abbrechen“ bleibt der Poolname unverändert.",
+                         "The Finder name is saved. Cancel to keep the current pool name.",
+                         "Le nom du Finder est enregistré. Annulez pour conserver le nom actuel du pool.",
+                         "El nombre del Finder ya se ha guardado. Cancela para mantener el nombre actual del pool.")
+        let hint = word("Der Pool ist ausgeworfen. Der neue Name gilt auch auf den Laufwerken. Verwende 1–63 Zeichen aus A–Z, a–z, 0–9 und . _ - und beginne mit einem Buchstaben.",
+                        "The pool is ejected. The new name is written to the drives. Use 1–63 characters from A–Z, a–z, 0–9 and . _ - starting with a letter.",
+                        "Le pool est démonté. Le nouveau nom sera écrit sur les disques. Utilisez 1 à 63 caractères parmi A–Z, a–z, 0–9 et . _ - en commençant par une lettre.",
+                        "El pool está desmontado. Se escribirá el nombre nuevo en las unidades. Usa de 1 a 63 caracteres de A–Z, a–z, 0–9 y . _ - y empieza por una letra.")
+        let note = word("Der Autostart wird zuvor deaktiviert. Nach dem Umbenennen kannst du ihn erneut einrichten.",
+                        "Automatic startup will be disabled first. You can enable it again after renaming.",
+                        "Le démarrage automatique sera désactivé. Vous pourrez le réactiver après le changement de nom.",
+                        "Se desactivará el inicio automático. Podrás volver a activarlo después del cambio de nombre.")
+        let description = [suggested == nil ? nil : intro, hint, configured ? note : nil].compactMap { $0 }.joined(separator:"\n\n")
+        guard let target = input(suggested == nil ? renameTitle : question,
+                                 record.pool + "\n\n" + description, initial:suggested ?? record.pool) else { return }
+        guard nameOK(target), record.pool.caseInsensitiveCompare(target) != .orderedSame,
+              catalog?.rows.contains(where: { $0.pool.caseInsensitiveCompare(target) == .orderedSame }) == false else {
+            show(renameTitle, word("Wähle einen gültigen, noch freien Namen.", "Choose a valid, unused name.",
+                                   "Choisissez un nom valide et disponible.", "Elige un nombre válido y libre."))
+            return
+        }
+        bootSetup = true
+        Task {
+            defer { bootSetup = false; refresh() }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let check = try Catalog.scan()
+                    guard let row = check.rows.first(where: { $0.record == record }),
+                          BootPlan.eligible(row, record: record, pending: check.pending[record.pool]),
+                          !check.rows.contains(where: { $0.pool.caseInsensitiveCompare(target) == .orderedSame }),
+                          try Mounted.all().isEmpty else { throw PoolFailure("OpenZFS – \(record.pool)") }
+                    if configured { try plan.disable() }
+                }.value
+                try Request.launch(["rename", record.pool, target, record.guid])
+                if configured { restoreStartup = (target, record.guid, Date()) }
+            } catch { show(renameTitle, error.localizedDescription) }
         }
     }
 
@@ -343,6 +416,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateDetails(name)
             self?.detailsWindow?.makeKeyAndOrderFront(nil)
         }
+        add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in self?.renamePool(record) }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
             "checkmark.shield",enabled:all) { try Request.launch(["status",name]) }
@@ -361,8 +435,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try Request.launch(["finalize",name] + pair)
             }
         }
-        add(sub,word("Ersatz-SSD wiederaufbauen…","Rebuild on replacement SSD…","Reconstruire sur un SSD de remplacement…",
-                     "Reconstruir en un SSD de repuesto…"),"arrow.triangle.2.circlepath",enabled:idle && !configured && row.missing.count == 1) { [weak self] in
+        add(sub,word("Auf Ersatzlaufwerk wiederaufbauen…","Rebuild on replacement drive…","Reconstruire sur un disque de remplacement…",
+                     "Reconstruir en una unidad de repuesto…"),"arrow.triangle.2.circlepath",enabled:idle && !configured && row.missing.count == 1) { [weak self] in
                 try self?.replace(row, record, pending)
         }
         if row.mount != nil {
@@ -411,10 +485,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private var noCandidate: String {
-        word("Benötigt werden freie TerraMaster-SSDs mit je einer leeren GPT-Partition vom Typ ZFS. Prüfe die Verkabelung und die Partitionsgröße. Es wird nichts formatiert.",
-             "Use available TerraMaster SSDs with one empty GPT ZFS partition each. Check the connections and partition size. No drives will be formatted.",
-             "Chaque SSD TerraMaster doit avoir une partition GPT ZFS vide. Vérifiez la connexion et la taille. Aucun disque ne sera formaté.",
-             "Cada SSD TerraMaster requiere una partición GPT ZFS vacía. Comprueba las conexiones y el tamaño. No se formateará ningún disco.")
+        word("Du brauchst freie, nicht eingehängte Laufwerke mit je einer leeren GPT-Partition vom Typ ZFS. Prüfe die Verkabelung und die Partitionsgröße. Es wird nichts formatiert.",
+             "You need available, unmounted drives, each with one empty GPT partition of type ZFS. Check the connections and partition size. No drives will be formatted.",
+             "Il faut des disques disponibles et non montés, chacun avec une partition GPT vide de type ZFS. Vérifiez les branchements et la taille de la partition. Aucun disque ne sera formaté.",
+             "Necesitas unidades libres y sin montar, cada una con una partición GPT vacía de tipo ZFS. Comprueba las conexiones y el tamaño de la partición. No se formateará ninguna unidad.")
     }
 
     private func choose(_ title: String, from options: [Partition], count: Int) throws -> [Partition]? {
@@ -439,7 +513,19 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             MainActor.assumeIsolated { button.isEnabled = boxes.filter { $0.state == .on }.count == count }
         }
         RunLoop.main.add(timer, forMode:.modalPanel)
-        defer { timer.invalidate() }
+        // A mount can change any of the candidate drives while this
+        // modal picker is open. Dismiss the stale list immediately.
+        let center = NSWorkspace.shared.notificationCenter
+        let observation = center.addObserver(forName: NSWorkspace.didMountNotification,
+                                             object: nil, queue: .main) { [weak alert] _ in
+            MainActor.assumeIsolated {
+                if let alert, NSApp.modalWindow === alert.window { NSApp.abortModal() }
+            }
+        }
+        defer {
+            center.removeObserver(observation)
+            timer.invalidate()
+        }
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }
         let selection = zip(boxes, options).compactMap { $0.state == .on ? $1 : nil }
         guard selection.count == count && Set(selection.map(\.parent)).count == count else { throw PoolFailure(noCandidate) }
@@ -447,52 +533,88 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func create() throws {
-        let title = word("RAIDZ1-Pool anlegen","Create RAIDZ1 pool","Créer un pool RAIDZ1","Crear pool RAIDZ1")
-        guard let name = input(title,word("Poolname","Pool name","Nom du pool","Nombre del pool")) else { return }
-        guard nameOK(name) else { throw PoolFailure("A–Z, a–z, 0–9, . _ - (1–63)") }
-        let current = try Catalog.scan(choose:true)
-        guard !current.rows.contains(where: { $0.pool == name || $0.mismatch || ($0.record == nil && !$0.unregistered) }) else {
-            throw PoolFailure(word("Registrierung prüfen.","Check registration.","Vérifiez l’enregistrement.","Revisa el registro."))
+        if let creationWindow, creationWindow.isVisible {
+            creationWindow.makeKeyAndOrderFront(nil)
+            return
         }
-        guard let drives = try choose(title,from:current.options,count:4) else { return }
-        let message = word("Die vier gewählten Partitionen werden initialisiert. Vorhandene Daten können verloren gehen.",
-                           "The four selected partitions will be initialized. Existing data may be lost.",
-                           "Les quatre partitions seront initialisées. Les données existantes risquent d’être perdues.",
-                           "Se inicializarán las cuatro particiones. Se pueden perder los datos existentes.")
-        if confirm(name, message + "\n\n" + drives.map(\.description).joined(separator:"\n")) {
-            try Request.launch(["create",name] + drives.map(\.uuid))
+        let model = CreationModel()
+        let controller = NSHostingController(rootView: CreatePool(model: model))
+        let window = DetailsWindow(contentViewController: controller)
+        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.title = word("Pool anlegen", "Create pool", "Créer un pool", "Crear pool")
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 614, height: 636))
+        window.center()
+        model.close = { [weak window] in window?.close() }
+        model.proceed = { [weak self, weak window] proposed in
+            guard let self, let window, window.isVisible else { return }
+            let message = word("Diese Laufwerke werden für den neuen Pool initialisiert. Vorhandene Daten können verloren gehen.",
+                               "These drives will be initialized for the new pool. Existing data may be lost.",
+                               "Ces disques seront initialisés pour le nouveau pool. Les données existantes risquent d’être perdues.",
+                               "Se inicializarán estas unidades para el nuevo pool. Los datos existentes pueden perderse.")
+            let count = proposed.drives.count
+            let driveCount = word("\(count) Laufwerke", "\(count) drives", "\(count) disques", "\(count) unidades")
+            let detail = "\(proposed.layout.title) · \(driveCount)\n" +
+                proposed.drives.map(\.description).joined(separator: "\n") + "\n\n" + message
+            guard self.confirm(proposed.name, detail) else { return }
+            do {
+                guard proposed.matches(try Catalog.scan(choose:true)) else {
+                    throw PoolFailure(self.noCandidate)
+                }
+                try Request.launch(["create", proposed.name, proposed.layout.rawValue.lowercased()] +
+                                   proposed.drives.map(\.uuid))
+                window.close()
+            } catch { self.show(proposed.name, error.localizedDescription) }
         }
+        creationWindow = window
+        window.makeKeyAndOrderFront(nil)
+        model.scan()
     }
 
     private func replace(_ row: Row, _ record: PoolRecord, _ pending: Pending?) throws {
         guard row.missing.count == 1, let old = row.missing.first, let i = record.members.firstIndex(of:old) else { return }
-        let current = try Catalog.scan(choose:true)
-        guard current.rows.contains(where: { $0.record == record && $0.mount == nil && $0.missing == [old] }) else {
-            throw PoolFailure(noCandidate)
+        let slot = i + 1
+        let title = row.pool + " · " + word("Laufwerk \(slot)", "Drive \(slot)", "Disque \(slot)", "Unidad \(slot)")
+        func candidates() throws -> [Partition] {
+            let current = try Catalog.scan(choose: true, retryFor: row.pool)
+            guard !BootPlan(record).installed, current.pending[row.pool] == pending,
+                  current.rows.contains(where: {
+                      $0.record == record && $0.mount == nil && $0.missing == [old] &&
+                          !$0.mismatch && $0.activity?.active != true
+                  }) else { throw PoolFailure(noCandidate) }
+            return current.options.filter { $0.size >= record.sizes[i] }
         }
-        let new: String
+        let options = try candidates()
+        let replacement: Partition
         if let pending {
-            new = pending.target.members[pending.slot]
+            guard pending.slot == i, pending.original == record, let target = options.first(where: {
+                $0.uuid == pending.target.members[i] && $0.size == pending.target.sizes[i]
+            }) else { throw PoolFailure(noCandidate) }
+            replacement = target
         } else {
-            let options = current.options.filter { $0.size >= record.sizes[i] }
-            guard let selected = try choose("\(row.pool) · SSD \(i+1)",from:options,count:1) else { return }
-            new = selected[0].uuid
+            guard let selected = try choose(title,from:options,count:1) else { return }
+            replacement = selected[0]
         }
+        func launch(_ operation: String) throws {
+            guard try candidates().contains(replacement) else { throw PoolFailure(noCandidate) }
+            try Request.launch([operation, row.pool, old, replacement.uuid])
+        }
+        let new = replacement.uuid
         let message = word("Die neue Partition wird nach erfolgreicher Prüfung überschrieben. Während des Wiederaufbaus weder Terminal schließen noch das Gehäuse trennen.",
                            "The new partition will be overwritten after checks pass. Keep Terminal open and the enclosure connected during rebuild.",
                            "La nouvelle partition sera écrasée après vérification. Gardez Terminal ouvert et le boîtier branché pendant la reconstruction.",
                            "Se sobrescribirá la nueva partición tras verificarla. Mantén Terminal abierto y la caja conectada durante la reconstrucción.")
         let alert = NSAlert()
-        alert.messageText = "\(row.pool) · SSD \(i+1)"
+        alert.messageText = title
         alert.informativeText = "\(old)\n→ \(new)\n\n" + message
         alert.addButton(withTitle: cancelTitle)
         alert.addButton(withTitle: word("Nur prüfen","Check only","Vérifier seulement","Solo comprobar"))
         alert.addButton(withTitle: word("Wiederaufbauen…","Rebuild…","Reconstruire…","Reconstruir…"))
         switch alert.runModal() {
-        case .alertSecondButtonReturn: try Request.launch(["plan",row.pool,old,new])
+        case .alertSecondButtonReturn: try launch("plan")
         case .alertThirdButtonReturn:
             if confirm(row.pool, "\(old)\n→ \(new)\n\n" + message) {
-                try Request.launch(["replace",row.pool,old,new])
+                try launch("replace")
             }
         default: break
         }
@@ -519,7 +641,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let record = try parsed.checked(parsed.pool)
         let alert = NSAlert()
         alert.messageText = record.pool
-        alert.informativeText = "RAIDZ1  ·  GUID \(record.guid)\n\n" + record.members.joined(separator:"\n")
+        alert.informativeText = "\(record.kind.title)  ·  GUID \(record.guid)\n\n" + record.members.joined(separator:"\n")
         alert.addButton(withTitle:word("Übernehmen","Register","Enregistrer","Registrar"))
         alert.addButton(withTitle:cancelTitle)
         if alert.runModal() == .alertFirstButtonReturn {

@@ -12,7 +12,7 @@ Fehlt das Menüleistensymbol, wirf aktive ZFS-Volumes aus, warte auf den Export 
 
 Pool übernehmen und verbinden
 
-1. Exportiere den Pool am bisherigen Mac vollständig und verbinde die vier SSDs mit
+1. Exportiere den Pool am bisherigen Mac vollständig und verbinde alle Laufwerke des Pools mit
    dem Ziel-Mac. Falls macOS zum Initialisieren auffordert, wähle „Ignorieren“.
 2. Kopiere deine private pool.json auf den Ziel-Mac. Beim bisherigen Mac steht sie
    unter ~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json. POOL ist der Poolname.
@@ -25,7 +25,7 @@ Bei der Übernahme und Wartung kann sich Terminal öffnen. Bestätige bei Bedarf
 lokale Adminabfrage und lass das Fenster bis zum erfolgreichen Abschluss offen.
 
 Schließe offene Dateien und wirf das Volume im Finder oder über „Auswerfen…“ im
-Poolmenü aus. Warte vor dem Trennen des Gehäuses auf den vollständigen Export.
+Poolmenü aus. Warte vor dem Trennen der Laufwerke auf den vollständigen Export.
 Wirf ein anderes aktives ZFS-Volume vor dem Verbinden aus.
 
 Beim Systemstart verbinden
@@ -36,7 +36,7 @@ im OpenZFS-Menü und wähle anschließend im Poolmenü „Beim Systemstart verbi
 Pro Mac ist ein Pool möglich. macOS kann für die Einrichtung eine Adminfreigabe
 anfordern.
 
-Sobald die vier autorisierten SSDs und die Dateisystemerweiterung bereit sind, baut
+Sobald alle autorisierten Laufwerke des Pools und die Dateisystemerweiterung bereit sind, baut
 macOS die Sitzung beim Start unter deinem Benutzerkonto im Hintergrund auf. Falls
 das beim Start nicht möglich ist, versucht es macOS bei deiner Anmeldung erneut.
 Für die Hintergrundsitzung muss kein Terminalfenster geöffnet bleiben. Fehlt die
@@ -45,55 +45,73 @@ FSKit-Freigabe, aktiviere die Erweiterung in den Systemeinstellungen und wähle
 
 Manuelles Auswerfen beendet die Sitzung bis zum nächsten Systemstart oder bis du
 erneut „Verbinden…“ wählst. Warte nach dem Auswerfen auf den Export. Danach kannst
-du im Poolmenü „Autostart deaktivieren…“ wählen.
+du im Poolmenü „Autostart deaktivieren…“ wählen. Deaktiviere den Autostart vor einem
+Update von OpenZFS FSKit, einem Laufwerkstausch oder dem Löschen des Pools.
 
-Wartung und Ersatz-SSD
+Pool anlegen oder umbenennen
+
+Wähle im OpenZFS-Menü „Pool anlegen…“ und dann das Layout für den neuen Pool.
+Unterstützt werden MIRROR und RAIDZ1 mit 2 bis 4 Laufwerken, RAIDZ2 mit 3 bis 4 und
+RAIDZ3 mit 4 Laufwerken. Der Pool besteht aus einem einzelnen nativen ZFS-vdev.
+Zur Auswahl stehen freie Laufwerke mit vorbereiteten GPT-Partitionen vom Typ ZFS.
+Bereits einem Pool zugeordnete Laufwerke sind gesperrt. Die Laufwerke und alle ihre
+Partitionen müssen ausgehängt sein. OpenZFS FSKit formatiert Laufwerke nicht automatisch.
+
+Beim Umbenennen im Finder wird ausschließlich der auf diesem Mac sichtbare Name
+gespeichert. Nach dem Auswerfen und dem erfolgreichen Export bietet das OpenZFS-Menü
+an, auch den ZFS-Poolnamen zu ändern. Du kannst diese Änderung auch über
+„Pool umbenennen…“ anstoßen. Dafür muss der Pool ausgeworfen und exportiert sowie
+sein Autostart deaktiviert sein.
+
+Wartung und Laufwerkstausch
 
 Ein roter Punkt am Menüleistensymbol weist auf einen Prüfbedarf hin. Sieh im Poolmenü
 unter „Details und Laufwerke…“ nach. Wirf das Volume vor der Wartung aus und warte auf
 den Export. Das Menü bietet Statusprüfung, Scrub und Snapshots des Wurzel-Datasets.
 
-Für den Austausch brauchst du ein aktuelles, unabhängiges Backup. Schalte das
-TerraMaster-Gehäuse vor dem Wechsel aus. Ersetze genau die ausgefallene SSD und lass
-sie getrennt. Die Ersatz-SSD braucht eine leere GPT-Partition vom Typ ZFS, mindestens
-so groß wie die alte. Wähle „Ersatz-SSD wiederaufbauen…“, dann die Ersatzpartition.
+Für den Austausch brauchst du ein aktuelles, unabhängiges Backup. Befindet sich das
+ausgefallene Laufwerk in einem Gehäuse, schalte das Gehäuse vor dem Wechsel aus.
+Ersetze nur das ausgefallene Laufwerk und lass das alte Laufwerk getrennt. Das
+Ersatzlaufwerk braucht eine leere GPT-Partition vom Typ ZFS, mindestens so groß
+wie die alte. Wähle „Auf Ersatzlaufwerk wiederaufbauen…“, dann die Ersatzpartition.
 „Nur prüfen“ liest die Geräte. „Wiederaufbauen…“ startet nach Bestätigung mit dem
-Poolnamen den Wiederaufbau und den anschließenden Scrub. Lass Gehäuse, Mac und
-Terminal bis zum erfolgreichen Abschluss in Betrieb.
+Poolnamen den Wiederaufbau und den anschließenden Scrub. Lass die Laufwerke
+angeschlossen, den Mac eingeschaltet und Terminal bis zum erfolgreichen Abschluss offen.
 
 Bleibt ein erfolgreicher Austausch als „Austausch offen“ markiert, wähle
 „Wiederaufbau abschließen…“. Das prüft den Pool lesend und übernimmt die neue Belegung
 erst nach der Bestätigung, dass der Pool gesund und der Scrub fehlerfrei beendet ist.
 Nach einem Strom- oder Prozessausfall wird der Wiederaufbau nicht automatisch fortgesetzt.
-Lass bei fehlgeschlagener Prüfung die SSDs angeschlossen und kläre den Zustand vor
+Lass bei fehlgeschlagener Prüfung die Laufwerke angeschlossen und kläre den Zustand vor
 weiteren Schreibzugriffen.
 
-„RAIDZ1-Pool anlegen…“ verwendet vier freie, vorbereitete GPT-ZFS-Partitionen.
-„Pool löschen…“ erfordert vier gesunde Mitglieder sowie einen ausgehängten und exportierten
-Pool. Die Aktion löscht alle Daten und Snapshots im Pool. Gib zur Bestätigung den Poolnamen ein.
+Für „Pool löschen…“ müssen alle Mitglieder gesund sein. Der Pool muss ausgehängt
+und exportiert und der Autostart deaktiviert sein. Die Aktion löscht alle Daten und
+Snapshots im Pool. Gib zur Bestätigung den Poolnamen ein.
 
 Optional im Terminal
 
 Die folgenden Aufrufe verwenden den vollständigen Pfad und funktionieren mit installierten
-Kommandozeilenwerkzeugen auch ohne PATH-Anpassung. Ersetze POOL und die UUIDs durch deine Werte.
+Kommandozeilenwerkzeugen auch ohne PATH-Anpassung. Ersetze POOL und die UUIDs durch deine
+Werte. Die Beispiele für „register“ und „create“ verwenden MIRROR mit zwei Laufwerken.
 
     ~/.local/bin/zfs-fskit --help
     ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
-    ~/.local/bin/zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
+    ~/.local/bin/zfs-fskit register POOL mirror UUID1 UUID2
     ~/.local/bin/zfs-fskit mount-instructions POOL
 
-Ohne pool.json kannst du mit „register“ die vier GPT-Partitions-UUIDs in Slotreihenfolge
-angeben. Für eine manuelle Sitzung prüfe den Pool mit „~/.local/bin/zfs-fskit zpool status POOL“
+Ohne pool.json kannst du mit „register“ das Layout und alle GPT-Partitions-UUIDs in
+Slotreihenfolge angeben. Für eine manuelle Sitzung prüfe den Pool mit „~/.local/bin/zfs-fskit zpool status POOL“
 und führe den angezeigten „serve“-Aufruf im selben Terminal aus. Warte auf „Serving zfs://localhost/POOL“ und führe den angezeigten
 Mount-Befehl in einem zweiten Terminal als normaler Benutzer aus. Für Lesezugriff
 verwende „serve-ro“ und ergänze „ro“ am Ende des Mount-Befehls. Wirf das Volume im Finder
 aus, drücke im ersten Terminal Ctrl-C und warte auf den Export. Prüfe direkt danach
-mit „echo $?“ den Exitstatus. Trenne das Gehäuse erst nach Status 0.
+mit „echo $?“ den Exitstatus. Trenne die Laufwerke erst nach Status 0.
 
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
-    ~/.local/bin/zfs-fskit zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create
+    ~/.local/bin/zfs-fskit zpool create POOL mirror UUID1 UUID2 --confirm-create
     ~/.local/bin/zfs-fskit inspect POOL
     ~/.local/bin/zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
 
@@ -103,10 +121,13 @@ und unter „guid“ den Wert für EXPECTED_GUID.
 
 Grenzen
 
-Diese experimentelle Version unterstützt RAIDZ1-Pools dieses Projekts mit geeigneten SSDs
-im unterstützten TerraMaster-Gehäuse. Der Wiederaufbau unterstützt ein fehlendes Mitglied.
-RAIDZ1 ersetzt kein Backup. Ohne bestätigte Gesundheit zeigt „zpool status“ bei einem
-verbundenen Pool nur die Einhängung an. Die CLI unterstützt die Befehle aus ihrer Hilfe.
+Diese experimentelle Version unterstützt herstellerunabhängig externe physische
+HDDs und SSDs über USB, externes PCIe (etwa über Thunderbolt), SATA, SAS und FireWire.
+macOS muss jedes Poolmitglied als eigenes physisches Laufwerk erkennen.
+Der Wiederaufbau unterstützt ein fehlendes Mitglied.
+Bewahre zusätzlich eine unabhängige Sicherung auf. Ohne bestätigte Gesundheit zeigt
+„zpool status“ bei einem verbundenen Pool nur die Einhängung an. Die CLI unterstützt
+die Befehle aus ihrer Hilfe.
 
 Entwicklungsvariante (Development)
 Der Ziel-Mac muss in allen drei eingebetteten Apple-Development-Profilen für App,

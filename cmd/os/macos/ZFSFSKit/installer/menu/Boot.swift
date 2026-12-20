@@ -26,11 +26,11 @@ struct BootPlan: Sendable {
     }
 
     var listenerArguments: [String] {
-        [Self.broker.path, "--boot-listener", String(getuid()), record.pool, record.guid] + record.members
+        [Self.broker.path, "--boot-listener", String(getuid()), record.pool, record.guid] + record.slots
     }
 
     func command(_ action: String) -> [String] {
-        ["--boot", action, record.pool, record.guid] + record.members
+        ["--boot", action, record.pool, record.guid] + record.slots
     }
 
     static func approvedArguments() -> [String]? {
@@ -84,7 +84,7 @@ struct BootPlan: Sendable {
     static func eligible(_ row: Row, record: PoolRecord, pending: Pending?) -> Bool {
         row.record == record && row.mount == nil && pending == nil && !row.mismatch &&
             row.missing.isEmpty && row.suspect.isEmpty && row.activity?.active != true &&
-            row.devices.count == 4 && Set(row.devices.values).count == 4 &&
+            row.devices.count == record.members.count && Set(row.devices.values).count == record.members.count &&
             record.members.allSatisfy { row.devices[$0] != nil }
     }
 

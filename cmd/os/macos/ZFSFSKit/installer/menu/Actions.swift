@@ -7,14 +7,21 @@ enum Request {
     static func validate(_ args: [String]) throws {
         guard args.count >= 2 else { throw PoolFailure("OpenZFS") }
         let name = args[1]
-        func uuid(_ value: String) -> Bool { UUID(uuidString: value)?.uuidString == value }
+        func uuid(_ value: String) -> Bool { validMemberID(value) }
         guard nameOK(name) else { throw PoolFailure("OpenZFS – pool") }
         let extra = Array(args.dropFirst(2))
         switch args[0] {
         case "mount", "status", "scrub": if extra.isEmpty { return }
         case "snapshot": if extra.count == 1, nameOK(extra[0]) { return }
         case "destroy": if extra.count == 1, let guid = UInt64(extra[0]), guid > 0, String(guid) == extra[0] { return }
-        case "create": if extra.count == 4, extra.allSatisfy(uuid), Set(extra).count == 4 { return }
+        case "rename", "finish-rename":
+            if extra.count == 2, nameOK(extra[0]), name.caseInsensitiveCompare(extra[0]) != .orderedSame,
+               let guid = UInt64(extra[1]), guid > 0, String(guid) == extra[1] { return }
+        case "create":
+            if extra.count == 4, extra.allSatisfy(uuid), Set(extra).count == 4 { return }
+            if let level = extra.first, let kind = PoolLayout(rawValue: level.uppercased()),
+               level == kind.rawValue.lowercased(), kind.permits(extra.count - 1),
+               extra.dropFirst().allSatisfy(uuid), Set(extra.dropFirst()).count == extra.count - 1 { return }
         case "replace", "plan", "finalize": if extra.count == 2, extra.allSatisfy(uuid), extra[0] != extra[1] { return }
         case "register-config": if extra.count == 1, extra[0].hasPrefix("/"), !extra[0].contains("\n") { return }
         default: break
@@ -30,6 +37,8 @@ enum Request {
         case "status", "scrub": return ["zpool",args[0],pool]
         case "create": return ["zpool","create",pool] + extra + ["--confirm-create"]
         case "destroy": return ["zpool","destroy",pool,"--confirm-destroy-pool"] + extra
+        case "rename", "finish-rename":
+            return ["zpool", "rename", pool, extra[0], args[0] == "rename" ? "--confirm-rename" : "--finalize", extra[1]]
         case "replace", "plan", "finalize":
             let option = args[0] == "plan" ? [] : [args[0] == "replace" ? "--confirm-replace" : "--finalize"]
             return ["zpool","replace",pool] + extra + option
@@ -104,7 +113,7 @@ enum Request {
                                    "Opération déjà en cours.", "Operación en curso."))
         }
         let session: Session?
-        if op == "create" || op == "register-config" {
+        if op == "create" || op == "register-config" || op == "finish-rename" {
             session = nil
         } else {
             session = Session(tools: tools, record: try tools.record(pool))
@@ -118,7 +127,7 @@ enum Request {
                 if op == "status", let session {
                     let result = String(decoding: try tools.runCLI(cliArgs, capture: true), as: UTF8.self)
                     print(result)
-                    guard result.hasPrefix("\(pool) guid=\(session.record.guid) RAIDZ1\nroot  ONLINE "),
+                    guard result.hasPrefix("\(pool) guid=\(session.record.guid) \(session.record.kind.rawValue)\nroot  ONLINE "),
                           !result.contains("DEGRADED"), !result.contains("UNAVAIL"),
                           !result.contains("UNHEALTHY"),
                           result.range(of: #"(read|write|checksum|errors)=[1-9]"#, options: .regularExpression) == nil else {

@@ -16,7 +16,7 @@ noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test
 
-fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h
+fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h
 fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
 fskit_volume_test_CPPFLAGS = $(fskit_flags) -DZFS_FSKIT_NO_EXTENSION_MAIN
 fskit_volume_test_OBJCFLAGS = -fobjc-arc
@@ -49,6 +49,7 @@ fskit_activator_test_LDFLAGS = $(ZFSFSKitActivator_LDFLAGS)
 %D%/ZFSFSKitActivator-fskit_rpc.$(OBJEXT) \
 %D%/fskit_activator_test-fskit_rpc.$(OBJEXT) \
 tests/fskit/fskit_activator_test-test_activator.$(OBJEXT) \
+%D%/ZFSFSKit-ZFSVolume.$(OBJEXT) %D%/ZFSFSKit-ZFSFileSystem.$(OBJEXT) \
 %D%/ZFSFSKit-fskit_rpc.$(OBJEXT) \
 %D%/zfs_fskit_files-fskit_rpc.$(OBJEXT) \
 %D%/zfs_fskit_pool-fskit_rpc.$(OBJEXT): fskit-refresh-group
@@ -189,8 +190,10 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
 	%D%/installer/menu/Menu.swift %D%/installer/menu/Actions.swift \
 	%D%/installer/menu/PoolState.swift %D%/installer/menu/Sessions.swift \
-	%D%/installer/menu/PoolDetails.swift %D%/installer/menu/Boot.swift \
+	%D%/installer/menu/PoolDetails.swift %D%/installer/menu/CreatePool.swift \
+	%D%/installer/menu/Boot.swift \
 	%D%/installer/menu/BootInstall.swift tests/fskit/test_boot_broker.c \
+	tests/fskit/test_disk_transport.c \
 	%D%/installer/Hinweise.txt %D%/installer/Readme.txt \
 	%D%/installer/Lisez-moi.txt %D%/installer/Leeme.txt \
 	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \

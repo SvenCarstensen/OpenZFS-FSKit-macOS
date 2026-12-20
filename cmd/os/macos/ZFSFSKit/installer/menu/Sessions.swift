@@ -52,6 +52,13 @@ struct Tools: Sendable {
         return team
     }
 
+    func label(_ record: PoolRecord) -> FinderLabel? {
+        guard let data = try? capture(activator, ["volume-label",record.pool,record.guid]),
+              let label = try? JSONDecoder().decode(FinderLabel.self, from: data),
+              label.pool == record.pool, !label.name.isEmpty, label.name.utf8.count <= 255 else { return nil }
+        return label
+    }
+
     func record(_ pool: String) throws -> PoolRecord {
         try JSONDecoder().decode(PoolRecord.self, from: capture(cli, ["inspect",pool])).checked(pool)
     }
@@ -70,7 +77,31 @@ struct Tools: Sendable {
     }
 }
 
-struct Pending: Decodable, Sendable {
+struct FinderLabel: Codable, Sendable {
+    let name: String
+    let pool: String
+    let change: UUID
+}
+
+struct RenameOffer: Codable, Sendable {
+    let record: PoolRecord
+    let label: FinderLabel
+    let timestamp: Date
+
+    static func path(_ pool: String) -> URL {
+        Catalog.activityDir.appendingPathComponent(pool + ".finder-rename.json")
+    }
+
+    func matches(_ row: Row, now: Date = Date()) -> Bool {
+        label.pool == record.pool && label.name != record.pool && row.record == record &&
+            row.mount == nil && !row.warning && row.missing.isEmpty &&
+            row.activity?.operation == "mount" && row.activity?.state == "done" &&
+            row.activity?.guid == record.guid && (row.activity?.timestamp ?? .distantPast) >= timestamp &&
+            (0...600).contains(now.timeIntervalSince(timestamp))
+    }
+}
+
+struct Pending: Decodable, Sendable, Equatable {
     let original: PoolRecord
     let target: PoolRecord
     let slot: Int
@@ -111,7 +142,7 @@ struct Catalog: Sendable {
 
     static func statusFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".json") }
 
-    static func scan(choose: Bool = false) throws -> Self {
+    static func scan(choose: Bool = false, retryFor: String? = nil) throws -> Self {
         let drives = try Inventory.scan(choose: choose), mounts = try Mounted.all()
         let fm = FileManager.default
         var pools = Set(mounts.map(\.pool))
@@ -136,10 +167,18 @@ struct Catalog: Sendable {
                 used.formUnion(record.members)
                 let journal = folder.appendingPathComponent("replace-pending.json")
                 if fm.fileExists(atPath: journal.path) {
-                    if let p = try? read(journal, as: Pending.self), (0..<4).contains(p.slot),
+                    if let p = try? read(journal, as: Pending.self), p.original.members.indices.contains(p.slot),
+                       p.original.members.count == p.target.members.count, p.original.kind == p.target.kind,
+                       p.original == record || p.target == record,
                        (try? p.original.checked(pool)) != nil, (try? p.target.checked(pool)) != nil,
-                       p.original.guid == record.guid, p.target.guid == record.guid {
-                        used.formUnion(p.target.members)
+                       p.original.guid == record.guid, p.target.guid == record.guid,
+                       p.target.sizes[p.slot] >= p.original.sizes[p.slot],
+                       p.original.members[p.slot] != p.target.members[p.slot],
+                       p.original.members.indices.allSatisfy({ $0 == p.slot ||
+                           (p.original.members[$0] == p.target.members[$0] &&
+                            p.original.sizes[$0] == p.target.sizes[$0]) }) {
+                        // Only the owning pool can retry its exact replacement.
+                        if retryFor != pool { used.formUnion(p.target.members) }
                         pending[pool] = p
                     } else { mismatch = true }
                 }
@@ -184,8 +223,8 @@ struct Session {
             report = try tools.runCLI(["zpool","status",pool], capture: true)
         }
         let status = String(decoding: report, as: UTF8.self)
-        guard status.hasPrefix("\(pool) guid=\(record.guid) RAIDZ1\nroot  ONLINE read=0 write=0 checksum=0\n"),
-              status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == 4,
+        guard status.hasPrefix("\(pool) guid=\(record.guid) \(record.kind.rawValue)\nroot  ONLINE read=0 write=0 checksum=0\n"),
+              status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == record.members.count,
               try tools.record(pool) == record else { throw PoolFailure(status) }
         try checkAbsent()
         let logURL = Catalog.activityDir.appendingPathComponent(UUID().uuidString + ".log")
@@ -200,9 +239,15 @@ struct Session {
             let n = pread(fd, &buffer, buffer.count, max(0,st.st_size-8192))
             return String(decoding: buffer.prefix(max(0,n)), as: UTF8.self)
         }
+        // An offer belongs to one mount session. A later successful export
+        // must never make an unanswered suggestion from an earlier one valid.
+        if unlink(RenameOffer.path(pool).path) != 0 && errno != ENOENT {
+            throw PoolFailure("OpenZFS – Finder")
+        }
+        let priorLabel = tools.label(record)
         let service = Process()
         service.executableURL = background == nil ? sudo : BootPlan.broker
-        service.arguments = background?.command("serve") ?? (["-n","--",tools.broker.path,"serve",pool] + record.members)
+        service.arguments = background?.command("serve") ?? (["-n","--",tools.broker.path,"serve",pool] + record.slots)
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
         service.standardError = output
@@ -303,6 +348,12 @@ struct Session {
             throw PoolFailure("Export: " + recent())
         }
         if let problem { throw problem }
+        // Never ask about a rename while requests are in flight. A local
+        // display label is only a suggestion after clean export.
+        if let label = tools.label(record), label.change != priorLabel?.change, label.name != pool {
+            let offer = RenameOffer(record: record, label: label, timestamp: Date())
+            try? JSONEncoder().encode(offer).write(to: RenameOffer.path(pool), options: .atomic)
+        }
         print("✓ \(pool) " + word("wurde exportiert.", "exported.", "exporté.", "exportado."))
     }
 }

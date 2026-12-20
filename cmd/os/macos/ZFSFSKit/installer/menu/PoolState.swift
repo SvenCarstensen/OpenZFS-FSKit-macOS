@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CDDL-1.0
 import Foundation
 import Darwin
+import IOKit
 
 struct PoolFailure: LocalizedError {
     let reason: String
@@ -38,20 +39,80 @@ func capture(_ url: URL, _ args: [String]) throws -> Data {
     return data
 }
 
+enum PoolLayout: String, Codable, CaseIterable, Sendable {
+    case mirror = "MIRROR"
+    case raidz1 = "RAIDZ1"
+    case raidz2 = "RAIDZ2"
+    case raidz3 = "RAIDZ3"
+
+    var minimum: Int {
+        switch self {
+        case .mirror, .raidz1: 2
+        case .raidz2: 3
+        case .raidz3: 4
+        }
+    }
+
+    var title: String { self == .mirror ? "Mirror" : rawValue }
+    func permits(_ count: Int) -> Bool { (minimum...4).contains(count) }
+
+    func parity(_ count: Int) -> Int { self == .mirror ? count - 1 : minimum - 1 }
+
+    func protection(_ count: Int) -> String {
+        let n = parity(count)
+        if n == 1 {
+            return word("Schutz beim Ausfall eines Laufwerks", "Tolerates one drive failure",
+                        "Tolère la panne d’un disque", "Tolera el fallo de una unidad")
+        }
+        return word("Schutz beim Ausfall von \(n) Laufwerken", "Tolerates \(n) drive failures",
+                    "Tolère la panne de \(n) disques", "Tolera el fallo de \(n) unidades")
+    }
+
+    func capacity(_ selection: [Partition]) -> Int64? {
+        guard permits(selection.count), let size = selection.map(\.size).min(), size > 0 else { return nil }
+        let (bytes, overflow) = size.multipliedReportingOverflow(by: Int64(selection.count - parity(selection.count)))
+        return overflow ? nil : bytes
+    }
+}
+
+func validMemberID(_ id: String) -> Bool {
+    id != "00000000-0000-0000-0000-000000000000" && UUID(uuidString: id)?.uuidString == id
+}
+
 struct PoolRecord: Codable, Equatable, Sendable {
     let pool: String
     let members: [String]
     let sizes: [Int64]
     let guid: String
+    var layout: PoolLayout? = nil
+    var kind: PoolLayout { layout ?? .raidz1 }
+
+    // Only the private broker protocol has four fixed slots. A trailing
+    // period is unused, unlike "-" which denotes a missing pool member.
+    var slots: [String] { members + Array(repeating: ".", count: max(0, 4 - members.count)) }
 
     func checked(_ name: String) throws -> Self {
         guard nameOK(name), name == pool, let g = UInt64(guid), g > 0, String(g) == guid,
-              members.count == 4, sizes.count == 4, Set(members).count == 4,
-              members.allSatisfy({ UUID(uuidString: $0)?.uuidString == $0 }),
+              (layout != nil || members.count == 4), kind.permits(members.count),
+              sizes.count == members.count, Set(members).count == members.count,
+              members.allSatisfy(validMemberID),
               sizes.allSatisfy({ $0 >= 67108864 && $0.isMultiple(of: 4096) }) else {
             throw PoolFailure("pool.json")
         }
         return self
+    }
+}
+
+extension PoolRecord {
+    // Older four-drive registrations omit the key entirely. Reject explicit
+    // null and invalid layouts in the same way as the command-line tools.
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        pool = try fields.decode(String.self, forKey: .pool)
+        guid = try fields.decode(String.self, forKey: .guid)
+        members = try fields.decode([String].self, forKey: .members)
+        sizes = try fields.decode([Int64].self, forKey: .sizes)
+        layout = fields.contains(.layout) ? try fields.decode(PoolLayout.self, forKey: .layout) : nil
     }
 }
 
@@ -60,12 +121,32 @@ struct Partition: Sendable, Equatable {
     let device: String
     let parent: String
     let size: Int64
+    let mediaName: String?
+
+    init(uuid: String, device: String, parent: String, size: Int64, mediaName: String? = nil) {
+        self.uuid = uuid
+        self.device = device
+        self.parent = parent
+        self.size = size
+        self.mediaName = mediaName
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.uuid == rhs.uuid && lhs.device == rhs.device && lhs.parent == rhs.parent && lhs.size == rhs.size
+    }
+
     var description: String {
         "\(device)  ·  \(ByteCountFormatter.string(fromByteCount: size, countStyle: .decimal))  ·  \(uuid)"
     }
 }
 
 struct Inventory {
+    struct Media {
+        let device: String?
+        let uuid: String?
+        let isOpen: Bool?
+    }
+
     private struct List: Decodable {
         struct Disk: Decodable {
             struct Part: Decodable {
@@ -74,6 +155,7 @@ struct Inventory {
                 let Size: Int64?
                 let Content: String?
                 let MountPoint: String?
+                let Mounted: Bool?
             }
             let DeviceIdentifier: String
             let Partitions: [Part]?
@@ -81,6 +163,58 @@ struct Inventory {
         }
         let AllDisksAndPartitions: [Disk]
     }
+
+    private struct Details: Decodable {
+        struct Name: Decodable {
+            let value: String?
+
+            init(from decoder: Decoder) {
+                value = try? decoder.singleValueContainer().decode(String.self)
+            }
+        }
+
+        let BusProtocol: String?
+        let Content: String
+        let DeviceIdentifier: String
+        let DiskUUID: String?
+        let ParentWholeDisk: String?
+        let WholeDisk: Bool
+        let Internal: Bool
+        let OSInternalMedia: Bool?
+        let SystemImage: Bool?
+        let VirtualOrPhysical: String?
+        let MountPoint: String
+        let Mounted: Bool?
+        let WritableMedia: Bool?
+        let Writable: Bool?
+        let SMARTStatus: String?
+        let MediaName: Name?
+
+        var available: Bool {
+            MountPoint.isEmpty && Mounted != true && !Internal && OSInternalMedia != true && SystemImage != true &&
+                (WritableMedia ?? Writable) == true && Writable != false
+        }
+
+        func partition(of parent: String) -> String? {
+            guard !WholeDisk, ParentWholeDisk == parent,
+                  let id = DiskUUID.flatMap(UUID.init(uuidString:))?.uuidString, validMemberID(id) else { return nil }
+            return id
+        }
+
+        var displayName: String? {
+            guard let name = MediaName?.value, name.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+                return nil
+            }
+            let trimmed = name.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? nil : String(trimmed.prefix(80))
+        }
+    }
+
+    private static let supportedBuses: Set<String> = [
+        "USB", "Thunderbolt", "PCI-Express", "SATA", "Serial ATA", "FireWire", "SAS",
+        "USB 4", "Thunderbolt 3", "Thunderbolt 4",
+    ]
+    private static let zfsTypes: Set<String> = ["ZFS", "APPLE_ZFS", "6A898CC3-1DD2-11B2-99A6-080020736631"]
 
     var sizes: [String: Int64] = [:]
     private var devices: [String: String] = [:]
@@ -90,13 +224,37 @@ struct Inventory {
     static func scan(choose: Bool = false) throws -> Inventory {
         let tool = URL(fileURLWithPath: "/usr/sbin/diskutil")
         let data = try capture(tool, ["list", "-plist"])
-        return try read(data, choose: choose) { parent in
-            try capture(tool, ["info", "-plist", parent])
+        return try read(data, choose: choose, media: registryMedia) { device in
+            try capture(tool, ["info", "-plist", device])
         }
     }
 
-    static func read(_ data: Data, choose: Bool, details: (String) throws -> Data) throws -> Inventory {
-        let listing = try PropertyListDecoder().decode(List.self, from: data)
+    private static func registryMedia(_ device: String) -> Media? {
+        guard let matching = IOBSDNameMatching(kIOMainPortDefault, 0, device) else { return nil }
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard IOObjectConformsTo(service, "IOMedia") != 0,
+              let name = IORegistryEntryCreateCFProperty(service, "BSD Name" as CFString, nil, 0)?.takeRetainedValue() as? String,
+              let uuid = IORegistryEntryCreateCFProperty(service, "UUID" as CFString, nil, 0)?.takeRetainedValue() as? String,
+              let open = IORegistryEntryCreateCFProperty(service, "Open" as CFString, nil, 0)?.takeRetainedValue(),
+              CFGetTypeID(open) == CFBooleanGetTypeID() else { return nil }
+        return Media(device: name, uuid: uuid, isOpen: !CFEqual(open, kCFBooleanFalse))
+    }
+
+    static func read(_ data: Data, choose: Bool, media: (String) -> Media?,
+                     details: (String) throws -> Data) throws -> Inventory {
+        let decoder = PropertyListDecoder()
+        let listing = try decoder.decode(List.self, from: data)
+        func checkedDetails(_ device: String) -> Details? {
+            guard let raw = try? details(device), let result = try? decoder.decode(Details.self, from: raw),
+                  result.DeviceIdentifier == device, result.available else { return nil }
+            return result
+        }
+        func inactive(_ device: String, uuid: String) -> Bool {
+            guard let state = media(device), state.device == device, state.isOpen == false else { return false }
+            return state.uuid.flatMap(UUID.init(uuidString:))?.uuidString == uuid
+        }
         var inventory = Inventory()
         var seenDevices = Set<String>(), duplicateDevices = Set<String>()
         for disk in listing.AllDisksAndPartitions where disk.Content == "GUID_partition_scheme" {
@@ -107,27 +265,39 @@ struct Inventory {
                 let device = part.DeviceIdentifier
                 let validDevice = device.range(of: #"\A\#(parent)s[0-9]+\z"#, options: .regularExpression) != nil
                 if validDevice && !seenDevices.insert(device).inserted { duplicateDevices.insert(device) }
-                guard let id = part.DiskUUID.flatMap(UUID.init(uuidString:))?.uuidString else { continue }
+                guard let id = part.DiskUUID.flatMap(UUID.init(uuidString:))?.uuidString, validMemberID(id) else { continue }
                 if inventory.sizes[id] != nil { inventory.duplicates.insert(id) }
-                let zfs = ["ZFS", "APPLE_ZFS", "6A898CC3-1DD2-11B2-99A6-080020736631"].contains(part.Content?.uppercased() ?? "")
+                let zfs = zfsTypes.contains(part.Content?.uppercased() ?? "")
                 inventory.sizes[id] = zfs ? (part.Size ?? 0) : 0
                 guard zfs, validDevice, let size = part.Size, size >= 67108864, size.isMultiple(of: 4096) else { continue }
                 inventory.devices[id] = device
-                guard choose, (part.MountPoint ?? "").isEmpty,
+                guard choose, parts.count <= 2,
+                      parts.allSatisfy({ ($0.MountPoint ?? "").isEmpty && $0.Mounted != true }),
                       parts.filter({ $0.Content != "EFI" }).count == 1,
-                      let raw = try? details(parent),
-                      let meta = try? PropertyListSerialization.propertyList(from: raw, format: nil) as? [String: Any],
-                      meta["IORegistryEntryName"] as? String == "TerraMas TDAS Media",
-                      meta["BusProtocol"] as? String == "USB",
-                      meta["SolidState"] as? Bool == true,
-                      meta["Internal"] as? Bool == false,
-                      meta["VirtualOrPhysical"] as? String == "Physical",
-                      meta["Writable"] as? Bool == true else { continue }
-                if (meta["SMARTStatus"] as? String)?.lowercased() == "failing" {
+                      let whole = checkedDetails(parent), whole.WholeDisk, whole.Content == "GUID_partition_scheme",
+                      whole.ParentWholeDisk == nil || whole.ParentWholeDisk == parent,
+                      let bus = whole.BusProtocol, supportedBuses.contains(bus), whole.VirtualOrPhysical == "Physical" else {
+                    continue
+                }
+                let health = whole.SMARTStatus?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if !["", "verified", "not supported"].contains(health) {
                     inventory.failing.insert(id)
                     continue
                 }
-                inventory.choices.append(Partition(uuid: id, device: device, parent: parent, size: size))
+                guard let slice = checkedDetails(device), slice.partition(of: parent) == id,
+                      zfsTypes.contains(slice.Content.uppercased()) else { continue }
+                if let efi = parts.first(where: { $0.Content == "EFI" }) {
+                    guard efi.DeviceIdentifier.range(of: #"\A\#(parent)s[0-9]+\z"#, options: .regularExpression) != nil,
+                          let sibling = checkedDetails(efi.DeviceIdentifier), sibling.Content == "EFI",
+                          let siblingID = sibling.partition(of: parent), siblingID != id,
+                          efi.DiskUUID == nil || efi.DiskUUID.flatMap(UUID.init(uuidString:))?.uuidString == siblingID,
+                          inactive(efi.DeviceIdentifier, uuid: siblingID) else {
+                        continue
+                    }
+                }
+                guard inactive(device, uuid: id) else { continue }
+                inventory.choices.append(Partition(uuid: id, device: device, parent: parent, size: size,
+                                                   mediaName: whole.displayName))
             }
         }
         let duplicates = inventory.duplicates
@@ -279,9 +449,11 @@ struct Row: Sendable {
         self.suspect = suspect
     }
 
+    private var memberCount: Int { record?.members.count ?? 4 }
+
     var warning: Bool {
         if mismatch || (record == nil && !unregistered) { return true }
-        if !missing.isEmpty && (missing.count < 4 || mount != nil) { return true }
+        if !missing.isEmpty && (missing.count < memberCount || mount != nil) { return true }
         guard let activity else { return false }
         if activity.state == "running" { return !activity.active }
         if activity.state == "ALERT" || activity.state == "failed" { return true }
@@ -296,14 +468,14 @@ struct Row: Sendable {
         if record == nil && !unregistered { return word("Konfiguration prüfen", "Check configuration", "Vérifier la configuration", "Revisar configuración") }
         if activity?.active == true {
             switch activity?.operation {
-            case "replace": return word("SSD wird wiederaufgebaut", "Rebuilding SSD", "Reconstruction du SSD", "Reconstruyendo SSD")
+            case "replace": return word("Laufwerk wird wiederaufgebaut", "Rebuilding drive", "Reconstruction du disque", "Reconstruyendo unidad")
             case "scrub": return word("Datenprüfung läuft", "Scrub in progress", "Vérification en cours", "Verificando datos")
             case "export": return word("Export läuft", "Exporting", "Exportation en cours", "Exportando")
             default: return word("Vorgang läuft", "In progress", "En cours", "En curso")
             }
         }
-        if !missing.isEmpty && (missing.count < 4 || mount != nil) {
-            return word("\(missing.count) von 4 fehlen", "\(missing.count) of 4 missing", "\(missing.count) sur 4 absents", "Faltan \(missing.count) de 4")
+        if !missing.isEmpty && (missing.count < memberCount || mount != nil) {
+            return word("\(missing.count) von \(memberCount) fehlen", "\(missing.count) of \(memberCount) missing", "\(missing.count) sur \(memberCount) absents", "Faltan \(missing.count) de \(memberCount)")
         }
         if warning { return word("Prüfung erforderlich", "Check required", "Vérification nécessaire", "Se necesita revisión") }
         if let mount {
@@ -311,7 +483,7 @@ struct Row: Sendable {
             if activity?.state == "ONLINE" { return "ONLINE" }
             return word("Eingehängt", "Mounted", "Monté", "Montado")
         }
-        if missing.count == 4 { return word("Getrennt", "Disconnected", "Déconnecté", "Desconectado") }
+        if missing.count == memberCount { return word("Getrennt", "Disconnected", "Déconnecté", "Desconectado") }
         return word("Ausgeworfen", "Unmounted", "Démonté", "Desmontado")
     }
 }

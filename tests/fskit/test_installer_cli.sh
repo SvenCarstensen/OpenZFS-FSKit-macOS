@@ -18,7 +18,9 @@ export TERRACLI_TEST_LOG="$fixture/calls"
 export TERRACLI_TEST_INVENTORY="$fixture/devices.plist"
 export TERRACLI_TEST_GUID=18446744073709551614
 export TERRACLI_TEST_HEALTH=ONLINE
+export TERRACLI_TEST_LAYOUT=RAIDZ1
 export TERRACLI_TEST_REBUILD_STATE="$fixture/rebuild-state"
+export TERRACLI_TEST_RENAME_STATE="$fixture/rename-state"
 
 app="$fixture/Relocated ZFSFSKit.app"
 helpers="$app/Contents/Helpers"
@@ -146,9 +148,12 @@ cat > "$TERRACLI_TEST_BROKER" <<'STUB'
 set -eu
 case "${1:-}" in
   status|snapshot|scrub)
+    expected=6
+    if [[ "$1" == snapshot ]]; then expected=7; fi
+    [[ "$#" == "$expected" ]]
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}" >> "$TERRACLI_TEST_LOG"
     ;;
-  plan-rebuild|--confirm-replace|--confirm-destroy|--confirm-destroy-pool)
+  plan-rebuild|--confirm-replace|--confirm-destroy|--confirm-destroy-pool|--confirm-rename)
     (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
     case "$1" in
       plan-rebuild)
@@ -174,12 +179,25 @@ case "${1:-}" in
         [[ "$TERRACLI_TEST_MODE" != interrupted ]] || exit 7
         ;;
       --confirm-destroy)
-        [[ "$#" == 7 && "$2" == create ]]
+        [[ "$#" == 7 ]]
+        case "$2:$TERRACLI_TEST_LAYOUT" in
+          create:RAIDZ1|create-mirror:MIRROR|create-raidz1:RAIDZ1|create-raidz2:RAIDZ2|create-raidz3:RAIDZ3) ;;
+          *) exit 79 ;;
+        esac
         [[ "$TERRACLI_TEST_MODE" != failed-create ]] || exit 8
         ;;
       --confirm-destroy-pool)
         [[ "$#" == 8 && "$2" == destroy ]]
         [[ "$TERRACLI_TEST_MODE" != failed-destroy ]] || exit 8
+        ;;
+      --confirm-rename)
+        [[ "$#" == 9 && "$2" == rename && "$8" == "$TERRACLI_TEST_GUID" ]]
+        journal="$TERRACLI_TEST_HOME/Library/Application Support/OpenZFS-FSKit/$3/rename-pending.json"
+        [[ "$(/usr/bin/stat -f '%Lp' "$journal")" == 600 ]]
+        [[ "$TERRACLI_TEST_MODE" != failed-rename ]] || exit 8
+        printf '%s\t%s\n' "$3" "$9" >> "$TERRACLI_TEST_RENAME_STATE"
+        [[ "$TERRACLI_TEST_MODE" != interrupted-rename ]] || exit 8
+        printf 'Renamed %s to %s\n' "$3" "$9"
         ;;
     esac
     exit 0
@@ -191,7 +209,14 @@ if [[ "$1" == status ]]; then
       malformed) printf 'invalid\n'; exit 0 ;;
       failed) exit 7 ;;
     esac
-    printf '%s guid=%s RAIDZ1\n' "$2" "$TERRACLI_TEST_GUID"
+    if [[ -f "$TERRACLI_TEST_RENAME_STATE" ]]; then
+        while IFS=$'\t' read -r old new; do
+            if [[ "$2" == "$old" ]]; then exit 7; fi
+        done < "$TERRACLI_TEST_RENAME_STATE"
+    fi
+    if [[ "$2" == "${TERRACLI_TEST_UNRENAMED_TARGET:-}" ]]; then exit 7; fi
+    reported_layout=${TERRACLI_TEST_REPORTED_LAYOUT:-$TERRACLI_TEST_LAYOUT}
+    printf '%s guid=%s %s\n' "$2" "$TERRACLI_TEST_GUID" "$reported_layout"
     health=$TERRACLI_TEST_HEALTH
     if [[ "$3" == - || "$4" == - || "$5" == - || "$6" == - ]]; then health=DEGRADED; fi
     printf 'root  %s read=0 write=0 checksum=0\n' "$health"
@@ -201,15 +226,19 @@ if [[ "$1" == status ]]; then
           pending) printf 'scan resilver in progress errors=0 processed=4096\n' ;;
         esac
     fi
-    printf '  raidz  %s read=0 write=0 checksum=0\n' "$health"
+    vdev=raidz
+    if [[ "$TERRACLI_TEST_LAYOUT" == MIRROR ]]; then vdev=mirror; fi
+    if [[ "$TERRACLI_TEST_MODE" == wrong-vdev ]]; then vdev=raidz; fi
+    printf '  %s  %s read=0 write=0 checksum=0\n' "$vdev" "$health"
     printf '    ashift=12\n'
     slot=10
     for member in "$3" "$4" "$5" "$6"; do
+        if [[ "$member" == . ]]; then continue; fi
         if [[ "$member" == - ]]; then
             printf '    disk - UNAVAIL read=0 write=0 checksum=0\n'
         else
             errors=0
-            if [[ "$TERRACLI_TEST_MODE" == damaged-leaf && "$slot" == 12 ]]; then errors=1; fi
+            if [[ "$TERRACLI_TEST_MODE" == damaged-leaf && "$slot" == 10 ]]; then errors=1; fi
             printf '    disk /dev/rdisk%ds2 ONLINE read=%d write=0 checksum=0\n' "$slot" "$errors"
         fi
         slot=$((slot + 1))
@@ -520,7 +549,7 @@ match 'Ersatzpartition ist zu klein' "$err"
 members=("$uuid1" "$new" "$uuid3" "$uuid4")
 inventory 67112960 > "$TERRACLI_TEST_INVENTORY"
 rejected 1 "${replace[@]}"
-match 'Partitionsgrößen der drei verbliebenen Mitglieder' "$err"
+match 'Partitionsgrößen der verbliebenen Mitglieder' "$err"
 inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
 TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/testpool","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2}]' rejected 1 "${replace[@]}"
 match 'ist über FSKit eingehängt' "$err"
@@ -531,7 +560,7 @@ match 'GUID stimmt nicht' "$err"
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Wrong GUID must prevent rebuild plan'
 : > "$TERRACLI_TEST_LOG"
 TERRACLI_TEST_MODE=damaged-leaf rejected 1 "${replace[@]}" --confirm-replace
-match 'drei fehlerfreie ONLINE-Mitglieder' "$err"
+match 'Alle verbliebenen Mitglieder müssen ONLINE und fehlerfrei sein' "$err"
 missing "$pending"
 : > "$TERRACLI_TEST_LOG"
 
@@ -634,5 +663,256 @@ touch "$base/ordinary.txt"
 mkdir "$base/unregistered"
 zpool list > "$out"
 if /usr/bin/grep -Eq 'createpool|ordinary.txt|unregistered' "$out"; then fail 'Only active registrations must be listed'; fi
+
+rm "$TERRACLI_TEST_REBUILD_STATE"
+first=${members[0]}
+second=${members[1]}
+third=${members[2]}
+fourth=${members[3]}
+fifth=BBBBBBBB-0000-0000-0000-000000000005
+: > "$TERRACLI_TEST_LOG"
+rejected 2 zpool create invalid "$first" "$second" --confirm-create
+rejected 2 zpool create invalid mirror "$first" --confirm-create
+rejected 2 zpool create invalid mirror "$first" "$second" "$third" "$fourth" "$fifth" --confirm-create
+rejected 2 zpool create invalid raidz "$first" "$second" "$third" "$fourth" --confirm-create
+rejected 2 zpool create invalid raidz1 "$first" --confirm-create
+rejected 2 zpool create invalid raidz2 "$first" "$second" --confirm-create
+rejected 2 zpool create invalid raidz3 "$first" "$second" "$third" --confirm-create
+rejected 2 zpool create invalid mirror "$first" "$second"
+rejected 2 zpool create ../../escape mirror "$first" "$second" --confirm-create
+rejected 1 zpool create invalid mirror "$first" "$first" --confirm-create
+rejected 1 zpool create invalid mirror "$first" . --confirm-create
+rejected 1 zpool create invalid mirror "$first" - --confirm-create
+rejected 1 zpool create invalid mirror "$first" "$fifth" --confirm-create
+rejected 2 zfs-fskit register invalid raidz3 "$first" "$second"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Invalid layout, members, or confirmation must prevent broker calls'
+
+while read -r layout header count; do
+    export TERRACLI_TEST_LAYOUT="$header"
+    pool="${layout}${count}test"
+    actual=("${members[@]:0:$count}")
+    slots=("${actual[@]}")
+    while [[ "${#slots[@]}" -lt 4 ]]; do slots+=(.); done
+    : > "$TERRACLI_TEST_LOG"
+    zfs-fskit zpool create "$pool" "$layout" "${actual[@]}" --confirm-create > "$out"
+    match 'wurde angelegt und lokal registriert' "$out"
+    [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'--confirm-destroy\nstatus' ]] || fail "Create and status for $pool"
+    match "$(printf '%s\tcreate-%s\t%s\t%s\t%s\t%s\t%s' --confirm-destroy "$layout" "$pool" "${slots[@]}")" "$TERRACLI_TEST_LOG"
+    match "$(printf 'status\t%s\t%s\t%s\t%s\t%s\t' "$pool" "${slots[@]}")" "$TERRACLI_TEST_LOG"
+    zfs-fskit inspect "$pool" > "$out"
+    python3 -B - "$out" "$pool" "$header" "$TERRACLI_TEST_GUID" "${actual[@]}" <<'PYTHON'
+import json
+import sys
+
+record_file, pool, layout, guid, *members = sys.argv[1:]
+with open(record_file) as file:
+    assert json.load(file) == dict(pool=pool, layout=layout, guid=guid, members=members,
+                                   sizes=[67108864] + [134217728] * (len(members) - 1))
+PYTHON
+    zpool status "$pool" > "$out"
+    match "$pool guid=$TERRACLI_TEST_GUID $header" "$out"
+    zfs-fskit mount-instructions "$pool" > "$out"
+    mount_call=$(printf " '%s'" "${slots[@]}")
+    match "'$TERRACLI_TEST_BROKER' 'serve' '$pool'$mount_call" "$out"
+    zpool destroy "$pool" --confirm-destroy-pool "$TERRACLI_TEST_GUID" > "$out"
+    match "$(printf '%s\tdestroy\t%s\t%s\t%s\t%s\t%s\t%s' --confirm-destroy-pool "$pool" "${slots[@]}" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+    missing "$base/$pool/pool.json"
+done <<'LAYOUTS'
+mirror MIRROR 2
+mirror MIRROR 3
+mirror MIRROR 4
+raidz1 RAIDZ1 2
+raidz1 RAIDZ1 3
+raidz1 RAIDZ1 4
+raidz2 RAIDZ2 3
+raidz2 RAIDZ2 4
+raidz3 RAIDZ3 4
+LAYOUTS
+
+export TERRACLI_TEST_LAYOUT=MIRROR
+TERRACLI_TEST_REPORTED_LAYOUT=RAIDZ1 rejected 1 zpool create wronglayout mirror "$first" "$second" --confirm-create
+match 'gelesene Layout stimmt nicht' "$err"
+missing "$base/wronglayout/pool.json"
+TERRACLI_TEST_MODE=wrong-vdev rejected 1 zpool create wrongvdev mirror "$first" "$second" --confirm-create
+match '2 gesunden Mitgliedern' "$err"
+missing "$base/wrongvdev/pool.json"
+
+: > "$TERRACLI_TEST_LOG"
+rejected 1 zfs-fskit register legacymismatch "${members[@]}"
+match 'gelesene Layout stimmt nicht' "$err"
+missing "$base/legacymismatch/pool.json"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Registration must only read status'
+
+zfs-fskit register mirrorpair mirror "$first" "$second" > "$out"
+match 'mirrorpair wurde lokal registriert' "$out"
+transfer="$fixture/transfer-layout.json"
+zfs-fskit inspect mirrorpair > "$out"
+/usr/bin/sed 's/"mirrorpair"/"mirrortransfer"/' "$out" > "$transfer"
+: > "$TERRACLI_TEST_LOG"
+/usr/bin/sed 's/"MIRROR"/"mirror"/' "$transfer" > "$fixture/invalid-layout.json"
+rejected 1 zfs-fskit register-config "$fixture/invalid-layout.json"
+printf '{"pool":"nulltest","layout":null,"members":["%s","%s","%s","%s"],"sizes":[67108864,134217728,134217728,134217728],"guid":"%s"}\n' \
+    "${members[@]}" "$TERRACLI_TEST_GUID" > "$fixture/invalid-layout.json"
+TERRACLI_TEST_LAYOUT=RAIDZ1 rejected 1 zfs-fskit register-config "$fixture/invalid-layout.json"
+/usr/bin/sed 's/"MIRROR"/"RAIDZ2"/' "$transfer" > "$fixture/invalid-layout.json"
+rejected 1 zfs-fskit register-config "$fixture/invalid-layout.json"
+/usr/bin/sed 's/"layout":"MIRROR",//' "$transfer" > "$fixture/invalid-layout.json"
+rejected 1 zfs-fskit register-config "$fixture/invalid-layout.json"
+/usr/bin/sed 's/67108864,/67108864,67108864,/' "$transfer" > "$fixture/invalid-layout.json"
+rejected 1 zfs-fskit register-config "$fixture/invalid-layout.json"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Incomplete or invalid registration must not reach the broker'
+TERRACLI_TEST_REPORTED_LAYOUT=RAIDZ1 rejected 1 zfs-fskit register-config "$transfer"
+match 'gelesene Layout stimmt nicht' "$err"
+missing "$base/mirrortransfer/pool.json"
+zfs-fskit register-config "$transfer" > "$out"
+zfs-fskit inspect mirrortransfer > "$out"
+cmp "$transfer" "$out"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_REPORTED_LAYOUT=RAIDZ1 rejected 1 zpool scrub mirrorpair
+match 'gelesene Layout stimmt nicht' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Layout mismatch must prevent writes'
+TERRACLI_TEST_MODE=damaged-leaf rejected 1 zpool destroy mirrorpair --confirm-destroy-pool "$TERRACLI_TEST_GUID"
+match 'ONLINE ohne Gerätefehler' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nstatus' ]] || fail 'Destroy must reject damaged mirror members'
+zpool scrub mirrorpair > "$out"
+zfs snapshot mirrorpair@nightly > "$out"
+match "$(printf 'scrub\tmirrorpair\t%s\t%s\t.\t.\t' "$first" "$second")" "$TERRACLI_TEST_LOG"
+match "$(printf 'snapshot\tmirrorpair\t%s\t%s\t.\t.\tnightly' "$first" "$second")" "$TERRACLI_TEST_LOG"
+
+members=("$first" "$fifth")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+: > "$TERRACLI_TEST_LOG"
+zpool replace mirrorpair "$second" "$fifth" --confirm-replace > "$out"
+match 'lokale Registrierung aktualisiert' "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace\nstatus' ]] || fail 'Mirror rebuild operation order'
+match "$(printf 'status\tmirrorpair\t%s\t-\t.\t.\t' "$first")" "$TERRACLI_TEST_LOG"
+match "$(printf 'plan-rebuild\tmirrorpair\t%s\t%s\t.\t.\t2\t%s\t%s\t134217728' "$first" "$fifth" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+match "$(printf '%s\trebuild\tmirrorpair\t%s\t%s\t.\t.\t2\t%s\t%s\t134217728' --confirm-replace "$first" "$fifth" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+zfs-fskit inspect mirrorpair > "$out"
+match '"layout":"MIRROR"' "$out"
+match '"members":["'"$first"'","'"$fifth"'"]' "$out"
+missing "$base/mirrorpair/replace-pending.json"
+
+rm "$TERRACLI_TEST_REBUILD_STATE"
+first=CCCCCCCC-0000-0000-0000-000000000001
+second=CCCCCCCC-0000-0000-0000-000000000002
+members=("$first" "$second")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+zfs-fskit register oldname mirror "${members[@]}" > "$out"
+rename_journal="$base/oldname/rename-pending.json"
+rename_confirm=(zpool rename oldname newname --confirm-rename "$TERRACLI_TEST_GUID")
+rename_finalize=(zpool rename oldname newname --finalize "$TERRACLI_TEST_GUID")
+: > "$TERRACLI_TEST_LOG"
+rejected 2 zpool rename oldname OLDNAME
+rejected 2 zpool rename oldname ../newname
+rejected 2 zpool rename oldname newname --confirm-rename 0
+rejected 2 zpool rename oldname newname --confirm-rename
+rejected 1 zpool rename oldname newname --confirm-rename 42
+match 'bestätigte Pool-GUID stimmt nicht' "$err"
+rejected 1 "${rename_finalize[@]}"
+match 'keine passende Wiederanlaufdatei' "$err"
+mkdir "$base/NEWNAME"
+rejected 1 "${rename_confirm[@]}"
+match 'Groß- und Kleinschreibung' "$err"
+rmdir "$base/NEWNAME"
+ln -s "$base/oldname" "$base/newname"
+rejected 1 "${rename_confirm[@]}"
+match 'bereits im Registrierungsverzeichnis' "$err"
+rm "$base/newname"
+TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/OLDNAME","type":"zfs","path":"/Volumes/old","flags":0,"extendedFlags":2}]' \
+    rejected 1 "${rename_confirm[@]}"
+TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/NEWNAME","type":"zfs","path":"/Volumes/new","flags":0,"extendedFlags":2}]' \
+    rejected 1 "${rename_confirm[@]}"
+boot_plist="$TERRACLI_TEST_HOME/boot.plist"
+printf '<plist version="1.0"><dict><key>ProgramArguments</key><array><string>broker</string><string>--boot-listener</string><string>socket</string><string>oldname</string><string>%s</string></array></dict></plist>\n' \
+    "$TERRACLI_TEST_GUID" > "$boot_plist"
+rejected 1 "${rename_confirm[@]}"
+match 'Deaktiviere den FSKit-Autostart' "$err"
+rm "$boot_plist"
+cp "$base/oldname/pool.json" "$fixture/unrenamed.json"
+replace_journal="$base/oldname/replace-pending.json"
+python3 -B - "$fixture/unrenamed.json" "$replace_journal" <<'PYTHON'
+import json
+import os
+import sys
+
+with open(sys.argv[1]) as file:
+    original = json.load(file)
+target = dict(original, members=[original["members"][0], "CCCCCCCC-0000-0000-0000-000000000003"])
+with os.fdopen(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+    json.dump(dict(original=original, target=target, slot=1), file)
+PYTHON
+rejected 1 "${rename_confirm[@]}"
+match 'offener Laufwerkstausch' "$err"
+rm "$replace_journal"
+inventory 67112960 > "$TERRACLI_TEST_INVENTORY"
+rejected 1 "${rename_confirm[@]}"
+match 'erwarteter Größe' "$err"
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Unsafe renames must not reach the broker'
+missing "$rename_journal"
+zfs-fskit register claimant mirror "${members[@]}" > "$out"
+: > "$TERRACLI_TEST_LOG"
+rejected 1 "${rename_confirm[@]}"
+match 'gehört bereits zu claimant' "$err"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Conflicting registration must prevent rename'
+mv "$base/claimant" "$fixture/rename-claimant"
+TERRACLI_TEST_REPORTED_LAYOUT=RAIDZ1 rejected 1 "${rename_confirm[@]}"
+match 'gelesene Layout stimmt nicht' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Layout mismatch must stop rename'
+: > "$TERRACLI_TEST_LOG"
+zfs-fskit zpool rename oldname newname > "$out"
+match "Umbenennung von oldname nach newname geprüft (GUID $TERRACLI_TEST_GUID)" "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Rename plan must be read-only'
+missing "$rename_journal"
+missing "$base/newname"
+cmp "$fixture/unrenamed.json" "$base/oldname/pool.json"
+
+TERRACLI_TEST_MODE=failed-rename rejected 8 "${rename_confirm[@]}"
+match 'unterbrochene Umbenennung' "$err"
+match 'newname' "$rename_journal"
+TERRACLI_TEST_UNRENAMED_TARGET=newname rejected 7 "${rename_finalize[@]}"
+cmp "$fixture/unrenamed.json" "$base/oldname/pool.json"
+missing "$base/newname"
+TERRACLI_TEST_MODE=interrupted-rename rejected 8 "${rename_confirm[@]}"
+rejected 1 zfs-fskit register newname mirror "${members[@]}"
+match 'offene Umbenennung' "$err"
+rejected 1 zfs-fskit register alias mirror "${members[@]}"
+match 'offene Umbenennung' "$err"
+rejected 1 zpool scrub oldname
+match 'offene Pool-Umbenennung' "$err"
+rejected 1 zpool rename oldname newname --finalize 42
+match 'abweichenden Angaben' "$err"
+missing "$base/newname"
+cmp "$fixture/unrenamed.json" "$base/oldname/pool.json"
+
+: > "$TERRACLI_TEST_LOG"
+"${rename_finalize[@]}" > "$out"
+match 'Registrierung aktualisiert' "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Finalize must only read the disks'
+match "$(printf 'status\tnewname\t%s\t%s\t.\t.\t' "$first" "$second")" "$TERRACLI_TEST_LOG"
+missing "$base/oldname"
+missing "$base/newname/rename-pending.json"
+zfs-fskit inspect newname > "$out"
+match '"layout":"MIRROR"' "$out"
+match '"pool":"newname"' "$out"
+
+: > "$TERRACLI_TEST_LOG"
+zpool rename newname finalname --confirm-rename "$TERRACLI_TEST_GUID" > "$out"
+match 'Renamed newname to finalname' "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\n--confirm-rename\nstatus' ]] || fail 'Rename requires preflight and final status'
+match "$(printf '%s\trename\tnewname\t%s\t%s\t.\t.\t%s\tfinalname' --confirm-rename "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+missing "$base/newname"
+missing "$base/finalname/rename-pending.json"
+
+TERRACLI_TEST_MODE=interrupted-rename rejected 8 zpool rename finalname recovered --confirm-rename "$TERRACLI_TEST_GUID"
+# Model a crash after the directory move and before the registration rewrite.
+mv "$base/finalname" "$base/recovered"
+zpool rename finalname recovered --finalize "$TERRACLI_TEST_GUID" > "$out"
+zfs-fskit inspect recovered > "$out"
+match '"pool":"recovered"' "$out"
+missing "$base/finalname"
+missing "$base/recovered/rename-pending.json"
 
 printf 'FSKit installer CLI synthetic tests passed.\n'

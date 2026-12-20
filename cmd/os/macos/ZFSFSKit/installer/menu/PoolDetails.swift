@@ -121,12 +121,11 @@ struct PoolDetails: View {
                     }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Text("RAIDZ1")
+                    Text(record.kind.title)
                         .fontWeight(.semibold)
                     if online {
                         Text("·").accessibilityHidden(true)
-                        Text(word("Schutz beim Ausfall einer SSD", "Tolerates the failure of one SSD",
-                                  "Protection en cas de panne d’un SSD", "Protección ante el fallo de un SSD"))
+                        Text(record.kind.protection(record.members.count))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -233,7 +232,7 @@ struct PoolDetails: View {
             HStack(alignment: .firstTextBaseline) {
                 sectionTitle(word("Laufwerke", "Drives", "Disques", "Unidades"))
                 Spacer()
-                Text(word("\(detected) von 4 erkannt", "\(detected) of 4 detected", "\(detected) sur 4 détectés", "\(detected) de 4 detectadas"))
+                Text(word("\(detected) von \(record.members.count) erkannt", "\(detected) of \(record.members.count) detected", "\(detected) sur \(record.members.count) détectés", "\(detected) de \(record.members.count) detectadas"))
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
@@ -354,7 +353,7 @@ struct PoolDetails: View {
     }
 
     private func driveName(_ slot: Int) -> String {
-        "SSD \(slot + 1)"
+        word("Laufwerk", "Drive", "Disque", "Unidad") + " \(slot + 1)"
     }
 
     private func byteCount(_ bytes: Double?) -> String {

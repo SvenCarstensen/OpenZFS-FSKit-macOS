@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CDDL-1.0
 import Darwin
 import Foundation
+import Synchronization
 
 private struct TestFailure: LocalizedError {
     let message: String
@@ -15,12 +16,25 @@ private func require(_ condition: @autoclosure () throws -> Bool,
 private let pool = "menu-test"
 private let guid = "18446744073709551615"
 private let size: Int64 = 128 * 1024 * 1024
+private let zeroMember = "00000000-0000-0000-0000-000000000000"
 private let members = (1...4).map { "A0000000-0000-4000-8000-00000000000\($0)" }
+private let layouts: [(layout: PoolLayout, argument: String, minimum: Int, usableUnits: [Int64])] = [
+    (.mirror, "mirror", 2, [1, 1, 1]),
+    (.raidz1, "raidz1", 2, [1, 2, 3]),
+    (.raidz2, "raidz2", 3, [1, 2]),
+    (.raidz3, "raidz3", 4, [1]),
+]
+private let creationDrives = (1...5).map { index in
+    Partition(uuid: "C0000000-0000-4000-8000-00000000000\(index)",
+              device: "disk\(index + 9)s1", parent: "disk\(index + 9)", size: size * Int64(index))
+}
 
 private func testRecord() throws -> PoolRecord {
     let record = PoolRecord(pool: pool, members: members, sizes: Array(repeating: size, count: 4), guid: guid)
     let decoded = try JSONDecoder().decode(PoolRecord.self, from: JSONEncoder().encode(record))
     try require(try decoded.checked(pool) == record, "valid pool record should round-trip")
+    try require(decoded.layout == nil && decoded.kind == .raidz1 && decoded.slots == members,
+                "legacy registrations keep their implicit four-member RAIDZ1 identity")
     try require((try? record.checked("other")) == nil, "record belongs to a different pool")
 
     let sizes = record.sizes
@@ -33,6 +47,7 @@ private func testRecord() throws -> PoolRecord {
         PoolRecord(pool: pool, members: members + [members[0]], sizes: sizes, guid: guid),
         PoolRecord(pool: pool, members: [members[0], members[0], members[2], members[3]], sizes: sizes, guid: guid),
         PoolRecord(pool: pool, members: ["bad UUID"] + members.dropFirst(), sizes: sizes, guid: guid),
+        PoolRecord(pool: pool, members: [zeroMember] + members.dropFirst(), sizes: sizes, guid: guid),
         PoolRecord(pool: pool, members: [members[0].lowercased()] + members.dropFirst(), sizes: sizes, guid: guid),
         PoolRecord(pool: pool, members: members, sizes: Array(sizes.dropFirst()), guid: guid),
         PoolRecord(pool: pool, members: members, sizes: [67108864 - 4096] + sizes.dropFirst(), guid: guid),
@@ -44,7 +59,266 @@ private func testRecord() throws -> PoolRecord {
         try require((try? candidate.checked(candidate.pool)) == nil,
                     "invalid registration accepted: \(candidate)")
     }
+    var invalidLayout = try JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as! [String: Any]
+    invalidLayout["layout"] = NSNull()
+    let malformed = try JSONSerialization.data(withJSONObject: invalidLayout)
+    try require((try? JSONDecoder().decode(PoolRecord.self, from: malformed)) == nil,
+                "only a missing layout key can identify a legacy registration")
     return record
+}
+
+private func testLayouts() throws {
+    for (layout, argument, minimum, usableUnits) in layouts {
+        try require(layout.minimum == minimum, "wrong minimum drive count for \(argument)")
+        for count in 0...creationDrives.count {
+            let options = Array(creationDrives.prefix(count).reversed())
+            let catalog = Catalog(rows: [], pending: [:], options: options)
+            let proposal = PoolProposal(name: pool, layout: layout, drives: options)
+            let record = PoolRecord(pool: pool, members: options.map(\.uuid), sizes: options.map(\.size),
+                                    guid: guid, layout: layout)
+            let request = ["create", pool, argument] + record.members
+            let supported = (minimum...4).contains(count)
+            try require(layout.permits(count) == supported && proposal.matches(catalog) == supported,
+                        "wrong \(argument) eligibility for \(count) drives")
+            guard supported else {
+                try require(layout.capacity(options) == nil && (try? record.checked(pool)) == nil &&
+                            (try? Request.validate(request)) == nil && (try? Request.command(request)) == nil,
+                            "reject \(count) drives for \(argument)")
+                continue
+            }
+            let units = usableUnits[count - minimum]
+            try require(layout.capacity(options) == size * units && layout.parity(count) == count - Int(units),
+                        "estimate \(argument) capacity and protection for \(count) unequal drives")
+            let data = try JSONEncoder().encode(record)
+            let decoded = try JSONDecoder().decode(PoolRecord.self, from: data).checked(pool)
+            try require(decoded == record && decoded.kind == layout, "preserve \(argument) in the registration")
+            try require(try Request.command(request) == ["zpool", "create", pool, argument] + record.members + ["--confirm-create"],
+                        "pass explicit \(argument) and the ordered UUIDs to the CLI")
+            let slots = record.members + Array(repeating: ".", count: 4 - count)
+            let plan = BootPlan(record)
+            try require(plan.listenerArguments == [BootPlan.broker.path, "--boot-listener", String(getuid()), pool, guid] + slots,
+                        "pad the startup listener's \(argument) member slots")
+            for action in ["status", "serve"] {
+                try require(plan.command(action) == ["--boot", action, pool, guid] + slots,
+                            "pad the startup client's \(argument) member slots")
+            }
+            let devices = Dictionary(uniqueKeysWithValues: options.map { ($0.uuid, $0.device) })
+            let ready = Row(pool: pool, record: record, mount: nil, missing: [], mismatch: false,
+                            activity: nil, unregistered: false, devices: devices)
+            let disconnected = Row(pool: pool, record: record, mount: nil, missing: record.members, mismatch: false,
+                                   activity: nil, unregistered: false)
+            let degraded = Row(pool: pool, record: record, mount: nil, missing: [record.members[0]], mismatch: false,
+                               activity: nil, unregistered: false)
+            try require(BootPlan.eligible(ready, record: record, pending: nil),
+                        "start \(argument) with \(count) verified assignments")
+            try require(!BootPlan.eligible(degraded, record: record, pending: nil) && degraded.warning &&
+                        degraded.status == word("1 von \(count) fehlen", "1 of \(count) missing",
+                                                "1 sur \(count) absents", "Faltan 1 de \(count)"),
+                        "report failed members against the actual \(argument) member count")
+            try require(!disconnected.warning && disconnected.status == word("Getrennt", "Disconnected", "Déconnecté", "Desconectado"),
+                        "all members of an offline \(argument) pool are disconnected")
+        }
+    }
+
+    let minimum: Int64 = 64 * 1024 * 1024
+    let mirrorMembers = Array(members.prefix(2))
+    let minimumMirror = PoolRecord(pool: pool, members: mirrorMembers, sizes: [minimum, minimum], guid: guid, layout: .mirror)
+    try require(try minimumMirror.checked(pool) == minimumMirror, "accept the minimum size of both mirror members")
+    for sizes in [[minimum - 4096, minimum], [minimum, minimum + 1], [minimum]] {
+        let record = PoolRecord(pool: pool, members: mirrorMembers, sizes: sizes, guid: guid, layout: .mirror)
+        try require((try? record.checked(pool)) == nil, "reject an invalid mirror registration size")
+    }
+    let enormous = creationDrives.prefix(3).map {
+        Partition(uuid: $0.uuid, device: $0.device, parent: $0.parent, size: Int64.max)
+    }
+    try require(PoolLayout.raidz1.capacity(enormous) == nil, "reject an overflowing capacity estimate")
+    try require(PoolLayout.mirror.capacity(enormous) == Int64.max, "a mirror uses only one drive's capacity")
+}
+
+private func testProposal() throws {
+    let first = creationDrives[0], second = creationDrives[1]
+    let selection = [first, second]
+    let catalog = Catalog(rows: [], pending: [:], options: creationDrives)
+    let proposal = PoolProposal(name: pool, layout: .mirror, drives: selection)
+    try require(proposal.matches(catalog), "a mirror can use two independent prepared SSDs")
+    for invalid in ["", "9pool", "bad/name", "raidz", "mirror", "pool\n", String(repeating: "a", count: 64)] {
+        try require(!PoolProposal(name: invalid, layout: .mirror, drives: selection).matches(catalog),
+                    "reject invalid creation name \(invalid.debugDescription)")
+    }
+
+    let sameParent = Partition(uuid: second.uuid, device: "disk10s2", parent: first.parent, size: second.size)
+    let sameUUID = Partition(uuid: first.uuid, device: second.device, parent: second.parent, size: second.size)
+    for duplicate in [first, sameParent, sameUUID] {
+        let drives = [first, duplicate]
+        let ambiguous = Catalog(rows: [], pending: [:], options: drives)
+        try require(!PoolProposal(name: pool, layout: .mirror, drives: drives).matches(ambiguous),
+                    "a partition UUID or physical SSD may be selected only once")
+    }
+    let changed = [
+        Partition(uuid: first.uuid, device: "disk10s2", parent: first.parent, size: first.size),
+        Partition(uuid: first.uuid, device: "disk40s1", parent: "disk40", size: first.size),
+        Partition(uuid: first.uuid, device: first.device, parent: first.parent, size: first.size + 4096),
+        Partition(uuid: creationDrives[2].uuid, device: first.device, parent: first.parent, size: first.size),
+    ]
+    for current in changed {
+        try require(!proposal.matches(Catalog(rows: [], pending: [:], options: [current, second])),
+                    "do not reuse a selection after its device, size or partition identity changes")
+    }
+
+    func row(_ name: String, record: PoolRecord? = nil, mismatch: Bool = false,
+             unregistered: Bool = false) -> Row {
+        Row(pool: name, record: record, mount: nil, missing: [], mismatch: mismatch,
+            activity: nil, unregistered: unregistered)
+    }
+    let taken = PoolRecord(pool: "Existing", members: [first.uuid, members[1]], sizes: [size, size],
+                           guid: guid, layout: .mirror)
+    let free = PoolRecord(pool: taken.pool, members: Array(members.prefix(2)), sizes: taken.sizes,
+                          guid: guid, layout: .mirror)
+    let pending = Pending(original: free, target: taken, slot: 0)
+    let ineligible: [(String, Catalog)] = [
+        ("a detached drive", Catalog(rows: [], pending: [:], options: [second])),
+        ("a registered member", Catalog(rows: [row(taken.pool, record: taken)], pending: [:], options: selection)),
+        ("a reserved replacement", Catalog(rows: [row(free.pool, record: free)], pending: [free.pool: pending], options: selection)),
+        ("a conflicting pool name", Catalog(rows: [row(pool.uppercased(), unregistered: true)], pending: [:], options: selection)),
+        ("a mismatched registration", Catalog(rows: [row(free.pool, record: free, mismatch: true)], pending: [:], options: selection)),
+        ("an unreadable registration", Catalog(rows: [row(free.pool)], pending: [:], options: selection)),
+    ]
+    for (reason, current) in ineligible {
+        try require(!proposal.matches(current), "creation must be blocked by \(reason)")
+    }
+    let unrelated = [row(free.pool, record: free), row("Other", unregistered: true)]
+    try require(proposal.matches(Catalog(rows: unrelated, pending: [:], options: selection)),
+                "unrelated registrations without conflicting assignments permit creation")
+}
+
+@MainActor
+private func testCreationSelection() throws {
+    let first = creationDrives[0], second = creationDrives[1]
+    let sameParent = Partition(uuid: members[0], device: "disk10s2", parent: first.parent, size: size)
+    let sameUUID = Partition(uuid: first.uuid, device: "disk20s1", parent: "disk20", size: size)
+    let options = Array((creationDrives + [sameParent, sameUUID]).reversed())
+    let model = CreationModel(initial: Catalog(rows: [], pending: [:], options: options))
+    model.name = pool
+    try require(model.available == 6 && model.choices.first == first && !model.ready,
+                "count physical SSDs and sort available disk paths")
+    for drive in [first, sameParent, sameUUID] { model.toggle(drive) }
+    try require(model.selected == [first] && !model.ready, "one SSD cannot create a pool or be selected twice")
+    model.toggle(second)
+    for (layout, _, minimum, _) in layouts {
+        model.level = layout
+        try require(model.ready == (minimum == 2), "layout changes recalculate eligibility for two SSDs")
+    }
+    for drive in Array(creationDrives.dropFirst(2)) { model.toggle(drive) }
+    try require(model.selected == Array(creationDrives.prefix(4)) && model.ready,
+                "exactly four selected SSDs support RAIDZ3")
+    model.toggle(second)
+    model.toggle(creationDrives[4])
+    try require(model.selected == [first] + Array(creationDrives.dropFirst(2)) && model.ready,
+                "deselect a drive and choose a different one while keeping selection order")
+    model.name = "invalid/name"
+    try require(!model.ready, "editing the pool name recomputes validation")
+
+    for options in [[], [first]] {
+        let limited = CreationModel(initial: Catalog(rows: [], pending: [:], options: options))
+        limited.name = pool
+        for drive in [first, second] { limited.toggle(drive) }
+        try require(limited.available == options.count && limited.selected == options && !limited.ready,
+                    "fewer than two available drives or choices outside the catalog cannot create a pool")
+    }
+}
+
+@MainActor
+private func awaitScan(_ model: CreationModel) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while model.working && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    try require(!model.working, "synthetic creation scan did not finish")
+}
+
+@MainActor
+private func testCreationScan() async throws {
+    let options = Array(creationDrives.prefix(2))
+    let initial = Catalog(rows: [], pending: [:], options: options)
+    func selectedModel(_ load: @escaping @Sendable () throws -> Catalog) -> CreationModel {
+        let model = CreationModel(initial: initial, load: load)
+        model.name = pool
+        model.level = .mirror
+        for drive in options { model.toggle(drive) }
+        return model
+    }
+
+    var reviews = [PoolProposal]()
+    let current = selectedModel { initial }
+    current.proceed = { reviews.append($0) }
+    current.scan(confirm: true)
+    try require(current.working && !current.ready, "confirmation suspends another review while the catalog is being checked")
+    current.toggle(options[0])
+    try require(current.selected == options, "drive selection stays disabled while review is scanning")
+    current.scan(confirm: true)
+    try await awaitScan(current)
+    try require(reviews == [current.proposal] && current.issue == nil,
+                "one successful scan forwards exactly the original proposal")
+
+    let edited = selectedModel { initial }
+    edited.proceed = { reviews.append($0) }
+    edited.scan(confirm: true)
+    edited.name = "renamed-pool"
+    try await awaitScan(edited)
+    try require(reviews.count == 1 && edited.issue != nil && edited.ready && edited.selected == options,
+                "a changed name requires review even when the new proposal remains eligible")
+    edited.scan(confirm: true)
+    try await awaitScan(edited)
+    try require(reviews.count == 2 && reviews.last == edited.proposal && edited.issue == nil,
+                "a second review accepts the newly confirmed name")
+
+    let first = options[0]
+    let moved = Partition(uuid: first.uuid, device: "disk30s1", parent: "disk30", size: first.size)
+    let latest = Catalog(rows: [], pending: [:], options: [moved, options[1]])
+    let changed = selectedModel { latest }
+    changed.proceed = { reviews.append($0) }
+    changed.scan(confirm: true)
+    try await awaitScan(changed)
+    try require(reviews.count == 2 && changed.issue != nil && !changed.ready &&
+                changed.selected == [options[1]] && changed.choices.contains(moved),
+                "a changed SSD path is offered as a fresh choice and never forwarded from an old review")
+    changed.toggle(moved)
+    changed.scan()
+    try await awaitScan(changed)
+    try require(reviews.count == 2 && changed.issue == nil && changed.ready,
+                "refresh clears the prior issue without confirming the new selection")
+
+    let scanCount = Mutex(0)
+    let interrupted = selectedModel {
+        scanCount.withLock { count in
+            count += 1
+            return count == 1 ? initial : latest
+        }
+    }
+    interrupted.proceed = { reviews.append($0) }
+    interrupted.scan(confirm: true)
+    interrupted.volumesChanged()
+    interrupted.volumesChanged()
+    try require(interrupted.choices.isEmpty && interrupted.selected.isEmpty && !interrupted.ready,
+                "volume changes immediately clear the visible drives and selection")
+    try await awaitScan(interrupted)
+    try require(scanCount.withLock { $0 } == 2 && reviews.count == 2 && interrupted.choices.contains(moved) &&
+                interrupted.selected.isEmpty && !interrupted.ready,
+                "discard the interrupted confirmation and use one refreshed scan for pending volume changes")
+
+    interrupted.volumesChanged()
+    try require(interrupted.working && interrupted.choices.isEmpty, "volume changes also invalidate an idle catalog")
+    try await awaitScan(interrupted)
+    try require(scanCount.withLock { $0 } == 3 && interrupted.choices.contains(moved),
+                "an idle catalog refreshes when a volume changes")
+
+    let failing = selectedModel { throw TestFailure(message: "synthetic inventory error") }
+    failing.proceed = { reviews.append($0) }
+    failing.scan(confirm: true)
+    try await awaitScan(failing)
+    try require(reviews.count == 2 && failing.issue != nil && failing.catalog == nil &&
+                failing.choices.isEmpty && failing.selected.isEmpty && !failing.ready,
+                "a failed refresh clears the stale catalog and disables confirmation")
 }
 
 private func plist(_ object: [String: Any]) throws -> Data {
@@ -53,18 +327,22 @@ private func plist(_ object: [String: Any]) throws -> Data {
 
 private func testInventory() throws {
     let ids = (1...13).map { String(format: "B0000000-0000-4000-8000-%012d", $0) }
+    let efiID = "B0000000-0000-4000-8000-000000000014"
     func partition(_ device: String, _ id: String, content: String = "ZFS",
                    bytes: Int64 = size, mount: String = "") -> [String: Any] {
-        ["DeviceIdentifier": device, "DiskUUID": id, "Content": content, "Size": bytes, "MountPoint": mount]
+        var result: [String: Any] = ["DeviceIdentifier": device, "DiskUUID": id, "Content": content, "Size": bytes]
+        if !mount.isEmpty { result["MountPoint"] = mount }
+        return result
     }
     func disk(_ device: String, _ parts: [[String: Any]], scheme: String = "GUID_partition_scheme") -> [String: Any] {
         ["DeviceIdentifier": device, "Content": scheme, "Partitions": parts]
     }
+    let candidate = disk("disk10", [
+        partition("disk10s1", efiID, content: "EFI"),
+        partition("disk10s2", ids[0].lowercased(), content: "apple_zfs"),
+    ])
     let listing = try plist(["AllDisksAndPartitions": [
-        disk("disk10", [
-            ["DeviceIdentifier": "disk10s1", "Content": "EFI"],
-            partition("disk10s2", ids[0].lowercased(), content: "apple_zfs"),
-        ]),
+        candidate,
         disk("disk11", [partition("disk11s1", ids[1])]),
         disk("disk12", [partition("disk12s1", ids[2])]),
         disk("disk13", [partition("disk13s1", ids[2].lowercased())]),
@@ -77,39 +355,66 @@ private func testInventory() throws {
         disk("disk20", [partition("disk20s1", ids[9]), partition("disk20s2", "bad UUID")]),
         disk("disk21", [partition("disk21s1", ids[10]), partition("disk21s1", ids[11])]),
         disk("disk22", [partition("disk22s1\n", ids[12])]),
+        disk("disk23", [partition("disk23s1", zeroMember)]),
     ]])
-    let physical: [String: Any] = [
-        "IORegistryEntryName": "TerraMas TDAS Media", "BusProtocol": "USB", "SolidState": true,
-        "Internal": false, "VirtualOrPhysical": "Physical", "Writable": true,
+    let available: [String: Any] = [
+        "Internal": false, "OSInternalMedia": false, "SystemImage": false, "WritableMedia": true, "MountPoint": "",
     ]
-    let verified = try plist(physical)
-    let failing = try plist(physical.merging(["SMARTStatus": "FAILING"]) { _, rhs in rhs })
-    let virtual = try plist(physical.merging(["VirtualOrPhysical": "Virtual"]) { _, rhs in rhs })
+    func whole(_ device: String) -> [String: Any] {
+        available.merging([
+            "DeviceIdentifier": device, "Content": "GUID_partition_scheme", "WholeDisk": true,
+            "BusProtocol": "USB", "VirtualOrPhysical": "Physical", "MediaName": "  Example drive  ",
+        ]) { _, rhs in rhs }
+    }
+    func slice(_ device: String, parent: String, id: String, content: String = "ZFS") -> [String: Any] {
+        available.merging([
+            "DeviceIdentifier": device, "ParentWholeDisk": parent, "DiskUUID": id,
+            "Content": content, "WholeDisk": false,
+        ]) { _, rhs in rhs }
+    }
+    let candidateInfo = [
+        "disk10": whole("disk10"),
+        "disk10s1": slice("disk10s1", parent: "disk10", id: efiID, content: "EFI"),
+        "disk10s2": slice("disk10s2", parent: "disk10", id: ids[0]),
+    ]
+    let info = candidateInfo.merging([
+        "disk11": whole("disk11").merging(["SMARTStatus": "FAILING"]) { _, rhs in rhs },
+        "disk12": whole("disk12"),
+        "disk12s1": slice("disk12s1", parent: "disk12", id: ids[2]),
+        "disk13": whole("disk13"),
+        "disk13s1": slice("disk13s1", parent: "disk13", id: ids[2]),
+        "disk19": whole("disk19").merging(["VirtualOrPhysical": "Virtual"]) { _, rhs in rhs },
+    ]) { _, rhs in rhs }
+    func closedMedia(_ device: String) -> Inventory.Media? {
+        guard let id = info[device]?["DiskUUID"] as? String else { return nil }
+        return Inventory.Media(device: device, uuid: id, isOpen: false)
+    }
 
-    var parents: [String] = []
-    let inventory = try Inventory.read(listing, choose: true) { device in
-        parents.append(device)
-        if device == "disk11" { return failing }
-        if device == "disk19" { return virtual }
-        return verified
+    var lookups: [String] = []
+    let inventory = try Inventory.read(listing, choose: true, media: closedMedia) { device in
+        lookups.append(device)
+        guard let data = info[device] else { throw PoolFailure(device) }
+        return try plist(data)
     }
     try require(inventory.choices == [Partition(uuid: ids[0], device: "disk10s2", parent: "disk10", size: size)],
                 "replacement candidates must be compatible, unique, unmounted physical disks")
+    try require(inventory.choices.first?.mediaName == "Example drive", "trim the optional media name for display")
     try require(inventory.available(excluding: [ids[0]]).isEmpty, "exclude a registered member")
     try require(inventory.duplicates == [ids[2]], "duplicated UUIDs should be normalized and flagged")
     try require(inventory.failing == [ids[1]], "failing SMART should be recognized")
     try require(inventory.sizes[ids[3]] == size, "mounted partitions still count as present")
     try require(inventory.sizes[ids[4]] == 0, "an incompatible partition is present with invalid size")
     try require(inventory.sizes[ids[5]] == nil, "non-GPT partitions are ignored")
-    try require(Set(parents) == ["disk10", "disk11", "disk12", "disk13", "disk19"],
-                "device details should be requested only for eligible parents")
+    try require(inventory.sizes[zeroMember] == nil, "ignore partitions with a zero member UUID")
+    try require(Set(lookups) == ["disk10", "disk10s1", "disk10s2", "disk11", "disk12", "disk12s1", "disk13", "disk13s1", "disk19"],
+                "look up the parent and each slice of a candidate before offering it")
 
-    parents.removeAll()
-    let presence = try Inventory.read(listing, choose: false) { device in
-        parents.append(device)
-        return verified
+    lookups.removeAll()
+    let presence = try Inventory.read(listing, choose: false, media: { _ in nil }) { device in
+        lookups.append(device)
+        throw PoolFailure(device)
     }
-    try require(parents.isEmpty && presence.choices.isEmpty && presence.sizes == inventory.sizes,
+    try require(lookups.isEmpty && presence.choices.isEmpty && presence.sizes == inventory.sizes,
                 "presence scan should preserve member sizes without offering candidates")
     try require(presence.duplicates == [ids[2]], "presence scan should still flag duplicate UUIDs")
 
@@ -133,8 +438,78 @@ private func testInventory() throws {
     let unmatched = presence.members(of: ambiguous)
     try require(unmatched.devices.isEmpty && unmatched.suspect == Set(ambiguous.members) && unmatched.missing.isEmpty,
                 "duplicate or malformed BSD identifiers and changed member sizes cannot supply assignments")
-    try require((try? Inventory.read(Data(), choose: false, details: { _ in verified })) == nil,
+    try require((try? Inventory.read(Data(), choose: false, media: { _ in nil }, details: { _ in Data() })) == nil,
                 "malformed inventory should fail to decode")
+
+    let single = try plist(["AllDisksAndPartitions": [candidate]])
+    func choices(_ device: String, _ changes: [String: Any?]) throws -> [Partition] {
+        try Inventory.read(single, choose: true, media: closedMedia) { path in
+            guard var details = candidateInfo[path] else { throw PoolFailure(path) }
+            if path == device {
+                for (key, value) in changes { details[key] = value }
+            }
+            return try plist(details)
+        }.choices
+    }
+    for bus in ["USB", "Thunderbolt", "PCI-Express", "SATA", "Serial ATA", "FireWire", "SAS",
+                "USB 4", "Thunderbolt 3", "Thunderbolt 4"] {
+        let accepted = try choices("disk10", ["BusProtocol": bus, "SolidState": false, "SMARTStatus": "Not Supported"])
+        try require(accepted.count == 1, "accept an external HDD on \(bus) without SMART support")
+    }
+    let alias = try choices("disk10", ["WritableMedia": nil, "Writable": true, "SMARTStatus": ""])
+    try require(alias.count == 1, "accept the writable alias and an empty SMART status")
+    let invalidParentFields: [[String: Any?]] = [
+        ["BusProtocol": "Disk Image"], ["BusProtocol": nil], ["Internal": true], ["Internal": nil], ["Internal": 0],
+        ["VirtualOrPhysical": nil], ["WritableMedia": false], ["WritableMedia": nil], ["Writable": false],
+        ["SystemImage": true], ["OSInternalMedia": true], ["SMARTStatus": "Failed"],
+        ["DeviceIdentifier": "disk99"], ["WholeDisk": false], ["Content": "FDisk_partition_scheme"],
+    ]
+    for fields in invalidParentFields {
+        let rejected = try choices("disk10", fields)
+        try require(rejected.isEmpty, "reject an unverifiable or unavailable parent: \(fields)")
+    }
+    for device in ["disk10", "disk10s1", "disk10s2"] {
+        for fields: [String: Any?] in [["Mounted": true], ["MountPoint": "/Volumes/mounted"], ["MountPoint": nil]] {
+            let rejected = try choices(device, fields)
+            try require(rejected.isEmpty, "an unmounted state must be verified for \(device): \(fields)")
+        }
+        let failedLookup = try Inventory.read(single, choose: true, media: closedMedia) { path in
+            guard path != device, let details = candidateInfo[path] else { throw PoolFailure(path) }
+            return try plist(details)
+        }
+        try require(failedLookup.choices.isEmpty, "cannot offer a drive when the lookup for \(device) fails")
+    }
+    for device in ["disk10s1", "disk10s2"] {
+        for fields: [String: Any?] in [["WholeDisk": true], ["DeviceIdentifier": "disk99s1"],
+                                       ["ParentWholeDisk": "disk99"], ["DiskUUID": ids[2]],
+                                       ["Content": "Apple_APFS"], ["WritableMedia": false]] {
+            let rejected = try choices(device, fields)
+            try require(rejected.isEmpty, "reject a slice with mismatched or unavailable metadata: \(device) \(fields)")
+        }
+        let valid = closedMedia(device)
+        let invalidMedia: [Inventory.Media?] = [
+            nil,
+            Inventory.Media(device: device, uuid: valid?.uuid, isOpen: true),
+            Inventory.Media(device: device, uuid: valid?.uuid, isOpen: nil),
+            Inventory.Media(device: device, uuid: ids[2], isOpen: false),
+            Inventory.Media(device: "disk99s1", uuid: valid?.uuid, isOpen: false),
+        ]
+        for state in invalidMedia {
+            let rejected = try Inventory.read(single, choose: true, media: { path in
+                path == device ? state : closedMedia(path)
+            }, details: { path in
+                guard let details = candidateInfo[path] else { throw PoolFailure(path) }
+                return try plist(details)
+            })
+            try require(rejected.choices.isEmpty, "reject \(device) when IORegistry cannot confirm it is closed")
+        }
+    }
+    let untrustedName = try choices("disk10", ["MediaName": "Example\u{202E} drive"])
+    try require(untrustedName.count == 1 && untrustedName.first?.mediaName == nil, "drop a media name with control characters")
+    let invalidName = try choices("disk10", ["MediaName": 123])
+    try require(invalidName.count == 1 && invalidName.first?.mediaName == nil, "ignore malformed display metadata")
+    let longName = try choices("disk10", ["MediaName": String(repeating: "a", count: 100)])
+    try require(longName.first?.mediaName?.count == 80, "limit the displayed media name")
 }
 
 private func testVolumeUsage() throws {
@@ -204,8 +579,8 @@ private func testRows(_ record: PoolRecord) throws {
                 "one missing member is a degraded pool")
     let activeRebuild = Activity(guid: guid, operation: "replace", pid: getpid(), timestamp: time, state: "running")
     let rebuilding = row(missing: [members[0]], record: record, activity: activeRebuild)
-    try require(rebuilding.status == word("SSD wird wiederaufgebaut", "Rebuilding SSD",
-                                          "Reconstruction du SSD", "Reconstruyendo SSD"),
+    try require(rebuilding.status == word("Laufwerk wird wiederaufgebaut", "Rebuilding drive",
+                                          "Reconstruction du disque", "Reconstruyendo unidad"),
                 "an active rebuild takes precedence over the missing-member label")
     try require(rebuilding.warning, "a missing member still warns during a rebuild")
     try require(row(mount, missing: members, record: record).warning,
@@ -245,6 +620,65 @@ private func testRows(_ record: PoolRecord) throws {
     let matching = "FSKIT_HEALTH \(pool) \(guid) UNKNOWN\nFSKIT_HEALTH \(pool) \(guid) ONLINE\n"
     try require(Activity.parseHealth(matching + foreign, record: record) == "ONLINE",
                 "read the latest health correctly attributed to the pool")
+}
+
+private func testRenameOffer(_ record: PoolRecord) throws {
+    let time = Date(timeIntervalSince1970: 1_000_000)
+    let exported = time.addingTimeInterval(1)
+    let label = FinderLabel(name: "new-menu-test", pool: pool, change: UUID())
+    let offer = RenameOffer(record: record, label: label, timestamp: time)
+    let decoded = try JSONDecoder().decode(RenameOffer.self, from: JSONEncoder().encode(offer))
+    try require(decoded.record == record && decoded.label.pool == pool && decoded.label.name == label.name &&
+                decoded.label.change == label.change && decoded.timestamp == time,
+                "persist the Finder suggestion and the full registered pool identity")
+
+    func activity(_ operation: String = "mount", _ state: String = "done",
+                  guid: String = guid, at timestamp: Date = exported) -> Activity {
+        Activity(guid: guid, operation: operation, pid: getpid(), timestamp: timestamp, state: state)
+    }
+    func row(_ activity: Activity?, mounted: Mounted? = nil, missing: [String] = [],
+             mismatch: Bool = false, registration: PoolRecord? = record) -> Row {
+        Row(pool: pool, record: registration, mount: mounted, missing: missing, mismatch: mismatch,
+            activity: activity, unregistered: false)
+    }
+
+    let ready = row(activity())
+    try require(decoded.matches(ready, now: exported), "offer the Finder rename after a clean export")
+    let request = ["rename", decoded.record.pool, decoded.label.name, decoded.record.guid]
+    try require(try Request.command(request) == ["zpool", "rename", pool, label.name, "--confirm-rename", guid],
+                "confirm the Finder suggestion for the exported pool's original GUID")
+    try require(decoded.matches(ready, now: time.addingTimeInterval(600)), "accept an offer at its lifetime limit")
+    try require(!decoded.matches(ready, now: time.addingTimeInterval(601)), "reject an expired offer")
+    try require(!decoded.matches(ready, now: time.addingTimeInterval(-1)), "reject a future-dated offer")
+
+    let mounted = Mounted(pool: pool, path: "/Volumes/menu-test", id: [42, 64], readOnly: false)
+    let differentPool = PoolRecord(pool: pool, members: record.members, sizes: record.sizes,
+                                   guid: "91", layout: record.layout)
+    let changedMembers = PoolRecord(pool: pool, members: [creationDrives[0].uuid] + record.members.dropFirst(),
+                                    sizes: record.sizes, guid: guid, layout: record.layout)
+    let rejected = [
+        ("a mounted pool", row(activity(), mounted: mounted)),
+        ("a missing member", row(activity(), missing: [members[0]])),
+        ("an entirely disconnected pool", row(activity(), missing: members)),
+        ("a member mismatch", row(activity(), mismatch: true)),
+        ("a missing registration", row(activity(), registration: nil)),
+        ("a reused pool name", row(activity(guid: differentPool.guid), registration: differentPool)),
+        ("changed members under the same GUID", row(activity(), registration: changedMembers)),
+        ("a missing completion", row(nil)),
+        ("a running export", row(activity("export", "running"))),
+        ("a failed mount session", row(activity("mount", "failed"))),
+        ("completion from a different operation", row(activity("scrub"))),
+        ("completion for a different GUID", row(activity(guid: differentPool.guid))),
+        ("completion from an older session", row(activity(at: time.addingTimeInterval(-1)))),
+    ]
+    for (reason, current) in rejected {
+        try require(!decoded.matches(current, now: exported), "reject a Finder rename offer with \(reason)")
+    }
+    for otherLabel in [FinderLabel(name: pool, pool: pool, change: label.change),
+                       FinderLabel(name: label.name, pool: "other-pool", change: label.change)] {
+        try require(!RenameOffer(record: record, label: otherLabel, timestamp: time).matches(ready, now: exported),
+                    "reject an unchanged Finder name or a label for another pool")
+    }
 }
 
 private func testHostAction() throws {
@@ -437,6 +871,7 @@ private func testRequests() throws {
     let ordered = [members[2], members[0], members[3], members[1]]
     let old = members[2]
     let replacement = "A0000000-0000-4000-8000-000000000005"
+    let renamed = "New_pool.1"
     let path = "/tmp/OpenZFS menu/O'Reilly & notes.json"
     let commands = [
         (["status", pool], ["zpool", "status", pool]),
@@ -444,6 +879,8 @@ private func testRequests() throws {
         (["snapshot", pool, "daily-1"], ["zfs", "snapshot", "\(pool)@daily-1"]),
         (["create", pool] + ordered, ["zpool", "create", pool] + ordered + ["--confirm-create"]),
         (["destroy", pool, guid], ["zpool", "destroy", pool, "--confirm-destroy-pool", guid]),
+        (["rename", pool, renamed, guid], ["zpool", "rename", pool, renamed, "--confirm-rename", guid]),
+        (["finish-rename", pool, renamed, guid], ["zpool", "rename", pool, renamed, "--finalize", guid]),
         (["replace", pool, old, replacement], ["zpool", "replace", pool, old, replacement, "--confirm-replace"]),
         (["plan", pool, old, replacement], ["zpool", "replace", pool, old, replacement]),
         (["finalize", pool, old, replacement], ["zpool", "replace", pool, old, replacement, "--finalize"]),
@@ -462,19 +899,40 @@ private func testRequests() throws {
         ["snapshot", pool], ["snapshot", pool, "first", "second"], ["snapshot", pool, "one" + metacharacters],
         ["create", pool] + ordered.dropLast(), ["create", pool] + ordered + [replacement],
         ["create", pool, old, old, members[0], members[1]],
+        ["create", pool] + ordered.dropLast() + [zeroMember],
         ["create", pool, old + metacharacters, members[0], members[1], members[3]],
         ["create", pool] + ordered + ["--confirm-create"],
+        ["create", pool, "stripe"] + ordered,
+        ["create", pool, "MIRROR", old, replacement],
+        ["create", pool, "mirror\n", old, replacement],
+        ["create", pool, "mirror", old, old],
+        ["create", pool, "mirror", old.lowercased(), replacement],
+        ["create", pool, "mirror", old, zeroMember],
+        ["create", pool, "mirror", old, "."],
+        ["create", pool, "mirror", old, "-"],
+        ["create", pool, "mirror", old, replacement, "--confirm-create"],
+        ["create", pool, "mirror", "/dev/rdisk12s1", "/dev/rdisk13s1"],
+        ["create", pool + metacharacters, "mirror", old, replacement],
         ["destroy", pool], ["destroy", pool, "--confirm-destroy-pool", guid],
         ["register-config", pool], ["register-config", pool, "relative.json"],
         ["register-config", pool, "/tmp/first\nsecond"], ["register-config", pool, path, "extra"],
     ]
-    invalid += ["bad-guid", "0", "-1", "+1", "01", "1.5", "18446744073709551616", "1" + metacharacters]
-        .map { ["destroy", pool, $0] }
+    let invalidGUIDs = ["", "bad-guid", "0", "-1", "+1", "01", " 1", "1.5",
+                        "18446744073709551616", "1" + metacharacters]
+    invalid += invalidGUIDs.map { ["destroy", pool, $0] }
+    for operation in ["rename", "finish-rename"] {
+        invalid += [[operation, pool], [operation, pool, renamed], [operation, pool, renamed, guid, "--finalize"],
+                    [operation, "bad/name", renamed, guid]]
+        invalid += ["", "9pool", "bad/name", "raidz", "Finder name", "pool\n", pool, pool.uppercased(),
+                    String(repeating: "a", count: 64), renamed + metacharacters].map { [operation, pool, $0, guid] }
+        invalid += invalidGUIDs.map { [operation, pool, renamed, $0] }
+    }
     for operation in ["replace", "plan", "finalize"] {
         invalid += [
             [operation, pool, old], [operation, pool, old, replacement, "--confirm-replace"],
             [operation, pool, old, old], [operation, pool, old + metacharacters, replacement],
             [operation, pool, old, replacement + metacharacters],
+            [operation, pool, zeroMember, replacement], [operation, pool, old, zeroMember],
         ]
     }
     for request in invalid {
@@ -508,16 +966,22 @@ private func foregroundChild() throws {
 
 @main
 struct MenuTests {
-    static func main() throws {
+    @MainActor
+    static func main() async throws {
         switch Array(CommandLine.arguments.dropFirst()) {
         case ["--test-foreground"]: return try testForeground()
         case ["--foreground-child"]: return try foregroundChild()
         default: break
         }
         let record = try testRecord()
+        try testLayouts()
+        try testProposal()
+        try testCreationSelection()
+        try await testCreationScan()
         try testInventory()
         try testVolumeUsage()
         try testRows(record)
+        try testRenameOffer(record)
         try testHostAction()
         try testBootJobs(record)
         try testBootEligibility(record)

@@ -12,7 +12,7 @@ y abre entonces la app «OpenZFS FSKit» instalada.
 
 Trasladar y montar un pool existente
 
-1. Completa la exportación del pool en el Mac de origen y conecta los cuatro SSD al Mac
+1. Completa la exportación del pool en el Mac de origen y conecta todas sus unidades al Mac
    de destino. Si macOS te pide inicializarlos, elige «Ignorar».
 2. Copia tu archivo privado pool.json al Mac de destino. En el Mac de origen se encuentra
    en ~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json, donde POOL es el nombre
@@ -27,7 +27,7 @@ autoriza la acción como administrador local y mantén abierta la ventana hasta 
 confirme que la operación ha terminado correctamente.
 
 Cierra los archivos abiertos y expulsa el volumen en el Finder o con «Expulsar…» en el menú
-del pool. Espera a que termine la exportación antes de desconectar la carcasa. Expulsa
+del pool. Espera a que termine la exportación antes de desconectar las unidades. Expulsa
 cualquier otro volumen ZFS activo antes de montar el pool.
 
 Conectar al iniciar
@@ -38,29 +38,47 @@ y elige «Conectar al iniciar…» en el menú del pool. Cada Mac admite un solo
 inicio automático. macOS puede pedir autorización de un administrador al configurarlo.
 
 Al arrancar, macOS monta el pool en segundo plano con tu cuenta de usuario cuando están
-listos sus cuatro SSD autorizados y la extensión del sistema de archivos. Si no puede
+listas todas sus unidades autorizadas y la extensión del sistema de archivos. Si no puede
 montarlo al arrancar, vuelve a intentarlo al iniciar sesión. La sesión en segundo plano
 funciona sin una ventana de Terminal abierta. Si FSKit sigue pendiente de autorización,
 activa la extensión en Ajustes del Sistema y elige «Montar…» en el menú del pool.
 
 La expulsión manual termina la sesión hasta que reinicies o vuelvas a elegir «Montar…».
 Después de expulsar el volumen, espera a que termine la exportación para elegir
-«Desactivar inicio automático…» en el menú del pool.
+«Desactivar inicio automático…» en el menú del pool. Desactiva el inicio automático
+antes de actualizar OpenZFS FSKit, sustituir una unidad o eliminar el pool.
 
-Mantenimiento y sustitución de un SSD
+Crear o cambiar el nombre de un pool
+
+Elige «Crear pool…» en el menú de OpenZFS y selecciona el nivel RAID del nuevo pool.
+MIRROR y RAIDZ1 admiten de 2 a 4 unidades, RAIDZ2 admite de 3 a 4 y RAIDZ3 requiere 4.
+Cada pool usa un solo vdev nativo de ZFS. Selecciona unidades libres con una partición
+GPT de tipo ZFS ya preparada. Las unidades ya asignadas a un pool no se pueden
+seleccionar. Las unidades y todas sus particiones deben estar desmontadas.
+OpenZFS FSKit no formatea unidades automáticamente.
+
+Al cambiar el nombre en Finder solo se modifica el nombre visible en este Mac. Después
+de expulsar el volumen y completar la exportación, el menú de OpenZFS ofrece cambiar
+también el nombre del pool ZFS. También puedes elegir «Renombrar pool…» en el menú del
+pool. Para cambiar el nombre del pool ZFS, el volumen debe estar expulsado, el pool
+debe haberse exportado y el inicio automático debe estar desactivado.
+
+Mantenimiento y sustitución de una unidad
 
 El punto rojo del icono indica que hace falta una revisión. Consulta «Detalles y discos…»
 en el menú del pool. Antes del mantenimiento, expulsa el volumen y espera la exportación.
 El menú permite comprobar el estado, ejecutar un scrub y crear instantáneas del conjunto
 de datos raíz.
 
-Ten a mano una copia de seguridad independiente y actualizada. Apaga la carcasa TerraMaster
-antes del cambio. Sustituye solo el SSD averiado y déjalo desconectado. El repuesto debe tener
-una partición GPT ZFS vacía igual de grande que la antigua o mayor. Elige «Reconstruir en un
-SSD de repuesto…» y selecciona la partición de repuesto. «Solo comprobar» realiza una lectura
-de los discos. Para iniciar la reconstrucción y el scrub posterior, elige «Reconstruir…» y
-confirma con el nombre del pool. Mantén la carcasa conectada, el Mac encendido y Terminal
-abierto hasta que se confirme que la operación ha terminado correctamente.
+Ten a mano una copia de seguridad independiente y actualizada. Si la unidad averiada
+está en una carcasa, apaga la carcasa antes del cambio. Sustituye solo la unidad
+averiada y deja la antigua desconectada. El repuesto debe tener una partición GPT
+vacía de tipo ZFS del mismo tamaño que la antigua o mayor. Elige
+«Reconstruir en una unidad de repuesto…» y selecciona la partición de repuesto.
+«Solo comprobar» lee las unidades. Para iniciar
+la reconstrucción y el scrub posterior, elige «Reconstruir…» y confirma con el nombre
+del pool. Mantén las unidades conectadas, el Mac encendido y Terminal abierto hasta
+que se confirme que la operación ha terminado correctamente.
 
 Si el menú sigue mostrando «Sustitución pendiente» tras una reconstrucción satisfactoria,
 elige «Finalizar sustitución…». Esta acción verifica el pool en modo de solo lectura y
@@ -69,33 +87,34 @@ reconstrucción no se reanuda automáticamente tras un corte de corriente o la i
 del proceso. Si la comprobación falla, deja los discos conectados y resuelve el problema
 antes de volver a escribir.
 
-«Crear pool RAIDZ1…» usa cuatro particiones GPT ZFS libres y preparadas. «Eliminar pool…»
-requiere cuatro miembros sanos y que el pool esté desmontado y exportado por completo. La
-eliminación borra todos los datos y las instantáneas del pool. Confirma con el nombre del pool.
+«Eliminar pool…» requiere que todos los miembros estén sanos, que el pool esté desmontado
+y exportado y que el inicio automático esté desactivado. La eliminación borra todos los
+datos y las instantáneas del pool. Confirma con el nombre del pool.
 
 Comandos opcionales en Terminal
 
 Si instalaste las herramientas de línea de comandos, estas rutas completas funcionan sin
-cambiar el PATH. Sustituye POOL y los UUID por tus propios valores.
+cambiar el PATH. Sustituye POOL y los UUID por tus propios valores. Los ejemplos de
+«register» y «create» usan un espejo de dos unidades.
 
     ~/.local/bin/zfs-fskit --help
     ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
-    ~/.local/bin/zfs-fskit register POOL UUID1 UUID2 UUID3 UUID4
+    ~/.local/bin/zfs-fskit register POOL mirror UUID1 UUID2
     ~/.local/bin/zfs-fskit mount-instructions POOL
 
-Si no tienes pool.json, usa «register» con los cuatro UUID de partición GPT en el orden de
-las ranuras. Para una sesión manual, ejecuta «~/.local/bin/zfs-fskit zpool status POOL»
+Si no tienes pool.json, usa «register» con el nivel RAID y todos los UUID de partición
+GPT en el orden de las ranuras. Para una sesión manual, ejecuta «~/.local/bin/zfs-fskit zpool status POOL»
 y el comando «serve» mostrado en la primera ventana de Terminal. Espera a que aparezca
 «Serving zfs://localhost/POOL» y ejecuta el comando de montaje mostrado en una segunda
 ventana como usuario normal. Para acceder en modo de solo lectura, usa «serve-ro» y añade
 «ro» al final del comando de montaje. Expulsa el volumen en el Finder, pulsa Ctrl-C en la
 primera ventana y espera a que se exporte. Escribe «echo $?» de inmediato y desconecta
-la carcasa solo si el código de salida es 0.
+las unidades solo si el código de salida es 0.
 
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
-    ~/.local/bin/zfs-fskit zpool create POOL UUID1 UUID2 UUID3 UUID4 --confirm-create
+    ~/.local/bin/zfs-fskit zpool create POOL mirror UUID1 UUID2 --confirm-create
     ~/.local/bin/zfs-fskit inspect POOL
     ~/.local/bin/zfs-fskit zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
 
@@ -105,9 +124,11 @@ inicia la reconstrucción y «--finalize» comprueba si ha terminado una sustitu
 
 Límites
 
-Esta versión experimental admite los pools RAIDZ1 de este proyecto con SSD compatibles
-en la carcasa TerraMaster admitida. La reconstrucción admite un único miembro ausente.
-RAIDZ1 no sustituye a las copias de seguridad. Si el pool está montado, «zpool status»
+Esta versión experimental admite unidades físicas externas de cualquier marca,
+tanto discos duros (HDD) como SSD. Las conexiones admitidas son USB, PCIe externo como Thunderbolt,
+SATA, SAS y FireWire. macOS debe detectar cada miembro del pool como una unidad física
+independiente. La reconstrucción admite un único miembro ausente.
+Mantén una copia de seguridad independiente. Si el pool está montado, «zpool status»
 muestra el punto de montaje sin comprobar su estado. Consulta los comandos admitidos en la ayuda.
 
 Versión de desarrollo (Development)

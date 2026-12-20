@@ -160,7 +160,7 @@ extension BootPlan {
         let scan = try Catalog.scan()
         guard let row = scan.rows.first(where: { $0.record == record }), !row.mismatch,
               scan.pending[record.pool] == nil, !row.warning || row.activity?.state == "failed",
-              row.missing.isEmpty, row.devices.count == 4, row.activity?.active != true else {
+              row.missing.isEmpty, row.devices.count == record.members.count, row.activity?.active != true else {
             throw PoolFailure(word("Laufwerke prüfen", "Check drives", "Vérifier les disques", "Revisar discos"))
         }
         let jobs = try jobs(menu: executable, user: user, home: home)
