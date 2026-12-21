@@ -8,6 +8,8 @@
 #import "DirectoryRemainder.h"
 #include <errno.h>
 #include <limits.h>
+#include <os/log.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -18,6 +20,12 @@
 @property (nonatomic) uint64_t object;
 @property (nonatomic) uint64_t parent;
 @property (nonatomic) FSDirectoryVerifier verifier;
+/* Set once on issue. The gate never retains the volume. */
+@property (nonatomic, strong) NSObject *attributeGate;
+@property (nonatomic) NSUInteger waitingReaders;
+@property (nonatomic) BOOL retiring;
+@property (nonatomic, strong) NSData *finalAttributes;
+@property (nonatomic) int finalAttributeError;
 @end
 
 @implementation ZFSItem
@@ -122,6 +130,8 @@ struct lookup_attributes {
 	BOOL _readOnly;
 	BOOL _finished;
 	dispatch_group_t _activeIO;
+	NSObject *_attributeGate;
+	atomic_uint_fast64_t _localStale, _remoteStale, _queuedAttributes;
 	NSObject *_ioLocks[64];
 	ZFSDirectoryRemainder _directoryRemainder;
 	uint64_t _root;
@@ -150,6 +160,7 @@ struct lookup_attributes {
 	    volumeName:[FSFileName nameWithString:label ?: poolName]];
 	if (self) {
 		_activeIO = dispatch_group_create();
+		_attributeGate = [NSObject new];
 		for (unsigned i = 0; i < 64; i++)
 			_ioLocks[i] = [NSObject new];
 		_poolName = [poolName copy];
@@ -184,6 +195,7 @@ struct lookup_attributes {
 	ZFSItem *item = _items[@(object)];
 	if (item == nil) {
 		item = [[ZFSItem alloc] init];
+		item.attributeGate = _attributeGate;
 		item.object = object;
 		item.parent = parent;
 		item.verifier = ++_lastVerifier;
@@ -278,14 +290,53 @@ struct lookup_attributes {
 		[self invalidateMetadata];
 }
 
-- (int)reclaimObject:(NSNumber *)object
+- (int)reclaimObject:(NSNumber *)object retained:(bool *)retained
 {
-	if (_remote == NULL)
-		return (0);
-	int rc = zfs_fskit_remote_reclaim(_remote, object.unsignedLongLongValue);
-	if (rc == 0 || rc == ENOENT) {
+	*retained = false;
+	int rc = _remote == NULL ? 0 : zfs_fskit_remote_reclaim_status(_remote,
+	    object.unsignedLongLongValue, retained);
+	/* A long free can commit ranges before failing. Keep an item live
+	 * only if the service confirms no destructive operation began. */
+	if (!*retained) {
 		[_pendingReclaims removeObject:object];
-		return (0);
+		[_items removeObjectForKey:object];
+	}
+	return (rc == ENOENT ? 0 : rc);
+}
+
+/* The monitor is held and active I/O has drained. Only readers which entered
+ * before the gate closed can consume this item's final metadata. Never look
+ * up its object number again on their behalf after the handle is gone. */
+- (int)retireItem:(ZFSItem *)item knownAttributes:(const zfs_item_attrs_t *)known
+{
+	BOOL waiting;
+	@synchronized (_attributeGate) {
+		item.retiring = YES;
+		waiting = item.waitingReaders != 0;
+	}
+	NSData *final = nil;
+	int error = 0;
+	if (waiting) {
+		zfs_item_attrs_t raw = {0};
+		if (known != NULL)
+			raw = *known;
+		else
+			error = [self statObject:item.object into:&raw];
+		if (error == 0 && raw.obj_id != item.object)
+			error = EIO;
+		if (error == 0)
+			final = [NSData dataWithBytes:&raw length:sizeof (raw)];
+	}
+	NSNumber *object = @(item.object);
+	bool retained;
+	int rc = [self reclaimObject:object retained:&retained];
+	if (retained) {
+		@synchronized (_attributeGate) {
+			item.retiring = NO;
+		}
+	} else {
+		item.finalAttributes = rc == 0 ? final : nil;
+		item.finalAttributeError = rc == 0 ? error : rc;
 	}
 	return (rc);
 }
@@ -296,15 +347,35 @@ struct lookup_attributes {
 		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		if (_finished)
 			return (0);
+		int rc = _remote != NULL && !_readOnly ?
+		    zfs_fskit_remote_sync(_remote) : 0;
+		if (rc != 0 && !force)
+			return (rc);
 		[self invalidateMetadata];
 		if (_remote != NULL) {
-			int rc = 0;
+			BOOL attemptedDeletion = NO;
 			for (NSNumber *object in _pendingReclaims.allObjects) {
-				int reclaimError = [self reclaimObject:object];
+				zfs_item_attrs_t raw;
+				int reclaimError = zfs_fskit_remote_getattr(_remote,
+				    object.unsignedLongLongValue, &raw);
+				/* A linked item may still be in use through another name. */
+				if (reclaimError == 0 && raw.nlink != 0)
+					continue;
+				bool retained;
+				if (reclaimError == 0) {
+					attemptedDeletion = YES;
+					ZFSItem *item = _items[object];
+					reclaimError = item != nil ?
+					    [self retireItem:item knownAttributes:&raw] :
+					    [self reclaimObject:object retained:&retained];
+				} else if (reclaimError == ENOENT || reclaimError == ESTALE) {
+					reclaimError = [self reclaimObject:object retained:&retained];
+				}
 				if (rc == 0)
 					rc = reclaimError;
 			}
-			if (!_readOnly) {
+			/* A failed reclaim can still have committed the deletion. */
+			if (attemptedDeletion && !_readOnly) {
 				int syncError = zfs_fskit_remote_sync(_remote);
 				if (rc == 0)
 					rc = syncError;
@@ -445,7 +516,8 @@ struct lookup_attributes {
 	caps.supportsSparseFiles = YES;
 	caps.supports2TBFiles = YES;
 	caps.supports64BitObjectIDs = YES;
-	caps.supportsPersistentObjectIDs = YES;
+	/* A bare object number cannot reauthorize an item after reclaim. */
+	caps.supportsPersistentObjectIDs = NO;
 	caps.caseFormat = FSVolumeCaseFormatSensitive;
 	return (caps);
 }
@@ -474,6 +546,33 @@ struct lookup_attributes {
 
 #pragma mark - Attributes and lookup
 
+/* Register before waiting for the volume monitor. Never acquire the monitor,
+ * perform I/O or call FSKit while holding the gate. */
+- (BOOL)beginAttributeRead:(FSItem *)item
+{
+	if (![item isKindOfClass:[ZFSItem class]])
+		return (NO);
+	ZFSItem *zitem = (ZFSItem *)item;
+	if (zitem.attributeGate != _attributeGate)
+		return (NO);
+	@synchronized (_attributeGate) {
+		if (zitem.retiring)
+			return (NO);
+		zitem.waitingReaders++;
+		return (YES);
+	}
+}
+
+/* Bound diagnostic traffic even during a large copy. No paths or IDs. */
+static void
+record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
+{
+	uint64_t n = atomic_fetch_add_explicit(counter, 1, memory_order_relaxed) + 1;
+	if ((n & (n - 1)) == 0)
+		os_log(OS_LOG_DEFAULT, "FSKit getattr %{public}s count=%{public}llu",
+		    event, (unsigned long long)n);
+}
+
 - (void)getAttributes:(FSItemGetAttributesRequest *)request
                ofItem:(FSItem *)item
          replyHandler:(void (^)(FSItemAttributes *, NSError *))reply
@@ -484,19 +583,38 @@ struct lookup_attributes {
 	FSItemAttributes *attrs = nil;
 	int rc = ESTALE;
 	BOOL fetch = NO;
+	BOOL admitted = [self beginAttributeRead:item];
 	@synchronized (self) {
 		remote = _remote;
+		if (admitted) {
+			ZFSItem *reader = (ZFSItem *)item;
+			BOOL last;
+			@synchronized (_attributeGate) {
+				reader.waitingReaders--;
+				last = reader.waitingReaders == 0;
+			}
+			if (reader.retiring && !_finished &&
+			    (remote == NULL || !zfs_fskit_remote_failed(remote))) {
+				rc = reader.finalAttributeError;
+				if (rc == 0 && reader.finalAttributes.length == sizeof (raw)) {
+					[reader.finalAttributes getBytes:&raw length:sizeof (raw)];
+					attrs = [self attributesFor:&raw parent:reader.parent];
+					record_attribute_event(&_queuedAttributes, "before reclaim");
+				} else if (rc == 0) {
+					rc = ESTALE;
+				}
+			}
+			if (last && reader.retiring)
+				reader.finalAttributes = nil;
+		}
 		if (remote == NULL)
 			dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		ZFSItem *zitem = [self liveItem:item];
-		if (remote == NULL) {
-			if (zitem != nil)
-				rc = [self statObject:zitem.object into:&raw];
-			reply(rc == 0 ? [self attributesFor:&raw parent:zitem.parent] : nil,
-			    posix_error(rc));
-			return;
-		}
-		if (zitem != nil) {
+		if (zitem != nil && remote == NULL) {
+			rc = [self statObject:zitem.object into:&raw];
+			if (rc == 0)
+				attrs = [self attributesFor:&raw parent:zitem.parent];
+		} else if (zitem != nil) {
 			object = zitem.object;
 			parent = zitem.parent;
 			NSNumber *key = @(object);
@@ -521,12 +639,18 @@ struct lookup_attributes {
 		@try {
 			@synchronized (_ioLocks[object % 64]) {
 				rc = zfs_fskit_remote_getattr(remote, object, &raw);
+				if (rc == 0)
+					attrs = [self attributesFor:&raw parent:parent];
 			}
-			if (rc == 0)
-				attrs = [self attributesFor:&raw parent:parent];
 		} @finally {
 			dispatch_group_leave(_activeIO);
 		}
+	}
+	if (rc == ESTALE) {
+		if (fetch)
+			record_attribute_event(&_remoteStale, "remote ESTALE");
+		else
+			record_attribute_event(&_localStale, "local ESTALE");
 	}
 	reply(attrs, posix_error(rc));
 }
@@ -654,6 +778,17 @@ struct lookup_attributes {
 	}
 }
 
+/* Called under the same monitor as lookup. The framework may defer reclaim. */
+- (void)attemptReclaim:(FSItem *)item block:(void (^)(void))block
+{
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+	if (@available(macOS 27.0, *))
+		(void) [item tryReclaimWithBlock:block];
+	else
+#endif
+		block();
+}
+
 - (void)reclaimItem:(FSItem *)item replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
@@ -666,16 +801,9 @@ struct lookup_attributes {
 		[self invalidateMetadata];
 		__block int rc = 0;
 		void (^reclaim)(void) = ^{
-			NSNumber *object = @(zitem.object);
-			rc = [self reclaimObject:object];
-			[self->_items removeObjectForKey:object];
+			rc = [self retireItem:zitem knownAttributes:NULL];
 		};
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
-		if (@available(macOS 27.0, *))
-			(void) [zitem tryReclaimWithBlock:reclaim];
-		else
-#endif
-			reclaim();
+		[self attemptReclaim:zitem block:reclaim];
 		reply(posix_error(rc));
 	}
 }

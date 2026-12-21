@@ -7,7 +7,7 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460009u
+#define FSR_VERSION 0x5a46000au
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (1024u * 1024u)
 /* Larger contiguous writes only. Other request limits remain unchanged. */
@@ -35,6 +35,8 @@ typedef struct fsr_request {
 
 typedef struct fsr_reply {
 	uint32_t version, error;
+	/* RECLAIM sets value[0] to 1 only on a preflight error which
+	 * leaves the same handle usable. A lost reply never permits reuse. */
 	uint64_t value[4];
 	zfs_item_attrs_t attr;
 	/* LOOKUP and RENAME also return the stored name here. */

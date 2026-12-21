@@ -6,9 +6,11 @@ int fskit_service_main(int, char **);
 #define main fskit_service_main
 #define zfs_fskit_write mock_write
 #define zfs_fskit_getattr mock_getattr
+#define zfs_fskit_reclaim mock_reclaim
 #define zfs_fskit_sync mock_sync
 #include "../../cmd/os/macos/zfsd/fskit_service.c"
 #undef zfs_fskit_sync
+#undef zfs_fskit_reclaim
 #undef zfs_fskit_getattr
 #undef zfs_fskit_write
 #undef main
@@ -19,13 +21,25 @@ int fskit_service_main(int, char **);
 } while (0)
 
 enum { OBJECT = 42, OFFSET = 17, TAIL = 19, PARTIAL = 7 };
-static unsigned sync_calls;
+static unsigned sync_calls, reclaim_calls;
+static int getattr_error = ESTALE;
+static int reclaim_error;
 
 int
 mock_getattr(const char *pool, uint64_t obj, zfs_item_attrs_t *attrs)
 {
 	CHECK(!strcmp(pool, "mock") && obj == OBJECT && attrs);
-	return (ESTALE);
+	if (!getattr_error)
+		*attrs = (zfs_item_attrs_t){ .obj_id = obj, .nlink = 0 };
+	return (getattr_error);
+}
+
+int
+mock_reclaim(const char *pool, uint64_t obj)
+{
+	CHECK(!strcmp(pool, "mock") && obj == OBJECT);
+	reclaim_calls++;
+	return (reclaim_error);
 }
 
 int
@@ -34,6 +48,36 @@ mock_sync(const char *pool)
 	CHECK(!strcmp(pool, "mock"));
 	sync_calls++;
 	return (EIO);
+}
+
+static void
+test_reclaim_handle(int terminal_error, bool attempt_deletion)
+{
+	avl_tree_t handles;
+	avl_create(&handles, compare_handles, sizeof (struct handle),
+	    offsetof(struct handle, node));
+	struct handle *entry = calloc(1, sizeof (*entry));
+	CHECK(entry != NULL);
+	entry->id = OBJECT;
+	entry->may_be_unlinked = true;
+	avl_add(&handles, entry);
+
+	fsr_request_t q = { .op = FSR_RECLAIM, .obj = OBJECT };
+	fsr_reply_t p = {0};
+	reclaim_calls = 0;
+	getattr_error = EIO;
+	CHECK(dispatch_request("mock", &handles, &q, &p, NULL) == EIO);
+	CHECK(p.value[0] == 1 && reclaim_calls == 0);
+	getattr_error = attempt_deletion ? 0 : terminal_error;
+	reclaim_error = terminal_error;
+	CHECK(dispatch_request("mock", &handles, &q, &p, NULL) == terminal_error);
+	CHECK(p.value[0] == 0 && reclaim_calls == (attempt_deletion ? 1u : 0u));
+	getattr_error = EIO;
+	q.op = FSR_GETATTR;
+	CHECK(dispatch_request("mock", &handles, &q, &p, NULL) == ESTALE);
+	getattr_error = ESTALE;
+	reclaim_error = 0;
+	avl_destroy(&handles);
 }
 
 static void
@@ -303,9 +347,17 @@ int
 main(void)
 {
 	test_pool_health();
+	test_reclaim_handle(ENOENT, false);
+	test_reclaim_handle(ESTALE, false);
+	test_reclaim_handle(EIO, true);
 	test_disconnect(true, false, 0);
 	test_disconnect(false, false, EIO);
 	test_disconnect(false, true, ESTALE);
+	getattr_error = 0;
+	reclaim_error = ENOSPC;
+	test_disconnect(false, true, ENOSPC);
+	getattr_error = ESTALE;
+	reclaim_error = 0;
 	alarm(15);
 	test_write_stream(COMPLETE);
 	test_write_stream(SHORT);

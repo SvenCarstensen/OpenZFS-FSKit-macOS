@@ -16,6 +16,8 @@
 static const uint64_t fixture_guid = 42;
 static const uint64_t root_object = 34, child_object = 35;
 static const uint64_t second_child_object = 36;
+/* The parallel metadata fixture also uses this 19-byte file. */
+static const char replaced_data[] = "previous file bytes";
 static unsigned probe_count, open_count, close_count, export_count, reclaim_count;
 static unsigned remote_read_count, remote_write_count, remote_sync_count;
 static atomic_uint remote_getattr_count;
@@ -51,6 +53,10 @@ struct zfs_fskit_remote {
 	bool disconnected;
 	bool unconfirmed_lookup;
 	bool second_lookup;
+	bool second_unlinked;
+	int child_reclaim_error;
+	int second_reclaim_error;
+	unsigned second_reclaim_count;
 	int truncate_error;
 	int rename_error;
 	uint64_t available_bytes;
@@ -137,10 +143,12 @@ zfs_fskit_remote_statfs(zfs_fskit_remote_t *remote, uint64_t *available,
 static int
 fixture_getattr(zfs_fskit_remote_t *remote, uint64_t object, zfs_item_attrs_t *attrs)
 {
-	if (remote->second_lookup && object == second_child_object) {
+	if (object == second_child_object) {
+		if (!remote->second_lookup && !remote->second_unlinked)
+			return (ESTALE);
 		*attrs = (zfs_item_attrs_t){ .obj_id = object,
 		    .parent_id = root_object, .mode = S_IFREG | 0600,
-		    .size = 19, .nlink = 1 };
+		    .size = sizeof (replaced_data) - 1, .nlink = remote->second_lookup };
 		return (0);
 	}
 	if (object == child_object && !remote->created)
@@ -259,12 +267,23 @@ int
 zfs_fskit_remote_read(zfs_fskit_remote_t *remote, uint64_t object, off_t offset,
     size_t length, void *buffer, size_t *actual)
 {
-	assert(object == child_object && remote->created && offset >= 0);
+	assert(offset >= 0);
 	remote_read_count++;
 	if (remote->disconnected)
 		return (ESTALE);
-	*actual = (uint64_t)offset < remote->size ? MIN(length, remote->size - offset) : 0;
-	memcpy(buffer, remote->data + (size_t)MIN((uint64_t)offset, remote->size), *actual);
+	const void *data = remote->data;
+	size_t size = remote->size;
+	if (object == second_child_object) {
+		if (!remote->second_lookup && !remote->second_unlinked)
+			return (ESTALE);
+		data = replaced_data;
+		size = sizeof (replaced_data) - 1;
+	} else {
+		assert(object == child_object && remote->created);
+	}
+	size_t start = MIN((uint64_t)offset, size);
+	*actual = MIN(length, size - start);
+	memcpy(buffer, (const char *)data + start, *actual);
 	return (0);
 }
 
@@ -319,10 +338,12 @@ zfs_fskit_remote_write(zfs_fskit_remote_t *remote, uint64_t object, off_t offset
 		atomic_fetch_add(&writes->completed_writes, 1);
 		return (slot == 0 ? ENOSPC : 0);
 	}
-	assert(object == child_object && remote->created && offset >= 0);
+	assert(offset >= 0);
 	remote_write_count++;
-	if (remote->disconnected)
+	if (remote->disconnected || (object == second_child_object &&
+	    !remote->second_lookup && !remote->second_unlinked))
 		return (ESTALE);
+	assert(object == child_object && remote->created);
 	if ((uint64_t)offset >= sizeof (remote->data))
 		return (ENOSPC);
 	*actual = MIN(length, sizeof (remote->data) - offset);
@@ -408,8 +429,10 @@ zfs_fskit_remote_rename(zfs_fskit_remote_t *remote, uint64_t from,
 	if (strcmp(remote->name, oldName) != 0)
 		return (ESTALE);
 	strlcpy(remote->name, newName, sizeof (remote->name));
-	if (replace)
+	if (replace) {
 		remote->second_lookup = false;
+		remote->second_unlinked = true;
+	}
 	return (remote->rename_error);
 }
 
@@ -429,17 +452,26 @@ zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *remote, uint64_t from,
 }
 
 int
-zfs_fskit_remote_reclaim(zfs_fskit_remote_t *remote, uint64_t object)
+zfs_fskit_remote_reclaim_status(zfs_fskit_remote_t *remote, uint64_t object,
+    bool *retained)
 {
+	*retained = false;
 	if (object == second_child_object) {
-		assert(remote->second_name != NULL && !remote->second_lookup);
+		remote->second_reclaim_count++;
+		if (!remote->second_unlinked)
+			return (ESTALE);
+		if (remote->second_reclaim_error != 0) {
+			*retained = true;
+			return (remote->second_reclaim_error);
+		}
+		remote->second_unlinked = false;
 		return (0);
 	}
 	assert(object == child_object);
 	reclaim_count++;
 	if (!remote->linked)
 		remote->created = false;
-	return (0);
+	return (remote->child_reclaim_error);
 }
 
 int
@@ -554,6 +586,32 @@ int zfs_fskit_read(const char *pool, uint64_t object, off_t offset, size_t lengt
 @property (nonatomic) NSData *data;
 @end
 @implementation FixtureNameData
+@end
+
+/* A direct callback test has no kernel vnode lookup receipt. */
+@interface ZFSVolume (ReclaimTestHooks)
+- (BOOL)beginAttributeRead:(FSItem *)item;
+@end
+
+@interface ReclaimFixtureVolume : ZFSVolume
+@property (nonatomic, strong) FSItem *pausedAttributeItem;
+@property (nonatomic, strong) dispatch_semaphore_t attributeReadEntered;
+@property (nonatomic, strong) dispatch_semaphore_t attributeReadRelease;
+@end
+@implementation ReclaimFixtureVolume
+- (void)attemptReclaim:(FSItem *)item block:(void (^)(void))block
+{
+	block();
+}
+- (BOOL)beginAttributeRead:(FSItem *)item
+{
+	BOOL began = [super beginAttributeRead:item];
+	if (began && _pausedAttributeItem == item) {
+		dispatch_semaphore_signal(_attributeReadEntered);
+		wait_for_event(_attributeReadRelease, "attribute read release after reclaim");
+	}
+	return (began);
+}
 @end
 
 @interface FixturePacker : NSObject
@@ -1111,6 +1169,195 @@ test_rename_over_equivalent_filename(FSTaskOptions *options, const char *query,
 }
 
 static void
+test_rename_over_reclaim(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	remote->second_lookup = true;
+	remote->second_name = "destination";
+	ReclaimFixtureVolume *volume = [[ReclaimFixtureVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSVolumeSupportedCapabilities *caps = volume.supportedVolumeCapabilities;
+	assert(caps.supports64BitObjectIDs && !caps.supportsPersistentObjectIDs);
+	FSItem *root = activate(volume, options);
+	FSFileName *temporaryName = [FSFileName nameWithString:@"copy-temporary"];
+	FSFileName *destinationName = [FSFileName nameWithCString:remote->second_name];
+	NSData *newData = [@"replacement bytes" dataUsingEncoding:NSUTF8StringEncoding];
+	NSData *oldData = [NSData dataWithBytes:replaced_data length:sizeof (replaced_data) - 1];
+	__block FSItem *temporary = nil, *displaced = nil;
+	[volume createItemNamed:temporaryName type:FSItemTypeFile inDirectory:root
+	    attributes:[FSItemSetAttributesRequest new]
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && used == temporaryName);
+		temporary = item;
+	}];
+	assert(temporary != nil);
+	[volume writeContents:newData toFile:temporary atOffset:0
+	    replyHandler:^(size_t actual, NSError *error) {
+		assert(error == nil && actual == newData.length);
+	}];
+	[volume lookupItemNamed:destinationName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && used == destinationName);
+		displaced = item;
+	}];
+	assert(displaced != nil && displaced != temporary);
+	[volume renameItem:temporary inDirectory:root named:temporaryName
+	    toNewName:destinationName inDirectory:root overItem:displaced
+	    replyHandler:^(FSFileName *used, NSError *error) {
+		assert(error == nil && used == destinationName);
+	}];
+	assert(remote->second_unlinked);
+
+	remote->second_reclaim_error = EIO;
+	[volume reclaimItem:displaced replyHandler:^(NSError *error) {
+		expect_error(error, EIO);
+	}];
+	assert(remote->second_reclaim_count == 1 && remote->second_unlinked);
+	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+	get.wantedAttributes = FSItemAttributeFileID | FSItemAttributeSize |
+	    FSItemAttributeLinkCount;
+	[volume getAttributes:get ofItem:displaced
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.fileID == second_child_object &&
+		    attrs.linkCount == 0 && attrs.size == oldData.length);
+	}];
+	void (^expectContents)(FSItem *, NSData *) = ^(FSItem *item, NSData *data) {
+		NSMutableData *read = [NSMutableData dataWithLength:data.length + 1];
+		[volume readFromFile:item offset:0 length:read.length
+		    intoBuffer:(FSMutableFileDataBuffer *)read
+		    replyHandler:^(size_t actual, NSError *error) {
+			assert(error == nil && actual == data.length &&
+			    memcmp(read.bytes, data.bytes, actual) == 0);
+		}];
+	};
+	expectContents(displaced, oldData);
+	expectContents(temporary, newData);
+
+	/* Register both attribute reads before reclaim can remove the item. */
+	volume.pausedAttributeItem = displaced;
+	volume.attributeReadEntered = dispatch_semaphore_create(0);
+	volume.attributeReadRelease = dispatch_semaphore_create(0);
+	dispatch_group_t requests = dispatch_group_create();
+	dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+	FSItemAttribute wanted = get.wantedAttributes;
+	__block FSItemAttributes *first = nil, *second = nil;
+	for (unsigned i = 0; i < 2; i++) {
+		dispatch_group_async(requests, queue, ^{
+			FSItemGetAttributesRequest *request = [FSItemGetAttributesRequest new];
+			request.wantedAttributes = wanted;
+			[volume getAttributes:request ofItem:displaced
+			    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+				assert(error == nil);
+				if (i == 0)
+					first = attrs;
+				else
+					second = attrs;
+			}];
+		});
+	}
+	wait_for_event(volume.attributeReadEntered, "first attribute read before reclaim");
+	wait_for_event(volume.attributeReadEntered, "second attribute read before reclaim");
+	volume.pausedAttributeItem = nil;
+	remote->second_reclaim_error = 0;
+	[volume reclaimItem:displaced replyHandler:^(NSError *error) { assert(error == nil); }];
+	assert(remote->second_reclaim_count == 2 && !remote->second_unlinked);
+	remote->second_name = "reused";
+	remote->second_lookup = true;
+	FSFileName *reusedName = [FSFileName nameWithCString:remote->second_name];
+	__block FSItem *reused = nil;
+	[volume lookupItemNamed:reusedName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && used == reusedName);
+		reused = item;
+	}];
+	assert(reused != nil && reused != displaced && reused != temporary);
+
+	void (^expectStaleAttributes)(FSItem *) = ^(FSItem *item) {
+		unsigned before = remote_getattr_count;
+		__block BOOL replied = NO;
+		[volume getAttributes:[FSItemGetAttributesRequest new] ofItem:item
+		    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+			assert(attrs == nil);
+			expect_error(error, ESTALE);
+			replied = YES;
+		}];
+		assert(replied && remote_getattr_count == before);
+	};
+	unsigned stats = remote_getattr_count;
+	expectStaleAttributes(displaced);
+	dispatch_semaphore_signal(volume.attributeReadRelease);
+	dispatch_semaphore_signal(volume.attributeReadRelease);
+	assert(dispatch_group_wait(requests,
+	    dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
+	assert(remote_getattr_count == stats);
+	assert(first != nil && second != nil && first != second);
+	assert(first.fileID == second_child_object && second.fileID == first.fileID &&
+	    first.linkCount == 0 && second.linkCount == first.linkCount &&
+	    first.size == oldData.length && second.size == first.size);
+
+	[volume reclaimItem:displaced replyHandler:^(NSError *error) { assert(error == nil); }];
+	assert(remote->second_reclaim_count == 2 && remote->second_lookup);
+	__block BOOL reusedAttributes = NO;
+	[volume getAttributes:get ofItem:reused
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.fileID == second_child_object &&
+		    attrs.linkCount == 1 && attrs.size == oldData.length);
+		reusedAttributes = YES;
+	}];
+	assert(reusedAttributes);
+	void (^expectStaleIO)(FSItem *) = ^(FSItem *item) {
+		unsigned reads = remote_read_count, writes = remote_write_count;
+		NSMutableData *read = [NSMutableData dataWithLength:oldData.length];
+		__block unsigned refused = 0;
+		[volume readFromFile:item offset:0 length:read.length
+		    intoBuffer:(FSMutableFileDataBuffer *)read
+		    replyHandler:^(size_t actual, NSError *error) {
+			assert(actual == 0);
+			expect_error(error, ESTALE);
+			refused++;
+		}];
+		[volume writeContents:oldData toFile:item atOffset:0
+		    replyHandler:^(size_t actual, NSError *error) {
+			assert(actual == 0);
+			expect_error(error, ESTALE);
+			refused++;
+		}];
+		assert(refused == 2 && remote_read_count == reads && remote_write_count == writes);
+	};
+	expectStaleIO(displaced);
+	[volume lookupItemNamed:destinationName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item == temporary && used == destinationName);
+	}];
+	[volume getAttributes:get ofItem:temporary
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.fileID == child_object &&
+		    attrs.linkCount == 1 && attrs.size == newData.length);
+	}];
+	expectContents(temporary, newData);
+
+	/* This error follows the loss of the handle, so the item cannot stay live. */
+	[volume removeItem:temporary named:destinationName fromDirectory:root
+	    replyHandler:^(NSError *error) { assert(error == nil); }];
+	assert(remote->created && !remote->linked);
+	remote->child_reclaim_error = EIO;
+	unsigned reclaims = reclaim_count;
+	__block BOOL reportedError = NO;
+	[volume reclaimItem:temporary replyHandler:^(NSError *error) {
+		expect_error(error, EIO);
+		reportedError = YES;
+	}];
+	assert(reportedError && reclaim_count == reclaims + 1 && !remote->created);
+	expectStaleAttributes(temporary);
+	expectStaleIO(temporary);
+	[volume reclaimItem:temporary replyHandler:^(NSError *error) { assert(error == nil); }];
+	assert(reclaim_count == reclaims + 1);
+	assert([volume finishWithForce:NO] == 0);
+	assert(reclaim_count == reclaims + 1);
+}
+
+static void
 test_filenames(FSTaskOptions *options)
 {
 	const char nfd[] = "20mmbox-c\u030cr\u030cs\u030cr\u030ce\u030ca\u0301.stl";
@@ -1460,6 +1707,7 @@ main(void)
 		assert(rmdir(dir) == 0);
 		test_links((FSTaskOptions *)options);
 		test_filenames((FSTaskOptions *)options);
+		test_rename_over_reclaim((FSTaskOptions *)options);
 		test_directory_remainder((FSTaskOptions *)options);
 		test_parallel_writes((FSTaskOptions *)options);
 		test_parallel_metadata((FSTaskOptions *)options);

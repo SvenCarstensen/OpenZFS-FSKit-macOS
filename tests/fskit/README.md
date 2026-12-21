@@ -37,6 +37,24 @@ The mock also checks single-use lookup attributes, confirmed negative
 lookups, partial failures and metadata invalidation. An eight-entry packer
 consumes 1,200 directory rows in 38 requests, plus a separate EOF probe.
 Extended attribute reads cover both sides of the old 512-byte threshold.
+
+The [frontend test](test_frontend.m) pauses two attribute requests before
+the volume lock, completes a concurrent reclaim and reuses the object ID.
+Each waiting request receives a separate copy of the old file's attributes.
+Later metadata, read and write requests using the old item must fail locally.
+The test forces the reclaim block because direct callbacks lack kernel
+lookup receipts.
+It also injects a failed release and a failed sync with a surviving hard
+link. The [service test](test_rpc_write_stream.c) checks handle retention
+after a preflight error and revocation once deletion starts. The
+[protocol test](test_rpc_errors.c) rejects malformed replies, truncated
+acknowledgments and mismatched object IDs. The [volume test](test_volume.m)
+checks both payloads and metadata across a rename over an existing file.
+These tests run without a Finder mount. To distinguish races from invalid
+requests on a subsequent mount, build 2429 logs counts at powers of two
+for queued attribute replies, local stale references and service rejections.
+These counters contain no paths or object numbers.
+
 Build 2427 tests Finder's composed/decomposed path sequence with `Geräte`
 and `20mmbox-čřšřěá.stl`. The [volume test](test_volume.m) uses the real
 callbacks, a private socket and a file-backed pool. It checks a negative

@@ -151,6 +151,31 @@ test_object_metadata_cache(ZFSVolume *volume, zfs_fskit_remote_t *remote,
 }
 
 static void
+test_failed_deactivation_preserves_hardlink(ZFSVolume *volume, FSItem *root,
+    FSItem *child, FSFileName *original)
+{
+	[volume removeItem:child named:original fromDirectory:root
+	    replyHandler:^(NSError *error) { assert(error == nil); }];
+	unsigned reclaims = reclaim_count, closed = close_count;
+	sync_error = EIO;
+	assert([volume finishWithForce:NO] == EIO);
+	sync_error = 0;
+
+	FSItemGetAttributesRequest *get = [[FSItemGetAttributesRequest alloc] init];
+	get.wantedAttributes = FSItemAttributeLinkCount;
+	unsigned stats = remote_getattr_count;
+	[volume getAttributes:get ofItem:child
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs != nil && attrs.linkCount == 1);
+	    }];
+	assert(remote_getattr_count == stats + 1);
+	assert(reclaim_count == reclaims && close_count == closed);
+	assert(lookup_metadata_item(volume, root, "alias", 0) == child);
+	assert([volume finishWithForce:NO] == 0);
+	assert(reclaim_count == reclaims && close_count == closed + 1);
+}
+
+static void
 expect_pending_metadata(dispatch_semaphore_t event)
 {
 	assert(dispatch_semaphore_wait(event,
@@ -274,5 +299,5 @@ test_parallel_metadata(FSTaskOptions *options)
 	    dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0);
 
 	remote->parallel_metadata = NULL;
-	assert([volume finishWithForce:NO] == 0);
+	test_failed_deactivation_preserves_hardlink(volume, root, child, file);
 }

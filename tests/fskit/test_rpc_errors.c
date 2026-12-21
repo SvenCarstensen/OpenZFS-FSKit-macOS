@@ -293,6 +293,54 @@ test_metadata_replies(void)
 }
 
 static void
+test_handle_replies(void)
+{
+	const struct {
+		int error;
+		uint64_t retained;
+		int expected;
+	} cases[] = {
+		{0, 0, 0}, {EIO, 1, EIO}, {EIO, 0, EIO},
+		{ENOENT, 0, ENOENT}, {ESTALE, 0, ESTALE},
+		{0, 1, EPROTO}, {EIO, 2, EPROTO},
+		{ENOENT, 1, EPROTO}, {ESTALE, 1, EPROTO},
+	};
+	for (size_t i = 0; i < sizeof (cases) / sizeof (cases[0]); i++) {
+		struct fixture f = fixture_open();
+		fsr_reply_t p = { .version = FSR_VERSION, .error = cases[i].error,
+		    .value = { cases[i].retained } };
+		CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
+		bool retained = true;
+		int err = zfs_fskit_remote_reclaim_status(f.remote, 42, &retained);
+		CHECK(err == cases[i].expected);
+		CHECK(retained == (err == EIO && cases[i].retained == 1));
+		CHECK(zfs_fskit_remote_failed(f.remote) == (err == EPROTO));
+		zfs_fskit_remote_close(f.remote);
+		CHECK(close(f.peer) == 0);
+	}
+
+	struct fixture f = fixture_open();
+	fsr_reply_t p = { .version = FSR_VERSION, .error = EIO, .value = {1} };
+	/* A retained flag in a truncated frame cannot authorize a retry. */
+	CHECK(fsr_send(f.peer, &p, sizeof (p) - 1) == 0);
+	CHECK(shutdown(f.peer, SHUT_WR) == 0);
+	bool retained = true;
+	CHECK(zfs_fskit_remote_reclaim_status(f.remote, 42, &retained) != 0);
+	CHECK(!retained && zfs_fskit_remote_failed(f.remote));
+	zfs_fskit_remote_close(f.remote);
+	CHECK(close(f.peer) == 0);
+
+	f = fixture_open();
+	p = (fsr_reply_t){ .version = FSR_VERSION, .attr = { .obj_id = 43 } };
+	CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
+	zfs_item_attrs_t attr = {0};
+	CHECK(zfs_fskit_remote_getattr(f.remote, 42, &attr) == EPROTO);
+	CHECK(!attr.obj_id && zfs_fskit_remote_failed(f.remote));
+	zfs_fskit_remote_close(f.remote);
+	CHECK(close(f.peer) == 0);
+}
+
+static void
 test_name_replies(void)
 {
 	CHECK(fsr_name_matches("Ger\u00e4te", "Gera\u0308te"));
@@ -347,6 +395,7 @@ main(void)
 	test_oversized_reply(true);
 	test_compact();
 	test_name_replies();
+	test_handle_replies();
 	test_metadata_replies();
 	alarm(0);
 	return (EXIT_SUCCESS);

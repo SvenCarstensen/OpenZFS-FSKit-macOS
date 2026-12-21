@@ -154,6 +154,108 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 }
 
 static void
+test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *payload)
+{
+	FSItem *(^create)(FSFileName *) = ^FSItem *(FSFileName *name) {
+		__block FSItem *created = nil;
+		[volume createItemNamed:name type:FSItemTypeFile inDirectory:root
+		    attributes:[FSItemSetAttributesRequest new]
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			CHECK(!error && [used.data isEqual:name.data]);
+			created = item;
+		}];
+		CHECK(created);
+		return (created);
+	};
+	FSItemAttributes *(^attributes)(FSItem *) = ^FSItemAttributes *(FSItem *item) {
+		FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+		get.wantedAttributes = FSItemAttributeFileID | FSItemAttributeSize |
+		    FSItemAttributeLinkCount | FSItemAttributeMode | FSItemAttributeModifyTime;
+		__block FSItemAttributes *result = nil;
+		[volume getAttributes:get ofItem:item
+		    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+			CHECK(!error);
+			result = attrs;
+		}];
+		CHECK(result);
+		return (result);
+	};
+	NSData *(^read)(FSItem *, NSUInteger) = ^NSData *(FSItem *item, NSUInteger size) {
+		NSMutableData *buffer = [NSMutableData dataWithLength:size + 1];
+		__block BOOL called = NO;
+		[volume readFromFile:item offset:0 length:buffer.length
+		    intoBuffer:(FSMutableFileDataBuffer *)buffer
+		    replyHandler:^(size_t actual, NSError *error) {
+			CHECK(!error && actual == size);
+			called = YES;
+		}];
+		CHECK(called);
+		buffer.length = size;
+		return (buffer);
+	};
+
+	FSFileName *destinationName = [FSFileName nameWithCString:"copy-destination"];
+	FSFileName *temporaryName = [FSFileName nameWithCString:"copy-temporary"];
+	FSItem *oldDestination = create(destinationName);
+	NSData *oldPayload = [@"previous destination" dataUsingEncoding:NSUTF8StringEncoding];
+	[volume writeContents:oldPayload toFile:oldDestination atOffset:0
+	    replyHandler:^(size_t actual, NSError *error) {
+		CHECK(!error && actual == oldPayload.length);
+	}];
+	FSItemAttributes *original = attributes(oldDestination);
+	CHECK(original.linkCount == 1 && original.size == oldPayload.length);
+	[volume lookupItemNamed:destinationName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		CHECK(!error && item == oldDestination && [used.data isEqual:destinationName.data]);
+	}];
+
+	FSItemAttributes *sourceAttrs = attributes(source);
+	CHECK(sourceAttrs.size == payload.length);
+	NSData *copied = read(source, payload.length);
+	CHECK([copied isEqualToData:payload]);
+	FSItem *temporary = create(temporaryName);
+	[volume writeContents:copied toFile:temporary atOffset:0
+	    replyHandler:^(size_t actual, NSError *error) {
+		CHECK(!error && actual == copied.length);
+	}];
+	FSItemSetAttributesRequest *set = [FSItemSetAttributesRequest new];
+	set.mode = sourceAttrs.mode;
+	set.modifyTime = sourceAttrs.modifyTime;
+	[volume setAttributes:set onItem:temporary
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		CHECK(!error && attrs);
+	}];
+	CHECK(set.consumedAttributes == (FSItemAttributeMode | FSItemAttributeModifyTime));
+	[volume renameItem:temporary inDirectory:root named:temporaryName
+	    toNewName:destinationName inDirectory:root overItem:oldDestination
+	    replyHandler:^(FSFileName *used, NSError *error) {
+		CHECK(!error && [used.data isEqual:destinationName.data]);
+	}];
+	[volume lookupItemNamed:temporaryName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		CHECK(!item && !used && error.code == ENOENT);
+	}];
+	[volume lookupItemNamed:destinationName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		CHECK(!error && item == temporary && [used.data isEqual:destinationName.data]);
+	}];
+	FSItemAttributes *displaced = attributes(oldDestination);
+	CHECK(displaced.fileID == original.fileID && displaced.linkCount == 0 &&
+	    displaced.mode == original.mode && displaced.size == oldPayload.length);
+	CHECK([read(oldDestination, oldPayload.length) isEqualToData:oldPayload]);
+	FSItemAttributes *replacement = attributes(temporary);
+	CHECK(replacement.fileID != original.fileID && replacement.linkCount == 1 &&
+	    replacement.mode == sourceAttrs.mode && replacement.size == payload.length &&
+	    replacement.modifyTime.tv_sec == sourceAttrs.modifyTime.tv_sec &&
+	    replacement.modifyTime.tv_nsec == sourceAttrs.modifyTime.tv_nsec);
+	CHECK([read(temporary, payload.length) isEqualToData:payload]);
+	[volume reclaimItem:oldDestination replyHandler:^(NSError *error) { CHECK(!error); }];
+	CHECK([read(temporary, payload.length) isEqualToData:payload]);
+	[volume removeItem:temporary named:destinationName fromDirectory:root
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
+}
+
+static void
 test_mount(BOOL readOnly)
 {
 	ZFSFileSystem *fs = [ZFSFileSystem new];
@@ -218,6 +320,7 @@ test_mount(BOOL readOnly)
 			CHECK(!e && n == payload.length && [payload isEqualToData:buf]);
 			called++;
 		}];
+		test_copy_rename_over(volume, root, file, payload);
 		[volume removeItem:file named:name fromDirectory:root
 		    replyHandler:^(NSError *e) {
 			CHECK(!e);

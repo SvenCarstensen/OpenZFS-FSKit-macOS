@@ -284,6 +284,14 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
+Build 2429 protects attribute requests that are already waiting when FSKit
+reclaims a file. For example, when a copy replaces an existing destination,
+these requests receive the original item's final metadata. New requests
+through the retired reference still fail with `ESTALE`. A failed release can
+be retried when the service confirms that it kept the handle intact. A
+failed initial sync during unmount preserves live handles. Upgrade the
+service, tools and extension together after a clean pool export.
+
 Build 2428 supports changes to ordinary POSIX permissions and access and
 modification times on eligible files and directories. Each metadata request
 updates the mode, its matching trivial ACL and the requested times together.

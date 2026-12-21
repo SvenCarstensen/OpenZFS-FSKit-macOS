@@ -71,6 +71,13 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	if (!err && !p->error && q->op == FSR_SET_METADATA &&
 	    !metadata_matches(q->obj, src, &p->attr))
 		err = EPROTO;
+	if (!err && !p->error && q->op == FSR_GETATTR &&
+	    p->attr.obj_id != q->obj)
+		err = EPROTO;
+	if (!err && q->op == FSR_RECLAIM && p->value[0] &&
+	    (p->value[0] != 1 || !p->error || p->error == ENOENT ||
+	    p->error == ESTALE))
+		err = EPROTO;
 	if (!err && q->op == FSR_READDIR_BATCH)
 		err = fsr_readdir_check_reply(q, p);
 	if (!err && !p->error && dst)
@@ -544,8 +551,19 @@ zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *r, uint64_t dir,
 int
 zfs_fskit_remote_reclaim(zfs_fskit_remote_t *r, uint64_t obj)
 {
+	bool retained;
+	return (zfs_fskit_remote_reclaim_status(r, obj, &retained));
+}
+
+int
+zfs_fskit_remote_reclaim_status(zfs_fskit_remote_t *r, uint64_t obj,
+    bool *retained)
+{
 	fsr_request_t q = { .op = FSR_RECLAIM, .obj = obj };
-	return (request(r, q, NULL, NULL, NULL));
+	fsr_reply_t p = {0};
+	int err = request(r, q, NULL, NULL, &p);
+	*retained = p.value[0] == 1 && !zfs_fskit_remote_failed(r);
+	return (err);
 }
 
 int

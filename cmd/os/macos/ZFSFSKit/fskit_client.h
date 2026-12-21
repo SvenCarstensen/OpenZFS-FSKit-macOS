@@ -65,6 +65,7 @@ int zfs_fskit_remote_rename(zfs_fskit_remote_t *, uint64_t, const char *,
 int zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t, uint64_t, const char *, uint64_t, bool, char *);
 int zfs_fskit_remote_reclaim(zfs_fskit_remote_t *, uint64_t);
+int zfs_fskit_remote_reclaim_status(zfs_fskit_remote_t *, uint64_t, bool *);
 int zfs_fskit_remote_sync(zfs_fskit_remote_t *);
 int zfs_fskit_remote_getxattr(zfs_fskit_remote_t *, uint64_t,
     const char *, void *_Nullable, size_t *);

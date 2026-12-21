@@ -21,6 +21,20 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Changes in build 2429
+
+When a file is replaced, FSKit can still have attribute requests in flight
+for the old file. The extension records the last attributes for waiting
+requests before releasing the handle. These replies never reopen an object
+by number. New requests using the retired item fail with `ESTALE`.
+
+Freeing an unlinked file can take multiple transactions. A failure may
+leave only part of its data. A failed reclaim keeps the item accessible
+only when the service explicitly confirms that deletion never started
+and it retained the handle. An incomplete reply revokes access. A later
+writable import processes any remaining entries in the ZFS unlinked set.
+The private protocol changed. Export cleanly before upgrading all components.
+
 ## Changes in build 2428
 
 | Area | Behavior and evidence |

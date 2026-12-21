@@ -95,10 +95,13 @@ remember(const char *pool, avl_tree_t *handles, uint64_t obj,
 }
 
 static int
-reclaim_handle(const char *pool, const struct handle *h)
+reclaim_handle(const char *pool, const struct handle *h, bool *retained)
 {
 	zfs_item_attrs_t attr;
 	int err = zfs_fskit_getattr(pool, h->id, &attr);
+	/* Reclaim can modify the object even if it later reports an error. */
+	if (retained != NULL)
+		*retained = err != 0 && err != ENOENT && err != ESTALE;
 	if (!err && !read_only && !attr.nlink)
 		err = zfs_fskit_reclaim(pool, h->id);
 	return (err);
@@ -290,8 +293,10 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		    p->dirent.name));
 	}
 	case FSR_RECLAIM: {
-		int err = h->may_be_unlinked ? reclaim_handle(pool, h) : 0;
-		if (!err) {
+		bool retained = false;
+		int err = h->may_be_unlinked ? reclaim_handle(pool, h, &retained) : 0;
+		*v = retained;
+		if (!retained) {
 			avl_remove(handles, h);
 			free(h);
 		}
@@ -597,7 +602,7 @@ disconnect_volume(int fd, const char *pool, avl_tree_t *handles)
 	 */
 	while ((h = avl_destroy_nodes(handles, &cookie)) != NULL) {
 		if (!read_only && h->may_be_unlinked) {
-			int rc = reclaim_handle(pool, h);
+			int rc = reclaim_handle(pool, h, NULL);
 			if (!err)
 				err = rc;
 		}
