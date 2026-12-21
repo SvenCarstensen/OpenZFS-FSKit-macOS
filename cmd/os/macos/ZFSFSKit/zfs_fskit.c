@@ -93,6 +93,9 @@ data_lock(uint64_t obj)
 }
 static spa_mode_t bridge_mode;
 
+/* libzpool tunable defined in module/zfs/zap.c. */
+extern int zap_shrink_enabled;
+
 /* ------------------------------------------------------------------ */
 /* Engine initialisation */
 /* ------------------------------------------------------------------ */
@@ -134,6 +137,13 @@ zfs_fskit_init_writable_engine(void)
 	if (bridge_mode == SPA_MODE_READ) {
 		error = EBUSY;
 	} else if (bridge_mode == 0) {
+		/*
+		 * fzap_remove() can fail during an optional leaf merge after
+		 * removing the key. An assigned DMU transaction cannot abort:
+		 * rename/unlink rollback would lose the source name. Keep empty
+		 * leaves reusable instead. Only affects this userspace engine.
+		 */
+		zap_shrink_enabled = B_FALSE;
 		bridge_mode = SPA_MODE_READ | SPA_MODE_WRITE;
 		kernel_init(bridge_mode);
 	}
@@ -1804,6 +1814,175 @@ trivial_acl(uint64_t mode, zfs_ace_hdr_t aces[TRIVIAL_ACE_COUNT])
 }
 
 static int
+check_trivial_acl(writable_dataset_t *ds, const mutation_item_t *item,
+    size_t *acl_size)
+{
+	if (!(item->flags & ZFS_ACL_TRIVIAL) || (item->flags &
+	    (ZFS_INHERIT_ACE | ZFS_ACL_PROTECTED | ZFS_ACL_DEFAULTED |
+	    ZFS_ACL_AUTO_INHERIT)))
+		return (ENOTSUP);
+
+	zfs_ace_hdr_t expected[TRIVIAL_ACE_COUNT], stored[TRIVIAL_ACE_COUNT];
+	uint64_t stored_count;
+	uint64_t expected_count = trivial_acl(item->mode, expected);
+	int count = 0;
+	sa_bulk_attr_t bulk[2];
+	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_DACL_COUNT], NULL,
+	    &stored_count, sizeof (stored_count));
+	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_DACL_ACES], NULL,
+	    stored, sizeof (stored));
+	int error = sa_bulk_lookup(item->hdl, bulk, count);
+	if (error != 0)
+		return (error == ENOENT ? ENOTSUP : error);
+	*acl_size = expected_count * sizeof (*expected);
+	if (bulk[0].sa_size != sizeof (stored_count) ||
+	    stored_count != expected_count || bulk[1].sa_size != *acl_size ||
+	    memcmp(expected, stored, *acl_size) != 0)
+		return (ENOTSUP);
+	return (0);
+}
+
+static int
+check_sa_growth(sa_handle_t *hdl, size_t old_size, size_t size)
+{
+	if (size > SA_ATTR_MAX_LEN)
+		return (EFBIG);
+	if (size <= old_size)
+		return (0);
+
+	/* Leave room for other SAs and layout headers before any rewrite. */
+	dmu_object_info_t info;
+	sa_object_info(hdl, &info);
+	size_t used = info.doi_bonus_size;
+	dmu_buf_t *spill;
+	int error = dmu_spill_hold_existing(sa_get_db(hdl), FTAG, &spill);
+	if (error == 0) {
+		used += spill->db_size;
+		dmu_buf_rele(spill, FTAG);
+	} else if (error != ENOENT) {
+		return (error);
+	}
+	size_t growth = NV_ALIGN(size) - NV_ALIGN(old_size);
+	return (used + growth + 16 <= SPA_OLD_MAXBLOCKSIZE ? 0 : EFBIG);
+}
+
+int
+zfs_fskit_set_metadata(const char *pool, uint64_t obj,
+    const zfs_fskit_metadata_t *change, zfs_item_attrs_t *attrs)
+{
+	uint32_t fields = change->fields;
+	if (fields == 0 || (fields & ~(ZFS_FSKIT_META_MODE |
+	    ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_MTIME)))
+		return (EINVAL);
+	bool set_mode = (fields & ZFS_FSKIT_META_MODE) != 0;
+	bool set_atime = (fields & ZFS_FSKIT_META_ATIME) != 0;
+	bool set_mtime = (fields & ZFS_FSKIT_META_MTIME) != 0;
+	if ((set_mode && (change->mode & ~0777U)) ||
+	    (set_atime && (change->atime.tv_nsec < 0 ||
+	    change->atime.tv_nsec >= NANOSEC)) ||
+	    (set_mtime && (change->mtime.tv_nsec < 0 ||
+	    change->mtime.tv_nsec >= NANOSEC)))
+		return (EINVAL);
+
+	writable_dataset_t *ds;
+	int error = begin_mutation(pool, &ds);
+	if (error != 0)
+		return (error);
+	mutation_item_t item = {0};
+	error = mutation_item_open(ds, obj, &item);
+	if (error != 0)
+		goto out;
+	if ((!S_ISREG(item.mode) && !S_ISDIR(item.mode)) ||
+	    SA_BONUSTYPE_FROM_DB(sa_get_db(item.hdl)) != DMU_OT_SA) {
+		error = ENOTSUP;
+		goto out;
+	}
+	uint64_t uid;
+	error = sa_lookup(item.hdl, ds->table[ZPL_UID], &uid, sizeof (uid));
+	if (error != 0)
+		goto out;
+	if (uid != geteuid() || (item.flags & (ZFS_IMMUTABLE |
+	    ZFS_APPENDONLY | ZFS_READONLY)) || (set_mode &&
+	    (item.mode & (S_ISUID | S_ISGID | S_ISVTX)))) {
+		error = EPERM;
+		goto out;
+	}
+
+	/* Read the full reply before changing anything, including all times. */
+	zfs_item_attrs_t result = {0};
+	size_t old_acl_size;
+	error = fill_attrs_from_sa(item.hdl, obj, ds->table, &result);
+	if (error == 0)
+		error = check_trivial_acl(ds, &item, &old_acl_size);
+	if (error != 0)
+		goto out;
+
+	sa_bulk_attr_t bulk[7];
+	int count = 0;
+	uint64_t mode, acl_count, flags, atime[2], mtime[2], ctime[2];
+	zfs_ace_hdr_t acl[TRIVIAL_ACE_COUNT];
+	bool acl_resize = false;
+	if (set_mode) {
+		mode = (item.mode & ~(uint64_t)0777) | change->mode;
+		acl_count = trivial_acl(mode, acl);
+		size_t acl_size = acl_count * sizeof (*acl);
+		error = check_sa_growth(item.hdl, old_acl_size, acl_size);
+		if (error != 0)
+			goto out;
+		acl_resize = acl_size != old_acl_size;
+		/* Do the only update that can change the SA layout first. */
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_DACL_ACES], NULL,
+		    acl, acl_size);
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_DACL_COUNT], NULL,
+		    &acl_count, sizeof (acl_count));
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_MODE], NULL,
+		    &mode, sizeof (mode));
+		flags = item.flags & ~ZFS_NO_EXECS_DENIED;
+		if ((mode & 0111) == 0111)
+			flags |= ZFS_NO_EXECS_DENIED;
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_FLAGS], NULL,
+		    &flags, sizeof (flags));
+		result.mode = (uint32_t)mode;
+	}
+	if (set_atime) {
+		atime[0] = (uint64_t)change->atime.tv_sec;
+		atime[1] = (uint64_t)change->atime.tv_nsec;
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_ATIME], NULL,
+		    atime, sizeof (atime));
+		result.atime = change->atime;
+	}
+	if (set_mtime) {
+		mtime[0] = (uint64_t)change->mtime.tv_sec;
+		mtime[1] = (uint64_t)change->mtime.tv_nsec;
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_MTIME], NULL,
+		    mtime, sizeof (mtime));
+		result.mtime = change->mtime;
+	}
+	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CTIME], NULL,
+	    ctime, sizeof (ctime));
+	dmu_tx_t *tx = dmu_tx_create(ds->os);
+	dmu_tx_hold_sa(tx, item.hdl, acl_resize);
+	error = dmu_tx_assign(tx, DMU_TX_WAIT);
+	if (error != 0) {
+		dmu_tx_abort(tx);
+		goto out;
+	}
+
+	mutation_time(ctime);
+	error = sa_bulk_update(item.hdl, bulk, count, tx);
+	error = commit_mutation(ds, tx, error);
+	if (error == 0) {
+		result.ctime.tv_sec = (time_t)ctime[0];
+		result.ctime.tv_nsec = (long)ctime[1];
+		*attrs = result;
+	}
+out:
+	mutation_item_close(&item);
+	pthread_rwlock_unlock(&bridge_lock);
+	return (error);
+}
+
+static int
 initialize_created_item(writable_dataset_t *ds, uint64_t obj,
     uint64_t parent, uint64_t mode, uint64_t uid, uint64_t gid,
     uint64_t flags, uint64_t projid, const char *target, size_t target_size,
@@ -2296,6 +2475,21 @@ out:
 	return (error);
 }
 
+/* A legacy xattr directory needs its own recursive cleanup. Until this
+ * engine supports it, do not unlink the last name and strand the object
+ * in the persistent unlinked set. Inline SA attributes are unaffected. */
+static int
+check_reclaim_supported(writable_dataset_t *ds, const mutation_item_t *item)
+{
+	uint64_t xattr;
+	int error = sa_lookup(item->hdl, ds->table[ZPL_XATTR], &xattr, 8);
+	if (error == ENOENT)
+		return (0);
+	if (error != 0)
+		return (error);
+	return (xattr == 0 ? 0 : ENOTSUP);
+}
+
 static int
 check_removal(writable_dataset_t *ds, const mutation_item_t *item,
     bool is_dir)
@@ -2317,6 +2511,8 @@ check_removal(writable_dataset_t *ds, const mutation_item_t *item,
 		if (item->links != 2 || item->size != 2)
 			return (EIO);
 	}
+	if (is_dir || item->links == 1)
+		return (check_reclaim_supported(ds, item));
 	return (0);
 }
 
@@ -2702,14 +2898,8 @@ reclaim_unlinked(writable_dataset_t *ds, uint64_t obj)
 	int error = mutation_item_open(ds, obj, &item);
 	if (error == 0 && item.links != 0)
 		error = EIO;
-	if (error == 0) {
-		uint64_t xattr;
-		int lookup = sa_lookup(item.hdl, ds->table[ZPL_XATTR], &xattr, 8);
-		if (lookup == 0 && xattr != 0)
-			error = ENOTSUP;
-		else if (lookup != 0 && lookup != ENOENT)
-			error = lookup;
-	}
+	if (error == 0)
+		error = check_reclaim_supported(ds, &item);
 	mutation_item_close(&item);
 	if (error != 0)
 		return (error);
@@ -3232,39 +3422,12 @@ zfs_fskit_listxattr(const char *pool, uint64_t obj, void *names, size_t *size)
 }
 
 static int
-xattr_check_growth(fskit_xattrs_t *attrs, size_t size)
-{
-	if (size > SA_ATTR_MAX_LEN)
-		return (EFBIG);
-	if (size <= attrs->packed_size)
-		return (0);
-
-	/*
-	 * Leave room for other SAs and layout headers. A layout rewrite can
-	 * dirty the bonus buffer before discovering an oversized spill block.
-	 */
-	dmu_object_info_t info;
-	sa_object_info(attrs->hdl, &info);
-	size_t used = info.doi_bonus_size;
-	dmu_buf_t *spill;
-	int error = dmu_spill_hold_existing(sa_get_db(attrs->hdl), FTAG, &spill);
-	if (error == 0) {
-		used += spill->db_size;
-		dmu_buf_rele(spill, FTAG);
-	} else if (error != ENOENT) {
-		return (error);
-	}
-	size_t growth = NV_ALIGN(size) - NV_ALIGN(attrs->packed_size);
-	return (used + growth + 16 <= SPA_OLD_MAXBLOCKSIZE ? 0 : EFBIG);
-}
-
-static int
 xattr_store(writable_dataset_t *ds, fskit_xattrs_t *attrs, bool remove)
 {
 	size_t size;
 	int error = nvlist_size(attrs->values, &size, NV_ENCODE_XDR);
 	if (error == 0)
-		error = xattr_check_growth(attrs, size);
+		error = check_sa_growth(attrs->hdl, attrs->packed_size, size);
 	if (error != 0)
 		return (error);
 	char *packed = malloc(size);
@@ -3374,9 +3537,13 @@ zfs_fskit_removexattr(const char *pool, uint64_t obj, const char *name)
 int
 zfs_fskit_sync(const char *pool)
 {
+	if (pool == NULL || pool[0] == '\0')
+		return (EINVAL);
 	pthread_rwlock_wrlock(&bridge_lock);
 	writable_dataset_t *ds = find_writable_dataset(pool);
-	int error = 0;
+	/* Read-only sessions handle sync at the RPC boundary. A writer must
+	 * never acknowledge a barrier without a live, writable dataset. */
+	int error = EROFS;
 	if (ds != NULL) {
 		error = verify_writable_pool(ds, ds->os->os_spa);
 		if (error == 0) {

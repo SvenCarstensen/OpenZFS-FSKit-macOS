@@ -40,6 +40,19 @@ typedef struct zfs_item_attrs {
 	uint64_t	parent_id;	/* ZPL parent, canonical for directories */
 } zfs_item_attrs_t;
 
+/* Deliberately separate from truncation and ownership changes. */
+#define	ZFS_FSKIT_META_MODE	(1u << 0)
+#define	ZFS_FSKIT_META_ATIME	(1u << 1)
+#define	ZFS_FSKIT_META_MTIME	(1u << 2)
+
+typedef struct zfs_fskit_metadata {
+	uint32_t fields, mode;
+	struct timespec atime, mtime;
+} zfs_fskit_metadata_t;
+
+int zfs_fskit_set_metadata(const char *_Nonnull pool, uint64_t obj,
+    const zfs_fskit_metadata_t *_Nonnull change, zfs_item_attrs_t *_Nonnull attrs);
+
 /* Includes space for the terminating NUL. */
 #define	ZFS_FSKIT_NAME_SIZE	256
 

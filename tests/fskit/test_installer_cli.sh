@@ -147,11 +147,16 @@ cat > "$TERRACLI_TEST_BROKER" <<'STUB'
 #!/bin/bash
 set -eu
 case "${1:-}" in
-  status|snapshot|scrub)
-    expected=6
-    if [[ "$1" == snapshot ]]; then expected=7; fi
+  status)
+    [[ "$#" == 6 ]]
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t\n' "$1" "$2" "$3" "$4" "$5" "$6" >> "$TERRACLI_TEST_LOG"
+    ;;
+  scrub-checked|snapshot-checked)
+    expected=7
+    if [[ "$1" == snapshot-checked ]]; then expected=8; fi
     [[ "$#" == "$expected" ]]
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}" >> "$TERRACLI_TEST_LOG"
+    (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
+    [[ "${!#}" == "${TERRACLI_TEST_WRITE_GUID:-$TERRACLI_TEST_GUID}" ]] || exit 77
     ;;
   plan-rebuild|--confirm-replace|--confirm-destroy|--confirm-destroy-pool|--confirm-rename)
     (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
@@ -357,7 +362,7 @@ match '67108864' "$config"
 match '134217728' "$config"
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Registration must be read-only'
 zfs-fskit mount-instructions testpool > "$out"
-match "'$TERRACLI_TEST_BROKER' 'serve' 'testpool' '$uuid1' '$uuid2' '$uuid3' '$uuid4'" "$out"
+match "'$TERRACLI_TEST_BROKER' 'serve-checked' 'testpool' '$uuid1' '$uuid2' '$uuid3' '$uuid4' '$TERRACLI_TEST_GUID'" "$out"
 match "'$app/Contents/MacOS/ZFSFSKitActivator' 'mount' 'zfs://localhost/testpool'" "$out"
 match 'Serving zfs://localhost/testpool' "$out"
 match 'Ctrl-C' "$out"
@@ -387,8 +392,14 @@ zpool scrub testpool > "$out"
 match 'Scrub für testpool abgeschlossen' "$out"
 zfs snapshot 'testpool@nightly 12:00' > "$out"
 match 'Snapshot testpool@nightly 12:00 erstellt' "$out"
-[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nscrub\nstatus\nsnapshot' ]] || fail 'Writes require a preceding status'
-match $'snapshot\ttestpool\t'"$uuid1"$'\t'"$uuid2"$'\t'"$uuid3"$'\t'"$uuid4"$'\tnightly 12:00' "$TERRACLI_TEST_LOG"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nscrub-checked\nstatus\nsnapshot-checked' ]] || fail 'Writes require a preceding status and a checked import'
+match "$(printf 'scrub-checked\ttestpool\t%s\t%s\t%s\t%s\t%s' "$uuid1" "$uuid2" "$uuid3" "$uuid4" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+match "$(printf 'snapshot-checked\ttestpool\t%s\t%s\t%s\t%s\tnightly 12:00\t%s' "$uuid1" "$uuid2" "$uuid3" "$uuid4" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_WRITE_GUID=3 rejected 77 zpool scrub testpool
+TERRACLI_TEST_WRITE_GUID=3 rejected 77 zfs snapshot testpool@nightly
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nscrub-checked\nstatus\nsnapshot-checked' ]] || fail 'A changed GUID must stop each write operation'
 
 : > "$TERRACLI_TEST_LOG"
 export TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/testpool","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2,"blockSize":4096,"blocks":200,"freeBlocks":60,"availableBlocks":50},{"source":"otherpool","type":"zfs","path":"/Volumes/Other","flags":0,"extendedFlags":2,"blockSize":4096,"blocks":18446744073709551615,"freeBlocks":60,"availableBlocks":50},{"source":"zfs://localhost/fakepool","type":"zfs","path":"/Volumes/Fake","flags":0,"extendedFlags":0},{"source":"zfs://localhost/rootpool","type":"zfs","path":"/","flags":16384,"extendedFlags":2}]'
@@ -713,7 +724,7 @@ PYTHON
     match "$pool guid=$TERRACLI_TEST_GUID $header" "$out"
     zfs-fskit mount-instructions "$pool" > "$out"
     mount_call=$(printf " '%s'" "${slots[@]}")
-    match "'$TERRACLI_TEST_BROKER' 'serve' '$pool'$mount_call" "$out"
+    match "'$TERRACLI_TEST_BROKER' 'serve-checked' '$pool'$mount_call '$TERRACLI_TEST_GUID'" "$out"
     zpool destroy "$pool" --confirm-destroy-pool "$TERRACLI_TEST_GUID" > "$out"
     match "$(printf '%s\tdestroy\t%s\t%s\t%s\t%s\t%s\t%s' --confirm-destroy-pool "$pool" "${slots[@]}" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
     missing "$base/$pool/pool.json"
@@ -777,8 +788,8 @@ match 'ONLINE ohne Gerätefehler' "$err"
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nstatus' ]] || fail 'Destroy must reject damaged mirror members'
 zpool scrub mirrorpair > "$out"
 zfs snapshot mirrorpair@nightly > "$out"
-match "$(printf 'scrub\tmirrorpair\t%s\t%s\t.\t.\t' "$first" "$second")" "$TERRACLI_TEST_LOG"
-match "$(printf 'snapshot\tmirrorpair\t%s\t%s\t.\t.\tnightly' "$first" "$second")" "$TERRACLI_TEST_LOG"
+match "$(printf 'scrub-checked\tmirrorpair\t%s\t%s\t.\t.\t%s' "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+match "$(printf 'snapshot-checked\tmirrorpair\t%s\t%s\t.\t.\tnightly\t%s' "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
 
 members=("$first" "$fifth")
 inventory 67108864 > "$TERRACLI_TEST_INVENTORY"

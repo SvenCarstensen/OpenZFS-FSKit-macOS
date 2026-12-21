@@ -255,6 +255,44 @@ test_oversized_reply(bool write)
 }
 
 static void
+test_metadata_replies(void)
+{
+	zfs_fskit_metadata_t change = {
+	    .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_MTIME |
+	    ZFS_FSKIT_META_ATIME, .mode = 0644,
+	    .mtime = { 101, 321 }, .atime = { 99, 123 } };
+	for (int trial = 0; trial < 6; trial++) {
+		struct fixture f = fixture_open();
+		zfs_item_attrs_t result = {0};
+		fsr_reply_t p = { .version = FSR_VERSION, .attr = {
+		    .obj_id = 42, .mode = S_IFREG | change.mode,
+		    .mtime = change.mtime, .atime = change.atime } };
+		switch (trial) {
+		case 1: p.error = EIO; break;
+		case 2: p.attr.obj_id++; break;
+		case 3: p.attr.mode |= S_ISUID; break;
+		case 4: p.attr.mtime.tv_nsec++; break;
+		case 5: p.attr.atime.tv_nsec++; break;
+		}
+		CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
+		int err = zfs_fskit_remote_set_metadata(f.remote, 42,
+		    &change, &result);
+		CHECK(err == (trial == 0 ? 0 : trial == 1 ? EIO : EPROTO));
+		CHECK(result.obj_id == (trial ? 0 : 42));
+		CHECK(zfs_fskit_remote_failed(f.remote) == (trial >= 2));
+		if (!trial) {
+			zfs_fskit_metadata_t received;
+			CHECK(receive_request(f.peer, FSR_SET_METADATA, 0,
+			    sizeof (change)).obj == 42);
+			CHECK(fsr_recv(f.peer, &received, sizeof (received)) == 0);
+			CHECK(!memcmp(&change, &received, sizeof (change)));
+		}
+		zfs_fskit_remote_close(f.remote);
+		CHECK(close(f.peer) == 0);
+	}
+}
+
+static void
 test_name_replies(void)
 {
 	CHECK(fsr_name_matches("Ger\u00e4te", "Gera\u0308te"));
@@ -309,6 +347,7 @@ main(void)
 	test_oversized_reply(true);
 	test_compact();
 	test_name_replies();
+	test_metadata_replies();
 	alarm(0);
 	return (EXIT_SUCCESS);
 }

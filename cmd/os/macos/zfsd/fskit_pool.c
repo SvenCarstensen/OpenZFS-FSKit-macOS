@@ -1069,7 +1069,7 @@ disk_slots(const char *const paths[FSKIT_POOL_VDEVS],
 static int
 open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], const char *layout, boolean_t read_only,
-    uint64_t expected_guid)
+    uint64_t expected_guid, boolean_t require_clean)
 {
 	nvlist_t *config = NULL, *props = NULL;
 	boolean_t create = layout != NULL;
@@ -1128,7 +1128,7 @@ open_disk_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		(void) strlcpy(pool_name, pool, sizeof (pool_name));
 		pool_read_only = B_TRUE;
 		error = check_disk_pool(pool);
-		if (error == 0 && expected_guid != 0)
+		if (error == 0 && require_clean)
 			error = check_disk_io_errors(pool, B_TRUE);
 		if (error == 0 && read_only)
 			goto out;
@@ -1188,7 +1188,7 @@ fskit_pool_open_disks(const char *pool,
 {
 	pthread_mutex_lock(&pool_lock);
 	int error = open_disk_pool(pool, paths, fds, create ? "raidz1" : NULL,
-	    read_only != 0, 0);
+	    read_only != 0, 0, B_FALSE);
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
@@ -1201,7 +1201,7 @@ fskit_pool_create_disks_layout(const char *pool,
 	if (layout == NULL)
 		return (EINVAL);
 	pthread_mutex_lock(&pool_lock);
-	int error = open_disk_pool(pool, paths, fds, layout, B_FALSE, 0);
+	int error = open_disk_pool(pool, paths, fds, layout, B_FALSE, 0, B_FALSE);
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
@@ -1221,13 +1221,13 @@ fskit_pool_disk_layout(void)
 int
 fskit_pool_open_disks_checked(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
-    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid)
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid, int require_clean)
 {
 	if (expected_guid == 0)
 		return (EINVAL);
 	pthread_mutex_lock(&pool_lock);
 	int error = open_disk_pool(pool, paths, fds, NULL, B_FALSE,
-	    expected_guid);
+	    expected_guid, require_clean != 0);
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
 }
@@ -2325,7 +2325,7 @@ fskit_pool_destroy_disks(const char *pool,
 	for (size_t i = 0; error == 0 && i < count; i++)
 		error = remember_disk(paths[i], fds[i], B_FALSE, B_TRUE);
 	if (error == 0)
-		error = read_disk_config(pool, count, NULL, B_FALSE, &config);
+		error = read_disk_config(pool, count, NULL, B_TRUE, &config);
 	if (error == 0 && disk_pool_guid != expected_guid)
 		error = EPERM;
 	if (error == 0)
@@ -2339,9 +2339,15 @@ fskit_pool_destroy_disks(const char *pool,
 	error = disk_maintenance_export(pool, error);
 
 	if (error == 0)
-		error = permit_disk_writes();
+		error = check_disk_descriptors(B_TRUE);
+	nvlist_free(config);
+	config = NULL;
 	if (error == 0)
+		error = read_disk_config_same_members(pool, B_TRUE, &config);
+	if (error == 0) {
+		set_disk_writes(B_TRUE);
 		error = disk_maintenance_import(pool, config, B_FALSE);
+	}
 	if (error == 0)
 		error = check_disk_pool(pool);
 	if (error == 0)

@@ -20,6 +20,22 @@ struct zfs_fskit_remote {
 	uint64_t sent, received;
 };
 
+/* A mismatched reply cannot confirm a change or supply cached attributes. */
+static bool
+metadata_matches(uint64_t obj, const zfs_fskit_metadata_t *change,
+    const zfs_item_attrs_t *attr)
+{
+	return (attr->obj_id == obj &&
+	    (!(change->fields & ZFS_FSKIT_META_MODE) ||
+	    (attr->mode & ALLPERMS) == change->mode) &&
+	    (!(change->fields & ZFS_FSKIT_META_MTIME) ||
+	    (attr->mtime.tv_sec == change->mtime.tv_sec &&
+	    attr->mtime.tv_nsec == change->mtime.tv_nsec)) &&
+	    (!(change->fields & ZFS_FSKIT_META_ATIME) ||
+	    (attr->atime.tv_sec == change->atime.tv_sec &&
+	    attr->atime.tv_nsec == change->atime.tv_nsec)));
+}
+
 /* A single authenticated stream, ordered in each direction. The caller
  * pins the mount until exchange returns. Never take send_lock to receive:
  * another writer may already be filling the socket with the next payload.
@@ -51,6 +67,9 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	if (!err && !p->error && (q->op == FSR_LOOKUP || q->op == FSR_RENAME) &&
 	    !fsr_name_matches(q->op == FSR_LOOKUP ? q->name : q->other,
 	    p->dirent.name))
+		err = EPROTO;
+	if (!err && !p->error && q->op == FSR_SET_METADATA &&
+	    !metadata_matches(q->obj, src, &p->attr))
 		err = EPROTO;
 	if (!err && q->op == FSR_READDIR_BATCH)
 		err = fsr_readdir_check_reply(q, p);
@@ -436,6 +455,26 @@ zfs_fskit_remote_truncate(zfs_fskit_remote_t *r, uint64_t obj, uint64_t size)
 {
 	fsr_request_t q = { .op = FSR_TRUNCATE, .obj = obj, .value = size };
 	return (request(r, q, NULL, NULL, NULL));
+}
+
+int
+zfs_fskit_remote_set_metadata(zfs_fskit_remote_t *r, uint64_t obj,
+    const zfs_fskit_metadata_t *change, zfs_item_attrs_t *attrs)
+{
+	fsr_request_t q = { .op = FSR_SET_METADATA, .obj = obj,
+	    .length = sizeof (*change) };
+	fsr_reply_t p;
+	zfs_fskit_metadata_t payload = { .fields = change->fields };
+	if (change->fields & ZFS_FSKIT_META_MODE)
+		payload.mode = change->mode;
+	if (change->fields & ZFS_FSKIT_META_ATIME)
+		payload.atime = change->atime;
+	if (change->fields & ZFS_FSKIT_META_MTIME)
+		payload.mtime = change->mtime;
+	int err = exchange(r, &q, &p, &payload, NULL);
+	if (!err)
+		*attrs = p.attr;
+	return (err);
 }
 
 int

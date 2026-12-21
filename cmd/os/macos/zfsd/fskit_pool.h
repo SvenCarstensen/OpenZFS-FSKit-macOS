@@ -43,10 +43,13 @@ int fskit_pool_create_disks_layout(const char *pool,
     const int fds[FSKIT_POOL_VDEVS], const char *layout);
 /* Returns the layout of the open disk pool, or NULL. */
 const char *fskit_pool_disk_layout(void);
-/* Require this GUID and all healthy members before importing read-write. */
+/*
+ * Require this GUID before read-write import. A clean import also checks
+ * device I/O counters and the pool's permanent error count.
+ */
 int fskit_pool_open_disks_checked(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
-    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid);
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid, int require_clean);
 /*
  * Check or rebuild an exported disk pool. The zero-based target indexes
  * the replacement in the supplied paths and fds. ZFS identifies the

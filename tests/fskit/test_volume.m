@@ -25,6 +25,10 @@ static void
 test_metadata(ZFSVolume *volume, FSItem *file) API_AVAILABLE(macos(26.0));
 
 static void
+test_file_attributes(ZFSVolume *volume, FSItem *file, uint64_t size)
+    API_AVAILABLE(macos(26.0));
+
+static void
 test_metadata(ZFSVolume *volume, FSItem *file)
 {
 	FSFileName *tag = [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"];
@@ -57,6 +61,43 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 		CHECK(!x && err.code == ENOATTR); called++;
 	}];
 	CHECK(called == 9);
+}
+
+static void
+test_file_attributes(ZFSVolume *volume, FSItem *file, uint64_t size)
+{
+	const FSItemAttribute changes = FSItemAttributeMode |
+	    FSItemAttributeAccessTime | FSItemAttributeModifyTime;
+	const struct timespec atime = { .tv_sec = 1700000000, .tv_nsec = 123456789 };
+	const struct timespec mtime = { .tv_sec = 1700000001, .tv_nsec = 987654321 };
+	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+	get.wantedAttributes = changes | FSItemAttributeSize;
+	__block unsigned called = 0;
+	[volume getAttributes:get ofItem:file
+	    replyHandler:^(FSItemAttributes *attrs, NSError *e) {
+		CHECK(!e && attrs && attrs.mode == 0600 && attrs.size == size);
+		called++;
+	}];
+
+	FSItemSetAttributesRequest *set = [FSItemSetAttributesRequest new];
+	set.mode = 0644;
+	set.accessTime = atime;
+	set.modifyTime = mtime;
+	[volume setAttributes:set onItem:file
+	    replyHandler:^(FSItemAttributes *attrs, NSError *e) {
+		CHECK(!e && attrs);
+		called++;
+	}];
+	[volume getAttributes:get ofItem:file
+	    replyHandler:^(FSItemAttributes *attrs, NSError *e) {
+		CHECK(!e && attrs && attrs.mode == 0644 && attrs.size == size);
+		CHECK(attrs.accessTime.tv_sec == atime.tv_sec &&
+		    attrs.accessTime.tv_nsec == atime.tv_nsec);
+		CHECK(attrs.modifyTime.tv_sec == mtime.tv_sec &&
+		    attrs.modifyTime.tv_nsec == mtime.tv_nsec);
+		called++;
+	}];
+	CHECK(called == 3 && set.consumedAttributes == changes);
 }
 
 /* Finder looks up a decomposed path after creating its parent in NFC. */
@@ -170,6 +211,7 @@ test_mount(BOOL readOnly)
 			CHECK(!e && n == payload.length);
 			called++;
 		}];
+		test_file_attributes(volume, file, payload.length);
 		NSMutableData *buf = [NSMutableData dataWithLength:payload.length];
 		[volume readFromFile:file offset:0 length:buf.length intoBuffer:(id)buf
 		    replyHandler:^(size_t n, NSError *e) {

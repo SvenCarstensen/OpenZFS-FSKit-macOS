@@ -242,6 +242,13 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		}
 		return (err);
 	}
+	case FSR_SET_METADATA: {
+		zfs_fskit_metadata_t change;
+		if (q->length != sizeof (change))
+			return (EINVAL);
+		memcpy(&change, data, sizeof (change));
+		return (zfs_fskit_set_metadata(pool, q->obj, &change, &p->attr));
+	}
 	case FSR_TRUNCATE:
 		if (q->value > INT64_MAX)
 			return (EFBIG);
@@ -497,7 +504,9 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	    (q.length && !stream && q.op != FSR_READ && q.op != FSR_WRITE &&
 	    q.op != FSR_SYMLINK && q.op != FSR_READLINK &&
 	    q.op != FSR_READDIR_BATCH && q.op != FSR_GETXATTR &&
-	    q.op != FSR_LISTXATTR && q.op != FSR_SETXATTR) ||
+	    q.op != FSR_LISTXATTR && q.op != FSR_SETXATTR &&
+	    q.op != FSR_SET_METADATA) ||
+	    (q.op == FSR_SET_METADATA && q.length != sizeof (zfs_fskit_metadata_t)) ||
 	    ((q.op == FSR_GETXATTR || q.op == FSR_LISTXATTR ||
 	    q.op == FSR_SETXATTR) && q.length > ZFS_FSKIT_XATTR_MAX) ||
 	    (q.op == FSR_READDIR_BATCH && (!q.length ||
@@ -514,7 +523,8 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 		io_drain(w);
 	struct io_job *job = io ? io_slot(w, q.obj) : &w->jobs[0];
 	void *data = job->data;
-	if ((q.op == FSR_WRITE || q.op == FSR_SYMLINK || q.op == FSR_SETXATTR) &&
+	if ((q.op == FSR_WRITE || q.op == FSR_SYMLINK || q.op == FSR_SETXATTR ||
+	    q.op == FSR_SET_METADATA) &&
 	    (err = fsr_recv(fd, data, q.length)))
 		return (err);
 	if (io) {
@@ -594,7 +604,9 @@ disconnect_volume(int fd, const char *pool, avl_tree_t *handles)
 		free(h);
 	}
 	avl_destroy(handles);
-	return (err || read_only ? err : zfs_fskit_sync(pool));
+	/* A failed reclaim must not skip the barrier for unrelated writes. */
+	int sync_error = read_only ? 0 : zfs_fskit_sync(pool);
+	return (err ? err : sync_error);
 }
 
 static const vdev_stat_t *
@@ -631,17 +643,38 @@ check_vdev_health(nvlist_t *node, bool *healthy)
 	return (0);
 }
 
+static int
+check_pool_health(nvlist_t *config, uint64_t guid, bool *healthy)
+{
+	uint64_t current, errors;
+	nvlist_t *root;
+	*healthy = false;
+	if (nvlist_lookup_uint64(config, ZPOOL_CONFIG_POOL_GUID, &current) ||
+	    current != guid || current == 0)
+		return (ESTALE);
+	/* A cache flush can suspend a pool with no leaf read/write errors. */
+	if (nvlist_exists(config, ZPOOL_CONFIG_SUSPENDED))
+		return (0);
+	int err = nvlist_lookup_uint64(config, ZPOOL_CONFIG_ERRCOUNT, &errors);
+	if (err || errors != 0)
+		return (err);
+	err = nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &root);
+	if (err)
+		return (err);
+	bool clean = true;
+	err = check_vdev_health(root, &clean);
+	*healthy = !err && clean;
+	return (err);
+}
+
 static void
 report_disk_health(const char *pool, uint64_t guid)
 {
-	nvlist_t *config = NULL, *root;
-	bool healthy = true;
+	nvlist_t *config = NULL;
+	bool healthy = false;
 	int err = fskit_pool_status(pool, &config);
 	if (!err)
-		err = nvlist_lookup_nvlist(config,
-		    ZPOOL_CONFIG_VDEV_TREE, &root);
-	if (!err)
-		err = check_vdev_health(root, &healthy);
+		err = check_pool_health(config, guid, &healthy);
 	nvlist_free(config);
 
 	char line[PIPE_BUF];
@@ -859,7 +892,7 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 		    create_layout);
 	} else if (expected_guid != 0) {
 		err = fskit_pool_open_disks_checked(pool, paths, disk_fds,
-		    expected_guid);
+		    expected_guid, strcmp(op, "serve") == 0);
 	} else if (disk_fds) {
 		err = fskit_pool_open_disks(pool, paths, disk_fds, 0, read_only);
 	} else if (!strcmp(op, "recover")) {
@@ -961,6 +994,9 @@ disk_request(int argc, char **argv)
 	const char *op = argv[2];
 	bool serve_readonly = strcmp(op, "serve-ro") == 0;
 	bool serve_checked = strcmp(op, "serve-checked") == 0;
+	bool scrub_checked = strcmp(op, "scrub-checked") == 0;
+	bool snapshot_checked = strcmp(op, "snapshot-checked") == 0;
+	bool checked = serve_checked || scrub_checked || snapshot_checked;
 	bool serving = strcmp(op, "serve") == 0 || serve_readonly || serve_checked;
 	const fskit_disk_create_t *create = fskit_disk_create_request(op, true);
 	bool snapshot = strcmp(op, "snapshot") == 0;
@@ -968,12 +1004,12 @@ disk_request(int argc, char **argv)
 	bool plan = strcmp(op, "plan-rebuild") == 0;
 	bool destroy = strcmp(op, "destroy-confirmed") == 0;
 	bool rename = strcmp(op, "rename-confirmed") == 0;
-	int extras = rebuild || plan ? 4 : rename ? 2 :
-	    snapshot || destroy || serve_checked;
+	int extras = rebuild || plan ? 4 : rename || snapshot_checked ? 2 :
+	    snapshot || destroy || checked;
 	int members = fskit_disk_member_count(argv + 4);
 	if (argc != 12 + extras || !members ||
 	    (create && members < create->minimum_members) ||
-	    (!serving && !create && !snapshot && !rebuild && !plan &&
+	    (!serving && !create && !snapshot && !checked && !rebuild && !plan &&
 	    !destroy && !rename && strcmp(op, "status") && strcmp(op, "scrub")) ||
 	    pool_namecheck(argv[3], NULL, NULL))
 		return (EINVAL);
@@ -990,8 +1026,9 @@ disk_request(int argc, char **argv)
 		absent = replacement.old_uuid;
 	}
 	uint64_t expected_guid = 0;
-	if (destroy || serve_checked) {
-		err = fskit_disk_parse_pool_guid(argv[3], argv[12], &expected_guid);
+	if (destroy || checked) {
+		err = fskit_disk_parse_pool_guid(argv[3], argv[12 + snapshot_checked],
+		    &expected_guid);
 		if (err)
 			return (err);
 	}
@@ -1078,8 +1115,15 @@ disk_request(int argc, char **argv)
 			    replacement.target, replacement.expected_guid,
 			    replacement.minimum_bytes);
 		} else {
+			const char *operation = op;
+			if (serving)
+				operation = "serve";
+			else if (scrub_checked)
+				operation = "scrub";
+			else if (snapshot_checked)
+				operation = "snapshot";
 			disk_fds = fds;
-			err = run(serving ? "serve" : op, argv[3], paths, argv + 12,
+			err = run(operation, argv[3], paths, argv + 12,
 			    0, expected_guid, create ? create->layout : NULL);
 			disk_fds = NULL;
 		}

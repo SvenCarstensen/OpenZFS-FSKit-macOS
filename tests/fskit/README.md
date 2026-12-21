@@ -7,6 +7,8 @@ signing identity.
 
 Run `./scripts/fskit-build.sh` and `make check-fskit` at the repository root.
 The second command creates fresh data under `.local-build/` on each run.
+See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
+tests establish and what still requires verification on separate hardware.
 
 For the large-copy regression, run `./tests/fskit/run.sh handles` after building.
 It creates a separate four-image RAIDZ1 pool and keeps 65,793 directory handles
@@ -43,7 +45,9 @@ then removing both entries. The [mutation test](test_mutations.c) also seeds
 two byte-distinct entries as they may occur on an imported dataset. It
 checks exact matches, rejects ambiguous aliases and exercises replacement.
 The optional [signed mount test](test_signed_mount.py) exercises the same
-name forms via POSIX directory descriptors after mount verification.
+name forms via POSIX directory descriptors after mount verification. It
+also verifies executable bits and modification time after reopening the
+test file and again after read-only remount.
 
 The build 2426 [metadata fixture](test_parallel_metadata.inc) tests local
 open/close during a blocked write, concurrent xattr reads, same-object
@@ -91,7 +95,7 @@ durability after a power loss.
 | [Import restrictions](test_pool.c) | Passed | Duplicate and nonempty images rejected on creation. A pool with the same name and geometry but the wrong marker was rejected on import and recovery |
 | [Filesystem](test_mutations.c) | Passed | Sparse writes, shrink and re-extension, cross-directory rename, hard links, a 1023-byte symbolic link, deferred deletion and reimport |
 | [Callback unit tests](test_frontend.m) | Passed | Read-only enforcement, invalid URLs, partial I/O, handle lifetime, injected sync failures, forced deactivation |
-| [Transport](test_remote.c) | Passed | Peer session, protocol bounds, stale handles, 524,307 bytes verified across replacement and subsequent recovery |
+| [Transport](test_remote.c) | Passed | Peer session, protocol compatibility, stale handles, executable bits, mtime and 2,097,171 bytes verified across replacement and subsequent recovery |
 | [Volume integration](test_volume.m) | Passed | Objective-C probe, load, activate, create, write, read, remove and unload against the running pool service |
 | [Fixed-size images](test_sized.py) | Passed | Allocation and rollback, unchanged digests across read-only import, service drain, replacement and recovery |
 | [File CLI](test_sized.py) | Passed | Multi-chunk transfer across restart, digest check, collision and invalid-path handling, read-only download |
@@ -102,11 +106,18 @@ durability after a power loss.
 | [Native disk broker and service](test_virtual_disks.py) | Passed on HDI | Read-only degraded import, replacement resilver, verification scrub, four-member reimport and explicit pool destruction |
 | [Menu units](test_menu.sh) | Passed | Synthetic inventory and health attribution, pool status, command arguments, confirmation flags and shell quoting |
 
-A separate restart check ended the foreground service abruptly after the
-client had synchronized and exited. A new process on a fresh socket imported
-the same images, verified the payload and completed a scrub. This covers one
-post-sync interruption. It does not establish power-loss safety, recovery
-during a resilver or durability of unsynchronized writes.
+The [fixed-size image tests](test_sized.py) disconnect a private test service
+abruptly after a successful synchronization. A relay keeps the upstream
+socket open until termination so a second sync on disconnect cannot mask a
+failure. Another test fills a small pool and requires an explicit `ENOSPC`.
+Both compare the original file's digest after a read-only reimport.
+
+An isolated upgrade check created a four-file pool with build 2427 and
+exported it. The 2428 service rejected a 2427 client during the handshake.
+With a matching client, the test changed the existing file from mode
+`0600` to `0755` and set a nanosecond mtime. A scrub and read-only reimport
+preserved the payload, FinderInfo, mode and requested timestamp. This check
+used a private service socket and did not mount a volume in Finder.
 
 ## Direct device tests
 

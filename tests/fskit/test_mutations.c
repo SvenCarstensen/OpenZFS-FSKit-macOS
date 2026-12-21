@@ -35,6 +35,8 @@
 
 #include "test_xattr_engine.h"
 
+extern int zap_shrink_enabled;
+
 static dmu_object_info_t
 file_object_info(const char *pool, uint64_t object)
 {
@@ -53,6 +55,242 @@ verify_entry(const char *pool, uint64_t parent, const char *name,
 	uint64_t actual;
 	CHECK(zfs_fskit_lookup(pool, parent, name, &actual), 0);
 	REQUIRE(actual == expected);
+}
+
+enum { LARGE_DIRECTORY_FILES = 384, LARGE_DIRECTORY_SURVIVORS = 4 };
+
+static void
+large_directory_name(char name[ZFS_FSKIT_NAME_SIZE], const char *prefix,
+    unsigned int index)
+{
+	/* Long keys force promotion to a Fat ZAP and fill several leaves. */
+	int length = snprintf(name, ZFS_FSKIT_NAME_SIZE, "%s-%0180u", prefix,
+	    index);
+	REQUIRE(length > 0 && (size_t)length < ZFS_FSKIT_NAME_SIZE);
+}
+
+static uint64_t
+mutate_large_directory(const char *pool, uint64_t root,
+    uint64_t files[LARGE_DIRECTORY_FILES])
+{
+	char from[ZFS_FSKIT_NAME_SIZE], to[ZFS_FSKIT_NAME_SIZE];
+	uint64_t dir;
+	uid_t uid = getuid();
+	gid_t gid = getgid();
+	CHECK(zfs_fskit_create(pool, root, "large-directory", S_IFDIR | 0700,
+	    uid, gid, &dir), 0);
+	for (unsigned int i = 0; i < LARGE_DIRECTORY_FILES; i++) {
+		large_directory_name(from, "original", i);
+		CHECK(zfs_fskit_create(pool, dir, from, S_IFREG | 0600, uid,
+		    gid, &files[i]), 0);
+		uint64_t payload[] = { i, files[i] };
+		size_t written;
+		CHECK(zfs_fskit_write(pool, files[i], 0, sizeof (payload),
+		    payload, &written), 0);
+		REQUIRE(written == sizeof (payload));
+	}
+	objset_t *os;
+	zap_stats_t stats;
+	CHECK(dmu_objset_hold(pool, FTAG, &os), 0);
+	CHECK(zap_get_stats(os, dir, &stats), 0);
+	dmu_objset_rele(os, FTAG);
+	REQUIRE(stats.zs_num_entries == LARGE_DIRECTORY_FILES &&
+	    stats.zs_num_leafs > 1);
+
+	for (unsigned int i = 0; i < LARGE_DIRECTORY_FILES; i++) {
+		large_directory_name(from, "original", i);
+		large_directory_name(to, "renamed", i);
+		CHECK(zfs_fskit_rename(pool, dir, from, files[i], dir, to, 0,
+		    false), 0);
+	}
+	for (unsigned int i = 0; i < LARGE_DIRECTORY_SURVIVORS; i++) {
+		unsigned int replaced = i + LARGE_DIRECTORY_SURVIVORS;
+		large_directory_name(from, "renamed", i);
+		large_directory_name(to, "renamed", replaced);
+		CHECK(zfs_fskit_rename(pool, dir, from, files[i], dir, to,
+		    files[replaced], true), 0);
+		CHECK(zfs_fskit_reclaim(pool, files[replaced]), 0);
+	}
+	for (unsigned int i = 2 * LARGE_DIRECTORY_SURVIVORS;
+	    i < LARGE_DIRECTORY_FILES; i++) {
+		large_directory_name(from, "renamed", i);
+		CHECK(zfs_fskit_unlink(pool, dir, from, files[i], false), 0);
+		CHECK(zfs_fskit_reclaim(pool, files[i]), 0);
+	}
+	return (dir);
+}
+
+static void
+verify_large_directory(const char *pool, uint64_t root, uint64_t dir,
+    const uint64_t files[LARGE_DIRECTORY_FILES])
+{
+	verify_entry(pool, root, "large-directory", dir);
+	zfs_item_attrs_t attrs;
+	CHECK(zfs_fskit_getattr(pool, dir, &attrs), 0);
+	REQUIRE(attrs.nlink == 2 && attrs.size == LARGE_DIRECTORY_SURVIVORS + 2);
+	for (unsigned int i = 0; i < LARGE_DIRECTORY_FILES; i++) {
+		char name[ZFS_FSKIT_NAME_SIZE];
+		uint64_t actual;
+		large_directory_name(name, "original", i);
+		CHECK(zfs_fskit_lookup(pool, dir, name, &actual), ENOENT);
+		large_directory_name(name, "renamed", i);
+		if (i < LARGE_DIRECTORY_SURVIVORS ||
+		    i >= 2 * LARGE_DIRECTORY_SURVIVORS) {
+			CHECK(zfs_fskit_lookup(pool, dir, name, &actual), ENOENT);
+			continue;
+		}
+		unsigned int source = i - LARGE_DIRECTORY_SURVIVORS;
+		verify_entry(pool, dir, name, files[source]);
+		uint64_t payload[2];
+		size_t received;
+		CHECK(zfs_fskit_getattr(pool, files[source], &attrs), 0);
+		REQUIRE(attrs.nlink == 1 && attrs.size == sizeof (payload));
+		CHECK(zfs_fskit_read(pool, files[source], 0, sizeof (payload),
+		    payload, &received), 0);
+		REQUIRE(received == sizeof (payload) && payload[0] == source &&
+		    payload[1] == files[source]);
+	}
+}
+
+static const unsigned char metadata_payload[] = { 0x85, 0x00, 0xc3, 0x24 };
+static unsigned char metadata_xattr_value[8 * 1024];
+
+static const zfs_fskit_metadata_t metadata_change = {
+	.fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_MTIME,
+	.mode = 0644,
+	.atime = { .tv_sec = -2, .tv_nsec = 123456789 },
+	.mtime = { .tv_sec = 1600000000, .tv_nsec = 987654321 },
+};
+
+static void
+verify_metadata_spill_xattr(const char *pool, uint64_t file)
+{
+	objset_t *os;
+	dmu_buf_t *bonus, *spill;
+	CHECK(dmu_objset_hold(pool, FTAG, &os), 0);
+	CHECK(dmu_bonus_hold(os, file, FTAG, &bonus), 0);
+	CHECK(dmu_spill_hold_existing(bonus, FTAG, &spill), 0);
+	REQUIRE(spill->db_size >= sizeof (metadata_xattr_value));
+	dmu_buf_rele(spill, FTAG);
+	dmu_buf_rele(bonus, FTAG);
+	dmu_objset_rele(os, FTAG);
+
+	unsigned char readback[sizeof (metadata_xattr_value)];
+	size_t size = sizeof (readback);
+	CHECK(zfs_fskit_getxattr(pool, file, xattr_test_name, readback, &size), 0);
+	REQUIRE(size == sizeof (readback) &&
+	    memcmp(metadata_xattr_value, readback, size) == 0);
+}
+
+static void
+verify_metadata_file(const char *pool, uint64_t file, uint32_t mode,
+    zfs_item_attrs_t *attrs)
+{
+	CHECK(zfs_fskit_getattr(pool, file, attrs), 0);
+	REQUIRE(attrs->mode == (S_IFREG | mode) && attrs->uid == geteuid() &&
+	    attrs->gid == getegid() && attrs->size == sizeof (metadata_payload));
+	REQUIRE(attrs->atime.tv_sec == metadata_change.atime.tv_sec &&
+	    attrs->atime.tv_nsec == metadata_change.atime.tv_nsec &&
+	    attrs->mtime.tv_sec == metadata_change.mtime.tv_sec &&
+	    attrs->mtime.tv_nsec == metadata_change.mtime.tv_nsec);
+	unsigned char readback[sizeof (metadata_payload)];
+	size_t actual;
+	CHECK(zfs_fskit_read(pool, file, 0, sizeof (readback), readback,
+	    &actual), 0);
+	REQUIRE(actual == sizeof (readback) &&
+	    memcmp(metadata_payload, readback, actual) == 0);
+	verify_metadata_spill_xattr(pool, file);
+}
+
+static uint64_t
+test_metadata(const char *pool, uint64_t root)
+{
+	uint64_t file, dir, foreign;
+	uid_t uid = geteuid();
+	gid_t gid = getegid();
+	CHECK(zfs_fskit_create(pool, root, "metadata", S_IFREG | 0600, uid,
+	    gid, &file), 0);
+	size_t written;
+	CHECK(zfs_fskit_write(pool, file, 0, sizeof (metadata_payload),
+	    metadata_payload, &written), 0);
+	REQUIRE(written == sizeof (metadata_payload));
+	for (size_t i = 0; i < sizeof (metadata_xattr_value); i++)
+		metadata_xattr_value[i] = (unsigned char)(i % 251);
+	CHECK(zfs_fskit_setxattr(pool, file, xattr_test_name, metadata_xattr_value,
+	    sizeof (metadata_xattr_value), ZFS_FSKIT_XATTR_CREATE), 0);
+	zfs_item_attrs_t attrs;
+	CHECK(zfs_fskit_getattr(pool, file, &attrs), 0);
+	REQUIRE(attrs.mode == (S_IFREG | 0600));
+	struct timespec before, after;
+	gethrestime(&before);
+	CHECK(zfs_fskit_set_metadata(pool, file, &metadata_change, &attrs), 0);
+	gethrestime(&after);
+	REQUIRE(attrs.ctime.tv_sec >= before.tv_sec &&
+	    attrs.ctime.tv_sec <= after.tv_sec);
+	REQUIRE(attrs.obj_id == file && attrs.mode == (S_IFREG | 0644) &&
+	    attrs.size == sizeof (metadata_payload));
+	REQUIRE(attrs.atime.tv_nsec == metadata_change.atime.tv_nsec &&
+	    attrs.mtime.tv_nsec == metadata_change.mtime.tv_nsec);
+
+	/* Leave the expanded ACL on disk through export and reimport. */
+	zfs_fskit_metadata_t change = { .fields = ZFS_FSKIT_META_MODE,
+	    .mode = 0604 };
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), 0);
+	REQUIRE(attrs.mode == (S_IFREG | 0604));
+	verify_metadata_spill_xattr(pool, file);
+	struct timespec ctime = attrs.ctime;
+
+	change = metadata_change;
+	change.mode = 0600;
+	change.mtime.tv_nsec = 1000000000;
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
+	change = metadata_change;
+	change.atime.tv_nsec = -1;
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
+	change = metadata_change;
+	change.mode |= S_ISUID;
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
+	change = metadata_change;
+	change.fields |= 1U << 31;
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
+	verify_metadata_file(pool, file, 0604, &attrs);
+	REQUIRE(attrs.ctime.tv_sec == ctime.tv_sec &&
+	    attrs.ctime.tv_nsec == ctime.tv_nsec);
+
+	CHECK(zfs_fskit_create(pool, root, "metadata-dir", S_IFDIR | 0700, uid,
+	    gid, &dir), 0);
+	change = metadata_change;
+	change.mode = 0755;
+	uint64_t protected_flag = ZFS_ACL_PROTECTED;
+	fixture_update_u64_sa(pool, dir, ZPL_FLAGS, &protected_flag,
+	    ~(uint64_t)ZFS_ACL_PROTECTED);
+	zfs_item_attrs_t protected_attrs;
+	CHECK(zfs_fskit_getattr(pool, dir, &protected_attrs), 0);
+	CHECK(zfs_fskit_set_metadata(pool, dir, &change, &attrs), ENOTSUP);
+	CHECK(zfs_fskit_getattr(pool, dir, &attrs), 0);
+	REQUIRE(attrs.mode == protected_attrs.mode &&
+	    attrs.atime.tv_sec == protected_attrs.atime.tv_sec &&
+	    attrs.atime.tv_nsec == protected_attrs.atime.tv_nsec &&
+	    attrs.mtime.tv_sec == protected_attrs.mtime.tv_sec &&
+	    attrs.mtime.tv_nsec == protected_attrs.mtime.tv_nsec &&
+	    attrs.ctime.tv_sec == protected_attrs.ctime.tv_sec &&
+	    attrs.ctime.tv_nsec == protected_attrs.ctime.tv_nsec);
+	protected_flag = 0;
+	fixture_update_u64_sa(pool, dir, ZPL_FLAGS, &protected_flag,
+	    ~(uint64_t)ZFS_ACL_PROTECTED);
+	CHECK(zfs_fskit_set_metadata(pool, dir, &change, &attrs), 0);
+	REQUIRE(attrs.mode == (S_IFDIR | 0755) && attrs.size == 2);
+	CHECK(zfs_fskit_unlink(pool, root, "metadata-dir", dir, true), 0);
+	CHECK(zfs_fskit_reclaim(pool, dir), 0);
+	CHECK(zfs_fskit_create(pool, root, "metadata-foreign", S_IFREG | 0600,
+	    uid == 0 ? 1 : 0, gid, &foreign), 0);
+	CHECK(zfs_fskit_set_metadata(pool, foreign, &metadata_change, &attrs),
+	    EPERM);
+	CHECK(zfs_fskit_getattr(pool, foreign, &attrs), 0);
+	REQUIRE(attrs.mode == (S_IFREG | 0600));
+	CHECK(zfs_fskit_unlink(pool, root, "metadata-foreign", foreign, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, foreign), 0);
+	return (file);
 }
 
 /* Reproduce two distinct keys from an older, byte-sensitive writer.
@@ -197,6 +435,7 @@ main(int argc, char **argv)
 
 	const char *pool = "fskit_mutations";
 	CHECK(fskit_pool_init(), 0);
+	REQUIRE(zap_shrink_enabled == B_FALSE);
 	CHECK(fskit_pool_create(pool, paths), 0);
 	uint64_t root, a, b, file, old_target, other;
 	CHECK(zfs_fskit_root_obj(pool, &root), 0);
@@ -206,6 +445,7 @@ main(int argc, char **argv)
 	REQUIRE(bytes_free > 0 && bytes_used > 0 && objects_free > 0);
 	verify_entry(pool, root, "..", root);
 	test_unicode_conflicts(pool, root);
+	verify_legacy_xattr_removal_guard(pool, root);
 
 	uint32_t uid = getuid(), gid = getgid();
 	/* A cached snapshot must reflect inheritance, not the caller's GID. */
@@ -213,6 +453,10 @@ main(int argc, char **argv)
 	zfs_item_attrs_t initial, fresh;
 	CHECK(zfs_fskit_create(pool, root, "group", S_IFDIR | S_ISGID | 0750,
 	    uid, gid, &group), 0);
+	CHECK(zfs_fskit_set_metadata(pool, group, &metadata_change, &fresh),
+	    EPERM);
+	CHECK(zfs_fskit_getattr(pool, group, &fresh), 0);
+	REQUIRE(fresh.mode == (S_IFDIR | S_ISGID | 0750));
 	CHECK(zfs_fskit_create_attrs(pool, group, "nested", S_IFDIR | 0750,
 	    uid, gid + 1, &nested, &initial), 0);
 	CHECK(zfs_fskit_getattr(pool, nested, &fresh), 0);
@@ -334,6 +578,8 @@ main(int argc, char **argv)
 	uint64_t symlink;
 	CHECK(zfs_fskit_symlink(pool, a, "symbolic", long_target, uid, gid,
 	    &symlink), 0);
+	CHECK(zfs_fskit_set_metadata(pool, symlink, &metadata_change, &attrs),
+	    ENOTSUP);
 	CHECK(zfs_fskit_readlink(pool, symlink, target, sizeof (target) - 1),
 	    ERANGE);
 	CHECK(zfs_fskit_readlink(pool, symlink, target, sizeof (target)), 0);
@@ -388,10 +634,19 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_create(pool, root, "readonly", S_IFREG | 0400,
 	    uid, gid, &readonly_object), 0);
 	verify_xattr_engine(pool, file, readonly_object);
+	uint64_t large_directory_files[LARGE_DIRECTORY_FILES];
+	uint64_t large_directory = mutate_large_directory(pool, root,
+	    large_directory_files);
+	uint64_t metadata_file = test_metadata(pool, root);
 
 	uint64_t guid;
 	CHECK(fskit_pool_guid(pool, &guid), 0);
+	CHECK(zfs_fskit_sync(""), EINVAL);
+	CHECK(zfs_fskit_sync("unregistered"), EROFS);
 	zfs_fskit_disable_test_writes(pool);
+	CHECK(zfs_fskit_sync(pool), EROFS);
+	CHECK(zfs_fskit_set_metadata(pool, metadata_file, &metadata_change,
+	    &attrs), EROFS);
 	CHECK(zfs_fskit_truncate(pool, file, 0), EROFS);
 	CHECK(zfs_fskit_truncate_getattr(pool, file, 0, &attrs, &consumed), EROFS);
 	REQUIRE(!consumed);
@@ -408,6 +663,13 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_sync(pool), 0);
 	CHECK(fskit_pool_export(pool), 0);
 	CHECK(fskit_pool_import(pool, paths), 0);
+	verify_large_directory(pool, root, large_directory, large_directory_files);
+	verify_entry(pool, root, "metadata", metadata_file);
+	verify_metadata_file(pool, metadata_file, 0604, &attrs);
+	zfs_fskit_metadata_t restore_mode = { .fields = ZFS_FSKIT_META_MODE,
+	    .mode = 0644 };
+	CHECK(zfs_fskit_set_metadata(pool, metadata_file, &restore_mode, &attrs), 0);
+	verify_metadata_file(pool, metadata_file, 0644, &attrs);
 	CHECK(zfs_fskit_lookup(pool, root, "pending", &other), ENOENT);
 	REQUIRE(zfs_fskit_getattr(pool, pending, &attrs) != 0);
 	verify_entry(pool, root, "small", small);

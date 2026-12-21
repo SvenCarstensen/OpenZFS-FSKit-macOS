@@ -133,13 +133,13 @@ test_handshake(uint64_t guid)
 {
 	struct sockaddr_un un;
 	EXPECT(fsr_address(&un), 0);
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		int fd = socket(AF_UNIX, SOCK_STREAM, 0);
 		REQUIRE(fd >= 0);
 		REQUIRE(!connect(fd, (struct sockaddr *)&un, sizeof (un)));
 		EXPECT(fsr_check_peer(fd), 0);
 		fsr_request_t q = { .op = FSR_OPEN, .value = guid,
-		    .version = i == 0 ? 0 : FSR_VERSION,
+		    .version = i == 0 ? 0 : i == 3 ? FSR_VERSION - 1 : FSR_VERSION,
 		    .length = i == 1 ? 1 : 0 };
 		strlcpy(q.name, pool, sizeof (q.name));
 		fsr_reply_t p;
@@ -525,6 +525,11 @@ main(int argc, char **argv)
 		return (2);
 	}
 	bool read_only = !strcmp(argv[1], "readonly");
+	/* A private staging file must keep its final executable bits and mtime
+	 * through rename, reimport, replacement and recovery. */
+	zfs_fskit_metadata_t metadata = {
+	    .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_MTIME,
+	    .mode = 0755, .mtime = { 1700000000, 123456789 } };
 	uint64_t guid, root, obj, dir, a, b, c, d;
 	size_t actual;
 	zfs_fskit_remote_t *r, *other;
@@ -595,6 +600,8 @@ main(int argc, char **argv)
 		    expected, 32, ZFS_FSKIT_XATTR_CREATE), 0);
 		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
 		    expected, 32, ZFS_FSKIT_XATTR_CREATE), EEXIST);
+		EXPECT(zfs_fskit_remote_set_metadata(r, obj, &metadata, &attr), 0);
+		REQUIRE(attr.size == sizeof (expected));
 		EXPECT(zfs_fskit_remote_rename(r, dir, "part", obj, root, "data",
 		    0, false), 0);
 		EXPECT(zfs_fskit_remote_unlink(r, root, "folder", dir, true), 0);
@@ -602,6 +609,8 @@ main(int argc, char **argv)
 		EXPECT(zfs_fskit_remote_getattr(r, dir, &attr), ESTALE);
 		EXPECT(zfs_fskit_remote_reclaim(r, obj), 0);
 		EXPECT(zfs_fskit_remote_getattr(r, obj, &attr), ESTALE);
+		EXPECT(zfs_fskit_remote_set_metadata(r, obj, &metadata, &attr),
+		    ESTALE);
 	}
 	test_readdir_without_handles(r, root);
 	size_t attr_len = 0;
@@ -618,6 +627,9 @@ main(int argc, char **argv)
 	    &absent), 0);
 	REQUIRE(!absent && attr.obj_id == obj && attr.size == sizeof (expected)
 	    && S_ISREG(attr.mode));
+	REQUIRE((attr.mode & 07777) == metadata.mode &&
+	    attr.mtime.tv_sec == metadata.mtime.tv_sec &&
+	    attr.mtime.tv_nsec == metadata.mtime.tv_nsec);
 	/* Existing handles never return a second, possibly stale snapshot. */
 	EXPECT(zfs_fskit_remote_lookup_attrs(r, root, "data", &a, &attr,
 	    &absent), 0);
@@ -635,6 +647,8 @@ main(int argc, char **argv)
 	EXPECT(zfs_fskit_remote_listxattr(r, obj, NULL, &attr_len), 0);
 	REQUIRE(attr_len == sizeof ("com.apple.FinderInfo"));
 	if (read_only) {
+		EXPECT(zfs_fskit_remote_set_metadata(r, obj, &metadata, &attr),
+		    EROFS);
 		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
 		    expected, 32, 0), EROFS);
 		EXPECT(zfs_fskit_remote_removexattr(r, obj,

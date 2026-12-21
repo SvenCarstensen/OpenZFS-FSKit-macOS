@@ -30,6 +30,12 @@ usage(void)
 	errx(2, "usage: zfs-fskit-disks [--virtual] [--socket PATH] "
 	    "status|serve|serve-ro|scrub|snapshot "
 	    "POOL UUID1 UUID2 UUID3 UUID4 [SNAP]\n"
+	    "       zfs-fskit-disks [--virtual] [--socket PATH] serve-checked "
+	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
+	    "       zfs-fskit-disks [--virtual] scrub-checked "
+	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
+	    "       zfs-fskit-disks [--virtual] snapshot-checked "
+	    "POOL UUID1 UUID2 UUID3 UUID4 SNAP EXPECTED_GUID\n"
 	    "       zfs-fskit-disks [--virtual] --confirm-destroy "
 	    "create|create-mirror|create-raidz1|create-raidz2|create-raidz3 "
 	    "POOL UUID1 UUID2 UUID3 UUID4\n"
@@ -700,15 +706,20 @@ main(int argc, char **argv)
 		usage();
 	char *op = argv[pos], *pool = argv[pos + 1], **refs = argv + pos + 2;
 	const fskit_disk_create_t *create = fskit_disk_create_request(op, false);
+	bool serve_checked = strcmp(op, "serve-checked") == 0;
+	bool scrub_checked = strcmp(op, "scrub-checked") == 0;
+	bool snapshot_checked = strcmp(op, "snapshot-checked") == 0;
+	bool checked = serve_checked || scrub_checked || snapshot_checked;
 	bool snapshot = strcmp(op, "snapshot") == 0;
 	bool rebuild = strcmp(op, "rebuild") == 0;
 	bool plan = strcmp(op, "plan-rebuild") == 0;
 	bool destroy = strcmp(op, "destroy") == 0;
 	bool rename = strcmp(op, "rename") == 0;
 	bool serve_readonly = strcmp(op, "serve-ro") == 0;
-	bool serving = strcmp(op, "serve") == 0 || serve_readonly;
+	bool serving = strcmp(op, "serve") == 0 || serve_readonly || serve_checked;
 	bool readonly = plan || strcmp(op, "status") == 0 || serve_readonly;
-	int extras = rebuild || plan ? 4 : rename ? 2 : snapshot || destroy;
+	int extras = rebuild || plan ? 4 : rename || snapshot_checked ? 2 :
+	    snapshot || destroy || checked;
 	int members = fskit_disk_member_count(refs);
 	if (argc != pos + 6 + extras || !members ||
 	    (create && members < create->minimum_members) ||
@@ -716,7 +727,7 @@ main(int argc, char **argv)
 	    destroy != confirm_destroy_pool || rename != confirm_rename ||
 	    (socket && (!serving || *socket != '/')) ||
 	    (!create && !destroy && !rename && !snapshot && !rebuild && !serving &&
-	    !readonly && strcmp(op, "scrub")))
+	    !readonly && !scrub_checked && !snapshot_checked && strcmp(op, "scrub")))
 		usage();
 	fskit_rebuild_t replacement;
 	const unsigned char *absent = NULL;
@@ -727,7 +738,8 @@ main(int argc, char **argv)
 		absent = replacement.old_uuid;
 	}
 	uint64_t expected_guid;
-	if (destroy && fskit_disk_parse_pool_guid(pool, refs[4], &expected_guid))
+	if ((destroy || checked) && fskit_disk_parse_pool_guid(pool,
+	    refs[FSKIT_DISKS + snapshot_checked], &expected_guid))
 		usage();
 	if (rename && fskit_disk_parse_rename(pool, refs[4], refs[5],
 	    &expected_guid))

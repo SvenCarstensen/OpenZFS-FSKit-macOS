@@ -23,6 +23,9 @@ ROOT = Path(__file__).resolve().parents[2]
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 TIMEOUT = 45
 IMAGE_SIZE = 128 * 1024 * 1024
+PAYLOAD_MODE = 0o755
+# Use microsecond precision for POSIX callers using futimes on macOS.
+PAYLOAD_MTIME_NS = 1_600_000_000_123_456_000
 MNT_RDONLY = 0x00000001
 MNT_ROOTFS = 0x00004000
 MNT_NOBLOCK = 0x00020000
@@ -188,6 +191,14 @@ def unicode_name_forms(name):
                  for form in ("NFC", "NFD"))
 
 
+def verify_payload_metadata(fd):
+    info = os.fstat(fd)
+    if stat.S_IMODE(info.st_mode) != PAYLOAD_MODE:
+        raise TestError("The test file lost its executable permissions.")
+    if info.st_mtime_ns != PAYLOAD_MTIME_NS:
+        raise TestError("The test file has a different modification time.")
+
+
 def verify_unicode_file(directory, names, original, payload):
     for name in names:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -323,9 +334,12 @@ class Fixture:
                 with os.fdopen(os.open(name, create_flags, 0o600, dir_fd=fd), "wb") as stream:
                     stream.write(payload)
                     stream.flush()
+                    os.fchmod(stream.fileno(), PAYLOAD_MODE)
+                    os.utime(stream.fileno(), ns=(PAYLOAD_MTIME_NS, PAYLOAD_MTIME_NS))
                     os.fsync(stream.fileno())
                 verify_unicode_names(fd, payload)
             with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
+                verify_payload_metadata(stream.fileno())
                 if stream.read(len(payload) + 1) != payload:
                     raise TestError("The mounted pool returned different payload bytes.")
             if read_only:

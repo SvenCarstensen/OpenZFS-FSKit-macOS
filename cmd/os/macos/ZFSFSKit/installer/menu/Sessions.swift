@@ -281,7 +281,8 @@ struct Session {
         let priorLabel = tools.label(record)
         let service = Self.poolService()
         service.executableURL = background == nil ? sudo : BootPlan.broker
-        service.arguments = background?.command("serve") ?? (["-n","--",tools.broker.path,"serve",pool] + record.slots)
+        service.arguments = background?.command("serve") ??
+            (["-n","--",tools.broker.path,"serve-checked",pool] + record.slots + [record.guid])
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
         service.standardError = output

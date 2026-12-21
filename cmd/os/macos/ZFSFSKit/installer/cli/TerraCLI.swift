@@ -1224,7 +1224,7 @@ private struct Commands {
         let broker = try tools.url(for: "disks")
         try tools.checkBroker(broker)
         let host = try tools.url(for: "host")
-        let serve = (["/usr/bin/sudo", "--", broker.path, "serve", name] + brokerSlots(record.members))
+        let serve = (["/usr/bin/sudo", "--", broker.path, "serve-checked", name] + brokerSlots(record.members) + [record.guid])
             .map(shellArgument).joined(separator: " ")
         let mount = [host.path, "mount", "zfs://localhost/\(name)"].map(shellArgument).joined(separator: " ")
         print("""
@@ -1243,7 +1243,7 @@ private struct Commands {
         Sobald es ausgehängt ist, beende den Dienst im ersten Terminal mit Ctrl-C
         und warte auf den Export.
 
-        Für einen schreibgeschützten Zugriff verwende serve-ro sowie mount … ro.
+        Für einen schreibgeschützten Zugriff verwende serve-ro ohne die abschließende GUID sowie mount … ro.
         """)
     }
 
@@ -1296,9 +1296,8 @@ private struct Commands {
         }
         _ = try inspect(record)
         try requireUnmounted(name)
-        // The broker reopens and locks the devices for this operation. Its interface
-        // cannot pin the expected GUID across the separate status and write calls.
-        _ = try broker(operation, pool: name, members: record.members, extra: extra, capture: false)
+        _ = try broker("\(operation)-checked", pool: name, members: record.members,
+                       extra: extra + [record.guid], capture: false)
         print(operation == "scrub" ? "Scrub für \(name) abgeschlossen." : "Snapshot \(name)@\(extra[0]) erstellt.")
     }
 

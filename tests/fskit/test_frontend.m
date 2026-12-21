@@ -42,6 +42,9 @@ struct zfs_fskit_remote {
 	const char *equivalent_name;
 	const char *second_name;
 	uint32_t mode;
+	struct timespec atime, mtime;
+	unsigned metadata_count;
+	int metadata_error;
 	bool created;
 	bool linked;
 	bool drop_on_sync;
@@ -150,6 +153,10 @@ fixture_getattr(zfs_fskit_remote_t *remote, uint64_t object, zfs_item_attrs_t *a
 		.size = object == root_object ? 0 : remote->size,
 		.nlink = object == root_object ? 1 : remote->linked + (remote->alias[0] != 0),
 	};
+	if (object == child_object) {
+		attrs->atime = remote->atime;
+		attrs->mtime = remote->mtime;
+	}
 	return (0);
 }
 
@@ -339,6 +346,28 @@ zfs_fskit_remote_truncate_getattr(zfs_fskit_remote_t *remote, uint64_t object,
 	*consumed = true;
 	if (remote->truncate_error)
 		return (remote->truncate_error);
+	return (fixture_getattr(remote, object, attrs));
+}
+
+int
+zfs_fskit_remote_set_metadata(zfs_fskit_remote_t *remote, uint64_t object,
+    const zfs_fskit_metadata_t *change, zfs_item_attrs_t *attrs)
+{
+	assert(object == child_object && remote->created);
+	assert(S_ISREG(remote->mode) || S_ISDIR(remote->mode));
+	assert(change->fields != 0 && (change->fields & ~(ZFS_FSKIT_META_MODE |
+	    ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_MTIME)) == 0);
+	remote->metadata_count++;
+	if (remote->metadata_error != 0)
+		return (remote->metadata_error);
+	if (change->fields & ZFS_FSKIT_META_MODE) {
+		assert((change->mode & ~0777u) == 0);
+		remote->mode = (remote->mode & ~0777u) | change->mode;
+	}
+	if (change->fields & ZFS_FSKIT_META_ATIME)
+		remote->atime = change->atime;
+	if (change->fields & ZFS_FSKIT_META_MTIME)
+		remote->mtime = change->mtime;
 	return (fixture_getattr(remote, object, attrs));
 }
 
@@ -855,6 +884,104 @@ test_operations(FSTaskOptions *options)
 }
 
 static void
+test_set_metadata(FSTaskOptions *options, FSItemType type)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSFileName *name = [FSFileName nameWithCString:"metadata"];
+	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
+	__block FSItem *child = nil;
+	[volume createItemNamed:name type:type inDirectory:root attributes:set
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil);
+		child = item;
+	}];
+	assert(child != nil);
+	BOOL file = type == FSItemTypeFile;
+	remote->size = file ? 15 : 0;
+	remote->atime = (struct timespec){ .tv_sec = 100, .tv_nsec = 123 };
+	[volume lookupItemNamed:name inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item == child);
+	}];
+
+	uint32_t mode = file ? 0644 : 0755;
+	struct timespec atime = remote->atime;
+	struct timespec mtime = { .tv_sec = 200, .tv_nsec = 987654321 };
+	FSItemAttribute consumed = FSItemAttributeMode | FSItemAttributeModifyTime;
+	set.mode = (file ? S_IFREG : S_IFDIR) | mode;
+	set.modifyTime = mtime;
+	set.gid = 1234;
+	if (file) {
+		atime = (struct timespec){ .tv_sec = 150, .tv_nsec = 123456789 };
+		set.accessTime = atime;
+		consumed |= FSItemAttributeAccessTime;
+	}
+	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.type == type && attrs.mode == mode);
+		assert(attrs.accessTime.tv_sec == atime.tv_sec &&
+		    attrs.accessTime.tv_nsec == atime.tv_nsec);
+		assert(attrs.modifyTime.tv_sec == mtime.tv_sec &&
+		    attrs.modifyTime.tv_nsec == mtime.tv_nsec);
+	}];
+	assert(set.consumedAttributes == consumed && remote->metadata_count == 1);
+	FSItemGetAttributesRequest *get = [[FSItemGetAttributesRequest alloc] init];
+	[volume getAttributes:get ofItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.mode == mode && attrs.modifyTime.tv_sec == mtime.tv_sec);
+	}];
+
+	[set invalidateAllProperties];
+	set.modifyTime = (struct timespec){ .tv_sec = 300 };
+	remote->metadata_error = EPERM;
+	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(attrs == nil);
+		expect_error(error, EPERM);
+	}];
+	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
+	assert(remote->mtime.tv_sec == mtime.tv_sec);
+	remote->metadata_error = 0;
+
+	set.mode = mode | S_ISUID;
+	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(attrs == nil);
+		expect_error(error, ENOTSUP);
+	}];
+	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
+
+	set.mode = mode;
+	set.size = 0;
+	unsigned truncates = remote_truncate_getattr_count;
+	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(attrs == nil);
+		expect_error(error, ENOTSUP);
+	}];
+	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
+	assert(remote_truncate_getattr_count == truncates && remote->size == (file ? 15 : 0));
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
+test_set_metadata_readonly(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:YES];
+	FSItem *root = activate(volume, options);
+	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
+	set.mode = 0700;
+	[volume setAttributes:set onItem:root replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(attrs == nil);
+		expect_error(error, EROFS);
+	}];
+	assert(set.consumedAttributes == 0 && remote->metadata_count == 0);
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
 test_filename_roundtrip(FSTaskOptions *options, NSData *bytes, const char *equivalent)
 {
 	zfs_fskit_remote_t *remote;
@@ -1326,6 +1453,9 @@ main(void)
 		test_url((FSTaskOptions *)options);
 		options.taskOptions = @[];
 		test_operations((FSTaskOptions *)options);
+		test_set_metadata((FSTaskOptions *)options, FSItemTypeFile);
+		test_set_metadata((FSTaskOptions *)options, FSItemTypeDirectory);
+		test_set_metadata_readonly((FSTaskOptions *)options);
 		test_statistics();
 		assert(rmdir(dir) == 0);
 		test_links((FSTaskOptions *)options);

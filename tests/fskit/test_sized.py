@@ -3,10 +3,13 @@
 """Exercise sized file vdevs with the FSKit binaries in the build directory."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import os
 from pathlib import Path
 import random
+import select
+import signal
 import socket
 import stat
 import subprocess
@@ -100,10 +103,12 @@ class SizedPoolTests(unittest.TestCase):
         if process.stdin is not None:
             process.stdin.close()
 
-    def start_process(self, name, *args, log, drain=False):
+    def start_process(self, name, *args, log, drain=False, endpoint=None):
         env = self.env.copy()
         if drain:
             env["FSKIT_TEST_DRAIN"] = "1"
+        if endpoint is not None:
+            env["ZFS_FSKIT_SOCKET"] = str(endpoint)
         with log.open("wb") as output:
             process = subprocess.Popen(
                 [self.build / name, *args], env=env, stdout=output,
@@ -230,6 +235,82 @@ class SizedPoolTests(unittest.TestCase):
             invalid_target = self.work / "invalid.bin"
             self.run_files("get", "../escape", invalid_target, expected=1)
             self.assertFalse(invalid_target.exists())
+
+    def test_file_survives_pool_enospc(self):
+        self.run_pool("create-sized", *self.members, str(SIZE_MIB))
+        source = self.work / "source.bin"
+        source.write_bytes(random.Random(0).randbytes(1024 * 1024 + 19))
+        oversized = self.work / "oversized.bin"
+        block = random.Random(1).randbytes(1024 * 1024)
+        # Exceed the raw pool capacity while keeping all fixtures under 1 GiB.
+        with oversized.open("wb") as stream:
+            for _ in range(SIZE_MIB * len(self.members) + 1):
+                stream.write(block)
+
+        name = "synced.bin"
+        with self.serving("serve", self.members):
+            self.run_files("put", source, name)
+            output = self.run_files("put", oversized, "oversized.bin", expected=1)
+            self.assertIn(f"upload file: {os.strerror(errno.ENOSPC)}", output)
+            self.assertIn("the new pool file may be incomplete", output)
+
+        with self.serving("serve-ro", self.members):
+            target = self.work / "download.bin"
+            self.run_files("get", name, target)
+            self.assertEqual(digest(target), digest(source))
+
+    def relay_until_eof(self, client, service):
+        peers = {client: service, service: client}
+        while True:
+            ready, _, _ = select.select(peers, [], [], READY_TIMEOUT)
+            self.assertTrue(ready, "Timed out relaying the file CLI connection")
+            for sender in ready:
+                data = sender.recv(64 * 1024)
+                if not data:
+                    return sender
+                peers[sender].sendall(data)
+
+    def test_file_survives_service_kill_after_sync(self):
+        self.run_pool("create-sized", *self.members, str(SIZE_MIB))
+        source = self.work / "source.bin"
+        source.write_bytes(random.Random(0).randbytes(1024 * 1024 + 19))
+        name = "synced.bin"
+        service, service_log = self.start_service("serve", self.members)
+        proxy_path = self.work / "p"
+        upload_log = self.work / "upload.log"
+
+        with socket.socket(socket.AF_UNIX) as proxy:
+            proxy.settimeout(READY_TIMEOUT)
+            proxy.bind(str(proxy_path))
+            proxy.listen(1)
+            uploader = self.start_process("zfs-fskit-files", "put", POOL,
+                                          source, name, log=upload_log,
+                                          endpoint=proxy_path)
+            # The file CLI probes the service before opening its upload session.
+            for upload in (False, True):
+                client, _ = proxy.accept()
+                with client, socket.socket(socket.AF_UNIX) as upstream:
+                    client.settimeout(READY_TIMEOUT)
+                    upstream.settimeout(READY_TIMEOUT)
+                    upstream.connect(str(self.endpoint))
+                    eof = self.relay_until_eof(client, upstream)
+                    if upload:
+                        # The CLI exits successfully only after the explicit sync.
+                        # Keep the upstream open so the service cannot sync on disconnect.
+                        self.assertIs(eof, client)
+                        self.assert_exits_cleanly(uploader, upload_log)
+                        self.assertIsNone(service.poll())
+                        service.kill()
+                        self.assertEqual(service.wait(timeout=READY_TIMEOUT),
+                                         -signal.SIGKILL,
+                                         service_log.read_text(errors="replace"))
+
+        self.endpoint = self.work / "r"
+        self.env["ZFS_FSKIT_SOCKET"] = str(self.endpoint)
+        with self.serving("serve-ro", self.members):
+            target = self.work / "download.bin"
+            self.run_files("get", name, target)
+            self.assertEqual(digest(target), digest(source))
 
     def test_sized_pool(self):
         members = self.members

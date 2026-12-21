@@ -51,6 +51,8 @@ int zfs_fskit_remote_link(zfs_fskit_remote_t *, uint64_t, uint64_t, const char *
 int zfs_fskit_remote_write(zfs_fskit_remote_t *, uint64_t, off_t, size_t,
     const void *, size_t *);
 int zfs_fskit_remote_truncate(zfs_fskit_remote_t *, uint64_t, uint64_t);
+int zfs_fskit_remote_set_metadata(zfs_fskit_remote_t *, uint64_t,
+    const zfs_fskit_metadata_t *, zfs_item_attrs_t *);
 /* Apply size to regular files and return the resulting attributes. */
 int zfs_fskit_remote_truncate_getattr(zfs_fskit_remote_t *, uint64_t, uint64_t,
     zfs_item_attrs_t *, bool *);

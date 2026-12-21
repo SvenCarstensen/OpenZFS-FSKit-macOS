@@ -11,6 +11,7 @@ ARMv8 and NEON checksum routines.
 This project currently supports one mounted pool per user and the root dataset
 of pools created by this project. A drive enclosure can be a single point of
 failure even when the pool has redundant drives.
+Before removing originals, [verify the copy and test a restore](tests/fskit/DATA_INTEGRITY.md).
 
 [Install and connect](cmd/os/macos/ZFSFSKit/installer/README.md) ·
 [Build from source](#build-and-test) · [Hardware requirements](#external-drives) ·
@@ -282,6 +283,13 @@ mount rules or the visibility of any drive.
   outside this workflow.
 
 ## Finder copies
+
+Build 2428 supports changes to ordinary POSIX permissions and access and
+modification times on eligible files and directories. Each metadata request
+updates the mode, its matching trivial ACL and the requested times together.
+It leaves ownership and custom ACLs untouched. Combined resize and metadata
+requests fail before truncation. Updating the software does not repair
+metadata on existing copies. See [data integrity checks and limits](tests/fskit/DATA_INTEGRITY.md).
 
 Build 2427 handles a Finder path whose components alternate between composed
 and decomposed UTF-8. For example, macOS can create the directory `Geräte`

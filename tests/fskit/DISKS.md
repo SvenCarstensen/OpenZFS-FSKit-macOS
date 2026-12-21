@@ -31,7 +31,10 @@ the GPT partitions separately and use disposable test data.
 Substitute the four validated GPT partition UUIDs for `UUID1` through
 `UUID4`. `create --confirm-destroy` authorizes writes to initialize those
 partitions. The service first checks that the label and header areas are
-zeroed. On physical drives the script starts the device broker through
+zeroed. Those checks cannot establish whether the rest of the partition
+contains valuable data. Confirm the identity and contents of each target
+independently before creation or replacement.
+On physical drives the script starts the device broker through
 `/usr/bin/sudo`, which can prompt in Terminal. The broker opens the selected
 partitions exclusively and drops elevated privileges before launching the
 pool service. The service obtains Disk Arbitration claims and verifies the
@@ -50,6 +53,12 @@ set -- UUID1 UUID2 UUID3 UUID4
 `status` and `serve-ro` open the partitions read-only. `serve` allows
 writes and runs in the foreground. Stop the foreground service with
 `Ctrl-C` and wait for export before running another pool command.
+
+The installed menu and CLI use the registered pool GUID for writable
+connections. The CLI passes the same GUID for snapshots and scrubs.
+The broker forwards it to the service, which checks the open devices
+before writable import. The development wrapper above uses explicit
+partition UUIDs without consulting the installed registration.
 
 If exactly one member of an exported pool is missing, use `status` to
 inspect the pool or `serve-ro` to read its data. Supply a single `-` for
@@ -141,7 +150,9 @@ Destruction requires an exported pool with four healthy registered
 partitions, their expected sizes, and no pending replacement. The broker
 claims the four devices exclusively. Before enabling writes, the service
 verifies identity, topology, the requested GUID and the on-disk marker in
-a read-only import. The operation destroys the ZFS pool and its datasets
+a read-only import. All labels must show an exported pool, both initially
+and on the same members after the final device flush. A single active
+label blocks the operation. The operation destroys the ZFS pool and its datasets
 and snapshots within the existing GPT partitions. Disk sanitization and
 repartitioning are separate operations. The installed CLI archives the
 local registration after native destruction succeeds.

@@ -35,7 +35,10 @@ static struct stat fixtures[FSKIT_TEST_DISK_FIXTURES];
 static atomic_uint numbering;
 static atomic_uint_fast64_t write_requests;
 static atomic_uint_fast64_t read_requests[FSKIT_TEST_DISK_FIXTURES];
-static atomic_size_t dirty_at_flush = FSKIT_TEST_DISK_FIXTURES;
+static atomic_size_t write_at_flush_slot = FSKIT_TEST_DISK_FIXTURES;
+static const void *write_at_flush_data;
+static size_t write_at_flush_length;
+static off_t write_at_flush_offset;
 
 int
 fskit_test_disk_register(size_t slot, int fd)
@@ -79,9 +82,20 @@ fskit_test_disk_read_requests(size_t slot)
 }
 
 void
+fskit_test_disk_write_at_flush(size_t slot, const void *buf, size_t length,
+    off_t offset)
+{
+	write_at_flush_data = buf;
+	write_at_flush_length = length;
+	write_at_flush_offset = offset;
+	atomic_store(&write_at_flush_slot, slot);
+}
+
+void
 fskit_test_disk_dirty_at_flush(size_t slot)
 {
-	atomic_store(&dirty_at_flush, slot);
+	static const unsigned char sector[FSKIT_TEST_SECTOR_BYTES] = { 1 };
+	fskit_test_disk_write_at_flush(slot, sector, sizeof (sector), 0);
 }
 
 static bool
@@ -179,10 +193,10 @@ mock_ioctl(int fd, unsigned long request, ...)
 		return (-1);
 	}
 	if (request == DKIOCSYNCHRONIZECACHE) {
-		if (atomic_compare_exchange_strong(&dirty_at_flush, &slot,
+		if (atomic_compare_exchange_strong(&write_at_flush_slot, &slot,
 		    FSKIT_TEST_DISK_FIXTURES)) {
-			const unsigned char sector[FSKIT_TEST_SECTOR_BYTES] = { 1 };
-			if (pwrite(fd, sector, sizeof (sector), 0) != sizeof (sector))
+			if (pwrite(fd, write_at_flush_data, write_at_flush_length,
+			    write_at_flush_offset) != (ssize_t)write_at_flush_length)
 				abort();
 		}
 		return (fsync(fd));

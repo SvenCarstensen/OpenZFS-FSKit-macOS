@@ -395,6 +395,17 @@ class VirtualDiskTests(unittest.TestCase):
                 self.assertFalse(os.path.lexists(self.endpoint), "Refused start created a socket")
         self.assertEqual(self.hashes(), created, "Refused start changed a fixture")
 
+        for operation, extra in (("serve-checked", ()), ("scrub-checked", ()),
+                                 ("snapshot-checked", ("unintended",))):
+            with self.subTest(operation=operation):
+                self.broker(operation, *extra, expected=2)
+                self.broker(operation, *extra, guid, "unexpected", expected=2)
+                self.broker(operation, *extra, 0, expected=2)
+                refusal = self.broker(operation, *extra, wrong_guid, expected=1)
+                self.assertIn("pool GUID mismatch", refusal)
+                self.assertRegex(refusal, rf"(?m)^disk pool: .* \({errno.EPERM}\)$")
+        self.assertEqual(self.hashes(), created, "Refused checked import changed a fixture")
+
         with self.checked_service(guid) as (args, fds), self.serving(args, fds) as output:
             self.remote("write")
             self.remote("verify")
@@ -403,8 +414,8 @@ class VirtualDiskTests(unittest.TestCase):
             while output().splitlines().count(health) < 2:
                 self.assertLess(time.monotonic(), deadline, diagnostics(output()))
                 time.sleep(0.1)
-        self.operator("snapshot", "virtual-test")
-        self.operator("scrub")
+        self.broker("snapshot-checked", "virtual-test", guid)
+        self.broker("scrub-checked", guid)
         self.assert_status(scrubbed=True)
 
         for image in reversed(self.images):

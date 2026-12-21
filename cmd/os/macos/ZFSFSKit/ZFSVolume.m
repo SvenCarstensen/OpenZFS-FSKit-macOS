@@ -544,7 +544,31 @@ struct lookup_attributes {
 			rc = ESTALE;
 		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
-			if ([newAttributes isValid:FSItemAttributeSize]) {
+			BOOL resize = [newAttributes isValid:FSItemAttributeSize];
+			zfs_fskit_metadata_t change = {0};
+			FSItemAttribute metadata = 0;
+			if ([newAttributes isValid:FSItemAttributeMode]) {
+				if (newAttributes.mode & (S_ISUID | S_ISGID | S_ISVTX))
+					rc = ENOTSUP;
+				change.fields |= ZFS_FSKIT_META_MODE;
+				change.mode = newAttributes.mode & 0777;
+				metadata |= FSItemAttributeMode;
+			}
+			if ([newAttributes isValid:FSItemAttributeAccessTime]) {
+				change.fields |= ZFS_FSKIT_META_ATIME;
+				change.atime = newAttributes.accessTime;
+				metadata |= FSItemAttributeAccessTime;
+			}
+			if ([newAttributes isValid:FSItemAttributeModifyTime]) {
+				change.fields |= ZFS_FSKIT_META_MTIME;
+				change.mtime = newAttributes.modifyTime;
+				metadata |= FSItemAttributeModifyTime;
+			}
+
+			/* Truncate and metadata updates are separate transactions. */
+			if (resize && metadata != 0)
+				rc = ENOTSUP;
+			if (rc == 0 && resize) {
 				[self invalidateAttributesForObject:zitem.object];
 				bool consumed = false;
 				rc = zfs_fskit_remote_truncate_getattr(_remote,
@@ -552,7 +576,14 @@ struct lookup_attributes {
 				[self invalidateMetadataIfRemoteFailed];
 				if (consumed)
 					newAttributes.consumedAttributes = FSItemAttributeSize;
-			} else {
+			} else if (rc == 0 && metadata != 0) {
+				[self invalidateAttributesForObject:zitem.object];
+				rc = zfs_fskit_remote_set_metadata(_remote, zitem.object,
+				    &change, &raw);
+				[self invalidateMetadataIfRemoteFailed];
+				if (rc == 0)
+					newAttributes.consumedAttributes = metadata;
+			} else if (rc == 0) {
 				rc = [self statObject:zitem.object into:&raw];
 			}
 		}

@@ -1,0 +1,55 @@
+# Data integrity in the FSKit development build
+
+## Before relying on a copy
+
+Keep the originals and an independent backup on separate storage. A healthy
+pool can contain an incomplete copy, and a snapshot on the same pool can
+be lost with the enclosure.
+
+1. Wait for writers to finish. Check the copy program's exit status and
+   errors. A failed transfer can leave a partial file.
+2. Compare a stable source tree with the destination. Check missing and
+   extra paths, file types, file contents by checksum, link targets, hard
+   links, permissions and timestamps. Include the ACLs, extended attributes
+   and resource forks your applications need. Verify the copy tool actually
+   transferred them. A size or timestamp comparison alone can miss changes.
+3. Eject normally, wait for a successful export and reconnect. Restore a
+   representative set to separate storage and open it with the original
+   applications. Investigate every discrepancy before deleting originals.
+4. If the pool reports errors, becomes unavailable or fails to export, stop
+   new writes and preserve the original media. Keep the member UUIDs, order,
+   pool GUID and logs. Avoid forced ejection, reinitialization and repeated
+   replacement attempts. Use read-only recovery where available.
+
+## Changes in build 2428
+
+| Area | Behavior and evidence |
+| --- | --- |
+| Synchronization | A writable session needs a live writable dataset to acknowledge sync. Disconnect attempts a final barrier even if reclaim failed. [Service tests](test_rpc_write_stream.c) check error propagation and read-only sessions. |
+| Health | A suspended pool, recorded pool errors or a failed device preclude an online health report. Missing statistics or a mismatched identity yield unknown status. A blocked service may stop reporting entirely. |
+| Disk identity | Registered writable mounts, snapshots and scrubs check the expected GUID against the opened members. Destruction requires exported labels on the same members before and after the final device flush. [Simulated disks](test_disk_pool.c) count write requests for rejected operations. |
+| Names and deletion | The writable engine skips optional ZAP leaf merging to avoid a late error after removal. Empty leaves may retain space. Final unlink and rename over an object with a legacy xattr directory are refused before changing names. Existing stranded objects require separate recovery. |
+| Metadata | [Volume callbacks](test_volume.m) and [storage tests](test_mutations.c) check ordinary permission bits, access and modification times, and file contents. The client rejects inconsistent success replies and invalidates the connection. |
+| Interruptions | [File-backed tests](test_sized.py) compare SHA-256 digests after a service crash following sync and after an out-of-space error. [Virtual disk tests](test_virtual_disks.py) check read-only degraded access, replacement, scrub and recovery. |
+
+Upgrade the service, tools and extension together after clean export.
+The private protocol changed. The update does not rewrite existing files.
+
+## Limits
+
+- Metadata changes require a regular file or directory owned by the service
+  user with the supported trivial ACL. Custom ACLs, ownership changes and
+  privileged permission bits are outside this operation. A request to resize
+  and set these metadata fields together fails before either change. Native
+  resource fork support and arbitrary extended attributes remain incomplete.
+- A completed write may still be buffered. The crash test starts after an
+  explicit sync and keeps the host running. It cannot establish behavior on
+  power loss, controller cache failure or a cable disconnect. A blocked
+  device can delay a transaction or export.
+- Verify target identities independently. Zeroed label areas alone cannot
+  establish that the rest of a partition is empty. Creation and replacement
+  can overwrite existing data. Recovery tests cover one missing device and a
+  completed replacement. An interrupted resilver may require manual recovery.
+- The [test suite](README.md) runs callbacks and disposable storage. Check
+  signed Finder mounts, real copy tools, restart and restore separately on
+  expendable media before using a new build for important data.

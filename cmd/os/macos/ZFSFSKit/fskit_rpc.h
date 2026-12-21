@@ -7,7 +7,7 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460008u
+#define FSR_VERSION 0x5a460009u
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (1024u * 1024u)
 /* Larger contiguous writes only. Other request limits remain unchanged. */
@@ -20,7 +20,7 @@ enum fsr_op {
 	FSR_UNLINK, FSR_RENAME, FSR_RECLAIM, FSR_SYNC,
 	FSR_SYMLINK, FSR_READLINK, FSR_LINK, FSR_READDIR_BATCH,
 	FSR_TRUNCATE_GETATTR, FSR_GETXATTR, FSR_LISTXATTR,
-	FSR_SETXATTR, FSR_REMOVEXATTR, FSR_WRITE_STREAM
+	FSR_SETXATTR, FSR_REMOVEXATTR, FSR_WRITE_STREAM, FSR_SET_METADATA
 };
 
 #define FSR_READDIR_ATTRS 1u

@@ -110,6 +110,20 @@ done
 # Drop overrides so successful loading exercises the relocated bundle.
 unset DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES
 unset DYLD_FRAMEWORK_PATH DYLD_FALLBACK_FRAMEWORK_PATH
+# A stale device opener can still have a valid package signature. Check its
+# operation list without providing a device or asking for elevated access.
+if "$broker" --virtual 2>"$work/operations.log"; then
+    echo "The packaged disk broker accepted a missing operation" >&2
+    exit 1
+else
+    test "$?" -eq 2
+fi
+for operation in serve-checked scrub-checked snapshot-checked; do
+    if ! grep -Fq " $operation POOL " "$work/operations.log"; then
+        echo "The packaged disk broker lacks $operation" >&2
+        exit 1
+    fi
+done
 export ZFS_FSKIT_SOCKET="$work/s"
 set -- "$work/1" "$work/2" "$work/3" "$work/4"
 "$service" create fskit_lab "$@"

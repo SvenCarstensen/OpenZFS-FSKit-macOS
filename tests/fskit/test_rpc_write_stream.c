@@ -5,7 +5,11 @@
 int fskit_service_main(int, char **);
 #define main fskit_service_main
 #define zfs_fskit_write mock_write
+#define zfs_fskit_getattr mock_getattr
+#define zfs_fskit_sync mock_sync
 #include "../../cmd/os/macos/zfsd/fskit_service.c"
+#undef zfs_fskit_sync
+#undef zfs_fskit_getattr
 #undef zfs_fskit_write
 #undef main
 
@@ -15,6 +19,46 @@ int fskit_service_main(int, char **);
 } while (0)
 
 enum { OBJECT = 42, OFFSET = 17, TAIL = 19, PARTIAL = 7 };
+static unsigned sync_calls;
+
+int
+mock_getattr(const char *pool, uint64_t obj, zfs_item_attrs_t *attrs)
+{
+	CHECK(!strcmp(pool, "mock") && obj == OBJECT && attrs);
+	return (ESTALE);
+}
+
+int
+mock_sync(const char *pool)
+{
+	CHECK(!strcmp(pool, "mock"));
+	sync_calls++;
+	return (EIO);
+}
+
+static void
+test_disconnect(bool readonly, bool pending, int expected)
+{
+	int pair[2];
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	avl_tree_t handles;
+	avl_create(&handles, compare_handles, sizeof (struct handle),
+	    offsetof(struct handle, node));
+	if (pending) {
+		struct handle *entry = calloc(1, sizeof (*entry));
+		CHECK(entry != NULL);
+		entry->id = OBJECT;
+		entry->may_be_unlinked = true;
+		avl_add(&handles, entry);
+	}
+	sync_calls = 0;
+	read_only = readonly;
+	CHECK(disconnect_volume(pair[0], "mock", &handles) == expected);
+	CHECK(sync_calls == (readonly ? 0u : 1u));
+	read_only = false;
+	CHECK(close(pair[1]) == 0);
+}
+
 enum test_mode { COMPLETE, SHORT, ERROR, ABORT };
 static const size_t stream_calls[] = {
 	[COMPLETE] = 3, [SHORT] = 1, [ERROR] = 2, [ABORT] = 1
@@ -224,9 +268,44 @@ test_write_stream(enum test_mode mode)
 	free(buffers);
 }
 
+static void
+test_pool_health(void)
+{
+	const uint64_t guid = 1234;
+	nvlist_t *config = fnvlist_alloc(), *root = fnvlist_alloc();
+	vdev_stat_t stats = { .vs_state = VDEV_STATE_HEALTHY };
+	fnvlist_add_uint64_array(root, ZPOOL_CONFIG_VDEV_STATS,
+	    (uint64_t *)&stats, sizeof (stats) / sizeof (uint64_t));
+	fnvlist_add_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, root);
+	fnvlist_add_uint64(config, ZPOOL_CONFIG_POOL_GUID, guid);
+	bool healthy = true;
+	CHECK(check_pool_health(config, guid, &healthy) != 0 && !healthy);
+	fnvlist_add_uint64(config, ZPOOL_CONFIG_ERRCOUNT, 0);
+	CHECK(check_pool_health(config, guid, &healthy) == 0 && healthy);
+	CHECK(check_pool_health(config, guid + 1, &healthy) == ESTALE && !healthy);
+	/* Suspension is indicated by presence, even for failmode=wait (0). */
+	fnvlist_add_uint64(config, ZPOOL_CONFIG_SUSPENDED, 0);
+	CHECK(check_pool_health(config, guid, &healthy) == 0 && !healthy);
+	fnvlist_remove(config, ZPOOL_CONFIG_SUSPENDED);
+	fnvlist_add_uint64(config, ZPOOL_CONFIG_ERRCOUNT, 1);
+	CHECK(check_pool_health(config, guid, &healthy) == 0 && !healthy);
+	fnvlist_add_uint64(config, ZPOOL_CONFIG_ERRCOUNT, 0);
+	stats.vs_checksum_errors = 1;
+	fnvlist_add_uint64_array(root, ZPOOL_CONFIG_VDEV_STATS,
+	    (uint64_t *)&stats, sizeof (stats) / sizeof (uint64_t));
+	fnvlist_add_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, root);
+	CHECK(check_pool_health(config, guid, &healthy) == 0 && !healthy);
+	nvlist_free(root);
+	nvlist_free(config);
+}
+
 int
 main(void)
 {
+	test_pool_health();
+	test_disconnect(true, false, 0);
+	test_disconnect(false, false, EIO);
+	test_disconnect(false, true, ESTALE);
 	alarm(15);
 	test_write_stream(COMPLETE);
 	test_write_stream(SHORT);

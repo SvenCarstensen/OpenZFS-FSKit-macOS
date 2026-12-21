@@ -6,7 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/zfs_context.h>
+#include <sys/spa.h>
 #include <sys/stat.h>
+#include <sys/vdev_impl.h>
 #include <unistd.h>
 
 #include "disk_pool_stubs.h"
@@ -194,6 +197,49 @@ check_degraded(const char *const paths[FSKIT_TEST_DISKS],
 }
 
 static void
+read_label(int fd, off_t offset, vdev_phys_t *phys, uint64_t expected_state)
+{
+	REQUIRE(pread(fd, phys, sizeof (*phys), offset) == sizeof (*phys));
+	nvlist_t *label;
+	CHECK(nvlist_unpack(phys->vp_nvlist, sizeof (phys->vp_nvlist), &label, 0), 0);
+	uint64_t state, txg;
+	CHECK(nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_STATE, &state), 0);
+	CHECK(nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_TXG, &txg), 0);
+	REQUIRE(state == expected_state && txg != 0);
+	nvlist_free(label);
+}
+
+static void
+check_destroy_requires_export(const char *const paths[FSKIT_TEST_DISKS],
+    const int fds[FSKIT_TEST_DISKS], uint64_t guid)
+{
+	/* The first descriptor is the replacement fixture. Restore a real
+	 * ACTIVE label at its original offset after exporting the pool. */
+	const off_t offset = offsetof(vdev_label_t, vl_vdev_phys);
+	vdev_phys_t active, exported;
+	read_label(fds[0], offset, &active, POOL_STATE_ACTIVE);
+	CHECK(fskit_pool_export(pool), 0);
+	read_label(fds[0], offset, &exported, POOL_STATE_EXPORTED);
+
+	REQUIRE(pwrite(fds[0], &active, sizeof (active), offset) == sizeof (active));
+	uint64_t writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_destroy_disks(pool, paths, fds, guid), EBUSY);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	REQUIRE(pwrite(fds[0], &exported, sizeof (exported), offset) ==
+	    sizeof (exported));
+
+	/* Simulate a label change after the initial read-only verification. */
+	fskit_test_disk_write_at_flush(FSKIT_TEST_DISKS, &active, sizeof (active),
+	    offset);
+	writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_destroy_disks(pool, paths, fds, guid), EBUSY);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	read_label(fds[0], offset, &active, POOL_STATE_ACTIVE);
+	REQUIRE(pwrite(fds[0], &exported, sizeof (exported), offset) ==
+	    sizeof (exported));
+}
+
+static void
 check_maintenance(const char *const paths[FSKIT_TEST_DISKS],
     const int fds[FSKIT_TEST_DISKS], int dirfd, uint64_t guid)
 {
@@ -273,7 +319,7 @@ check_maintenance(const char *const paths[FSKIT_TEST_DISKS],
 	CHECK(fskit_pool_open_disks(pool, reordered, pinned, 0, 0), 0);
 	check_status(rebuilt, FSKIT_TEST_DISKS);
 	verify_payload();
-	CHECK(fskit_pool_export(pool), 0);
+	check_destroy_requires_export(reordered, pinned, guid);
 
 	writes = fskit_test_disk_write_requests();
 	CHECK(fskit_pool_destroy_disks(pool, reordered, pinned, wrong_guid), EPERM);
@@ -332,7 +378,15 @@ main(int argc, char **argv)
 		paths[i] = fskit_test_disk_path(i);
 	const char *reordered[] = { paths[2], paths[1], paths[3], paths[0] };
 	int reordered_fds[] = { fds[2], fds[1], fds[3], fds[0] };
-	CHECK(fskit_pool_open_disks(pool, reordered, reordered_fds, 0, 0), 0);
+	uint64_t wrong_guid = guid == 1 ? 2 : 1;
+	uint64_t before_wrong_guid = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_open_disks_checked(pool, reordered, reordered_fds,
+	    wrong_guid, 0), EPERM);
+	CHECK(fskit_pool_open_disks_checked(pool, reordered, reordered_fds,
+	    wrong_guid, 1), EPERM);
+	REQUIRE(fskit_test_disk_write_requests() == before_wrong_guid);
+	CHECK(fskit_pool_open_disks_checked(pool, reordered, reordered_fds,
+	    guid, 1), 0);
 	check_status(paths, FSKIT_TEST_DISKS);
 	verify_payload();
 	CHECK(fskit_pool_export(pool), 0);
