@@ -11,6 +11,28 @@
 #define FSKIT_APP_GROUP "group.org.openzfsonosx.fskit"
 #endif
 
+/* Accept exact opaque bytes, or strictly canonical UTF-8 equivalents.
+ * Do not turn malformed replies into paths, case folds or substitutions. */
+bool
+fsr_name_matches(const char *requested, const char *stored)
+{
+	size_t len = strnlen(stored, ZFS_FSKIT_NAME_SIZE);
+	if (!len || len == ZFS_FSKIT_NAME_SIZE || memchr(stored, '/', len))
+		return (false);
+	if (strcmp(requested, stored) == 0)
+		return (true);
+	@autoreleasepool {
+		NSString *a = CFBridgingRelease(CFStringCreateWithBytes(NULL,
+		    (const UInt8 *)requested, strlen(requested),
+		    kCFStringEncodingUTF8, false));
+		NSString *b = CFBridgingRelease(CFStringCreateWithBytes(NULL,
+		    (const UInt8 *)stored, len, kCFStringEncodingUTF8, false));
+		return (a != nil && b != nil &&
+		    [a.precomposedStringWithCanonicalMapping isEqualToString:
+		    b.precomposedStringWithCanonicalMapping]);
+	}
+}
+
 /* Neither the host nor the path in a mount URL can select the endpoint. */
 int
 fsr_address(struct sockaddr_un *un)

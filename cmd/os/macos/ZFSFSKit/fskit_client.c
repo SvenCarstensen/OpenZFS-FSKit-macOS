@@ -48,6 +48,10 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	    ((dst || q->op == FSR_WRITE || q->op == FSR_WRITE_STREAM) &&
 	    p->value[0] > q->length)))
 		err = EPROTO;
+	if (!err && !p->error && (q->op == FSR_LOOKUP || q->op == FSR_RENAME) &&
+	    !fsr_name_matches(q->op == FSR_LOOKUP ? q->name : q->other,
+	    p->dirent.name))
+		err = EPROTO;
 	if (!err && q->op == FSR_READDIR_BATCH)
 		err = fsr_readdir_check_reply(q, p);
 	if (!err && !p->error && dst)
@@ -230,6 +234,16 @@ int
 zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *r, uint64_t dir,
     const char *name, uint64_t *obj, zfs_item_attrs_t *attr, bool *absent)
 {
+	char stored[ZFS_FSKIT_NAME_SIZE];
+	return (zfs_fskit_remote_lookup_resolved(r, dir, name, obj, attr,
+	    absent, stored));
+}
+
+int
+zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *r, uint64_t dir,
+    const char *name, uint64_t *obj, zfs_item_attrs_t *attr, bool *absent,
+    char *resolved)
+{
 	fsr_reply_t p = {0};
 	fsr_request_t q = { .op = FSR_LOOKUP, .obj = dir };
 	*absent = false;
@@ -243,6 +257,7 @@ zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *r, uint64_t dir,
 	if (!p.value[0] || p.value[1] ||
 	    (p.attr.obj_id && p.attr.obj_id != p.value[0]))
 		return (EPROTO);
+	(void) strlcpy(resolved, p.dirent.name, ZFS_FSKIT_NAME_SIZE);
 	*obj = p.value[0];
 	*attr = p.attr;
 	return (0);
@@ -468,9 +483,23 @@ int
 zfs_fskit_remote_rename(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
     uint64_t obj, uint64_t target, const char *other, uint64_t expected, bool replace)
 {
+	char stored[ZFS_FSKIT_NAME_SIZE];
+	return (zfs_fskit_remote_rename_resolved(r, dir, name, obj, target,
+	    other, expected, replace, stored));
+}
+
+int
+zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *r, uint64_t dir,
+    const char *name, uint64_t obj, uint64_t target, const char *other,
+    uint64_t expected, bool replace, char *resolved)
+{
 	fsr_request_t q = { .op = FSR_RENAME, .obj = dir, .value = obj,
 	    .target = target, .expected = expected, .flags = replace };
-	return (request(r, q, name, other, NULL));
+	fsr_reply_t p;
+	int err = request(r, q, name, other, &p);
+	if (err == 0)
+		(void) strlcpy(resolved, p.dirent.name, ZFS_FSKIT_NAME_SIZE);
+	return (err);
 }
 
 int

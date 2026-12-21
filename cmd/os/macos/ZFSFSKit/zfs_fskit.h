@@ -40,9 +40,12 @@ typedef struct zfs_item_attrs {
 	uint64_t	parent_id;	/* ZPL parent, canonical for directories */
 } zfs_item_attrs_t;
 
+/* Includes space for the terminating NUL. */
+#define	ZFS_FSKIT_NAME_SIZE	256
+
 /* A single directory entry returned by zfs_fskit_readdir_next(). */
 typedef struct zfs_dirent {
-	char		name[256];	/* entry name (NUL-terminated) */
+	char		name[ZFS_FSKIT_NAME_SIZE];	/* entry name (NUL-terminated) */
 	uint64_t	obj_id;		/* child DMU object number */
 	uint64_t	next_cookie;	/* opaque cursor for the next call */
 	int		is_dir;		/* 1 if directory, 0 otherwise */
@@ -224,6 +227,10 @@ int zfs_fskit_lookup(const char *_Nonnull poolname,
 int zfs_fskit_lookup_checked(const char *_Nonnull poolname, uint64_t dir_obj,
     const char *_Nonnull name, uint64_t *_Nonnull child_obj,
     bool *_Nonnull absent);
+/* On success, resolved receives the stored bytes (ZFS_FSKIT_NAME_SIZE). */
+int zfs_fskit_lookup_resolved(const char *_Nonnull poolname, uint64_t dir_obj,
+    const char *_Nonnull name, uint64_t *_Nonnull child_obj,
+    bool *_Nonnull absent, char *_Nonnull resolved);
 
 /*
  * Read one directory entry starting at 'cookie'.
@@ -304,6 +311,10 @@ int zfs_fskit_rename(const char *_Nonnull pool,
     uint64_t src_parent, const char *_Nonnull src_name, uint64_t src_obj,
     uint64_t dst_parent, const char *_Nonnull dst_name, uint64_t dst_obj,
     bool replace);
+int zfs_fskit_rename_resolved(const char *_Nonnull pool,
+    uint64_t src_parent, const char *_Nonnull src_name, uint64_t src_obj,
+    uint64_t dst_parent, const char *_Nonnull dst_name, uint64_t dst_obj,
+    bool replace, char *_Nonnull resolved);
 /* Call only after FSKit releases the final reference to the item. */
 int zfs_fskit_reclaim(const char *_Nonnull pool, uint64_t obj);
 /* Finish interrupted unlinks after import, before publishing any handles. */

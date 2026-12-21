@@ -7,7 +7,7 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460007u
+#define FSR_VERSION 0x5a460008u
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (1024u * 1024u)
 /* Larger contiguous writes only. Other request limits remain unchanged. */
@@ -30,16 +30,18 @@ enum fsr_op {
 typedef struct fsr_request {
 	uint32_t version, op, length, flags;
 	uint64_t obj, value, target, expected;
-	char name[256], other[256];
+	char name[ZFS_FSKIT_NAME_SIZE], other[ZFS_FSKIT_NAME_SIZE];
 } fsr_request_t;
 
 typedef struct fsr_reply {
 	uint32_t version, error;
 	uint64_t value[4];
 	zfs_item_attrs_t attr;
+	/* LOOKUP and RENAME also return the stored name here. */
 	zfs_dirent_t dirent;
 } fsr_reply_t;
 
+bool fsr_name_matches(const char *, const char *);
 int fsr_address(struct sockaddr_un *);
 int fsr_check_peer(int);
 int fsr_send(int, const void *, size_t);

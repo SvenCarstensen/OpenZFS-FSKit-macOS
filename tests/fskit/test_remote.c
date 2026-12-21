@@ -172,6 +172,96 @@ create_directory(zfs_fskit_remote_t *r, uint64_t parent, const char *name)
 }
 
 static void
+expect_resolved_name(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
+    uint64_t expected_obj, const char *expected_name)
+{
+	char resolved[sizeof (((zfs_dirent_t *)0)->name)];
+	zfs_item_attrs_t attr;
+	uint64_t found;
+	bool absent;
+	EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, name, &found, &attr,
+	    &absent, resolved), 0);
+	REQUIRE(!absent && found == expected_obj &&
+	    !strncmp(resolved, expected_name, sizeof (resolved)));
+}
+
+static void
+test_unicode_names(zfs_fskit_remote_t *r, uint64_t parent)
+{
+	static const char nfd[] =
+	    "20mmbox-c\u030Cr\u030Cs\u030Cr\u030Ce\u030Ca\u0301.stl";
+	static const char nfc[] = "20mmbox-\u010D\u0159\u0161\u0159\u011B\u00E1.stl";
+	static const char other[] = "\u6A21\u578B-\U0001F9EA #%.stl";
+	static const struct {
+		const char *name;
+		const char *alternate;
+	} names[] = {
+		{ nfd, nfc },
+		{ nfc, nfd },
+		{ other, other },
+	};
+	const char directory[] = "Ger\u00E4te";
+	const char alternate_directory[] = "Gera\u0308te";
+	const unsigned char payload[] = { 0x00, 0x7f, 0x80, 0xff };
+	uint64_t dir = create_directory(r, parent, directory);
+	uint64_t found;
+	expect_resolved_name(r, parent, alternate_directory, dir, directory);
+	EXPECT(zfs_fskit_remote_create(r, parent, alternate_directory,
+	    S_IFDIR | 0700, getuid(), getgid(), &found), EEXIST);
+
+	for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); i++) {
+		const char *name = names[i].name;
+		const char *alternate = names[i].alternate;
+		char renamed[64], renamed_alternate[64];
+		int length = snprintf(renamed, sizeof (renamed), "copy-%s", name);
+		REQUIRE(length > 0 && (size_t)length < sizeof (renamed));
+		length = snprintf(renamed_alternate, sizeof (renamed_alternate),
+		    "copy-%s", alternate);
+		REQUIRE(length > 0 && (size_t)length < sizeof (renamed_alternate));
+
+		uint64_t obj;
+		size_t actual, count;
+		zfs_readdir_entry_t entries[2];
+		EXPECT(zfs_fskit_remote_create(r, dir, name, S_IFREG | 0600,
+		    getuid(), getgid(), &obj), 0);
+		EXPECT(zfs_fskit_remote_write(r, obj, 0, sizeof (payload), payload,
+		    &actual), 0);
+		REQUIRE(actual == sizeof (payload));
+		expect_resolved_name(r, dir, name, obj, name);
+		expect_resolved_name(r, dir, alternate, obj, name);
+		EXPECT(zfs_fskit_remote_create(r, dir, alternate, S_IFREG | 0600,
+		    getuid(), getgid(), &found), EEXIST);
+		EXPECT(zfs_fskit_remote_readdir_batch(r, dir, 0, false, entries,
+		    2, &count), 0);
+		REQUIRE(count == 1 && entries[0].dirent.obj_id == obj &&
+		    !strcmp(entries[0].dirent.name, name));
+
+		EXPECT(zfs_fskit_remote_rename(r, dir, alternate, obj, dir, renamed,
+		    0, false), 0);
+		EXPECT(zfs_fskit_remote_lookup(r, dir, alternate, &found), ENOENT);
+		expect_resolved_name(r, dir, renamed_alternate, obj, renamed);
+		EXPECT(zfs_fskit_remote_readdir_batch(r, dir, 0, true, entries,
+		    2, &count), 0);
+		REQUIRE(count == 1 && entries[0].dirent.obj_id == obj &&
+		    !strcmp(entries[0].dirent.name, renamed));
+		REQUIRE(entries[0].attrs.obj_id == obj &&
+		    entries[0].attrs.size == sizeof (payload));
+		unsigned char contents[sizeof (payload)];
+		EXPECT(zfs_fskit_remote_read(r, obj, 0, sizeof (contents),
+		    contents, &actual), 0);
+		REQUIRE(actual == sizeof (payload) &&
+		    !memcmp(contents, payload, sizeof (payload)));
+
+		EXPECT(zfs_fskit_remote_remove(r, dir, renamed_alternate, obj), 0);
+		EXPECT(zfs_fskit_remote_reclaim(r, obj), 0);
+		EXPECT(zfs_fskit_remote_lookup(r, dir, renamed, &found), ENOENT);
+	}
+	EXPECT(zfs_fskit_remote_unlink(r, parent, alternate_directory, dir,
+	    true), 0);
+	EXPECT(zfs_fskit_remote_reclaim(r, dir), 0);
+}
+
+static void
 test_readdir_pages(zfs_fskit_remote_t *r, uint64_t dir, uint64_t file,
     uint64_t subdirectory, uint64_t symlink)
 {
@@ -463,6 +553,7 @@ main(int argc, char **argv)
 		EXPECT(zfs_fskit_remote_create_attrs(r, root, "folder", S_IFDIR | 0700,
 		    getuid(), getgid(), &dir, &attr), 0);
 		check_created(r, dir, &attr);
+		test_unicode_names(r, dir);
 		test_metadata_readers(r, dir);
 		EXPECT(zfs_fskit_remote_create_attrs(r, dir, "part", S_IFREG | 0600,
 		    getuid(), getgid(), &obj, &attr), 0);

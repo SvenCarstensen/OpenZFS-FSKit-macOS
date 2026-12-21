@@ -27,6 +27,9 @@ int zfs_fskit_remote_lookup(zfs_fskit_remote_t *, uint64_t, const char *,
  * true only for ENOENT confirmed by the name lookup itself. */
 int zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t *, zfs_item_attrs_t *, bool *);
+/* Resolved outputs hold ZFS_FSKIT_NAME_SIZE bytes including the NUL. */
+int zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint64_t *, zfs_item_attrs_t *, bool *, char *);
 int zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *, uint64_t, uint64_t,
     zfs_dirent_t *, zfs_item_attrs_t *_Nullable);
 int zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *, uint64_t, uint64_t,
@@ -57,6 +60,8 @@ int zfs_fskit_remote_unlink(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t, bool);
 int zfs_fskit_remote_rename(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t, uint64_t, const char *, uint64_t, bool);
+int zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint64_t, uint64_t, const char *, uint64_t, bool, char *);
 int zfs_fskit_remote_reclaim(zfs_fskit_remote_t *, uint64_t);
 int zfs_fskit_remote_sync(zfs_fskit_remote_t *);
 int zfs_fskit_remote_getxattr(zfs_fskit_remote_t *, uint64_t,

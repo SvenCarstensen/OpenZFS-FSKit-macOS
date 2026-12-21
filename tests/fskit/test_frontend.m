@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -36,8 +37,10 @@ struct fixture_parallel_metadata;
 
 struct zfs_fskit_remote {
 	struct fixture_parallel_metadata *parallel_metadata;
-	char name[256];
-	char alias[256];
+	char name[ZFS_FSKIT_NAME_SIZE];
+	char alias[ZFS_FSKIT_NAME_SIZE];
+	const char *equivalent_name;
+	const char *second_name;
 	uint32_t mode;
 	bool created;
 	bool linked;
@@ -54,6 +57,8 @@ struct zfs_fskit_remote {
 	struct fixture_parallel_writes *parallel_writes;
 	struct fixture_remainder *remainder;
 };
+
+static zfs_fskit_remote_t *local_name_lookup;
 
 static void
 wait_for_event(dispatch_semaphore_t event, const char *description)
@@ -172,7 +177,7 @@ zfs_fskit_remote_lookup(zfs_fskit_remote_t *remote, uint64_t dir,
 	assert(dir == root_object);
 	if (remote->disconnected)
 		return (ESTALE);
-	if (remote->second_lookup && strcmp(name, "other") == 0) {
+	if (remote->second_lookup && strcmp(name, remote->second_name ?: "other") == 0) {
 		*object = second_child_object;
 		return (0);
 	}
@@ -192,6 +197,24 @@ zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *remote, uint64_t dir,
 	*attrs = (zfs_item_attrs_t){0};
 	*missing = rc == ENOENT && !remote->unconfirmed_lookup;
 	return (rc == 0 ? fixture_getattr(remote, *object, attrs) : rc);
+}
+
+int
+zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *remote, uint64_t dir,
+    const char *name, uint64_t *object, zfs_item_attrs_t *attrs, bool *missing,
+    char *resolved)
+{
+	int rc = zfs_fskit_remote_lookup_attrs(remote, dir, name, object, attrs, missing);
+	if (rc == ENOENT && *missing && (remote->linked || remote->second_lookup) &&
+	    remote->equivalent_name != NULL &&
+	    strcmp(name, remote->equivalent_name) == 0) {
+		name = remote->second_lookup && remote->second_name != NULL ?
+		    remote->second_name : remote->name;
+		rc = zfs_fskit_remote_lookup_attrs(remote, dir, name, object, attrs, missing);
+	}
+	if (rc == 0)
+		strlcpy(resolved, name, sizeof (remote->name));
+	return (rc);
 }
 
 static int fixture_remainder_readdir(zfs_fskit_remote_t *, uint64_t, uint64_t,
@@ -346,16 +369,43 @@ zfs_fskit_remote_rename(zfs_fskit_remote_t *remote, uint64_t from,
     uint64_t over, bool replace)
 {
 	assert(from == root_object && to == root_object && object == child_object);
-	assert(over == 0 && !replace && remote->linked);
+	assert(remote->linked);
+	if (replace) {
+		assert(remote->second_lookup && over == second_child_object &&
+		    remote->second_name != NULL && strcmp(newName, remote->second_name) == 0);
+	} else {
+		assert(over == 0);
+	}
 	if (strcmp(remote->name, oldName) != 0)
 		return (ESTALE);
 	strlcpy(remote->name, newName, sizeof (remote->name));
+	if (replace)
+		remote->second_lookup = false;
 	return (remote->rename_error);
+}
+
+int
+zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *remote, uint64_t from,
+    const char *oldName, uint64_t object, uint64_t to, const char *newName,
+    uint64_t over, bool replace, char *resolved)
+{
+	if (replace && remote->second_name != NULL && remote->equivalent_name != NULL &&
+	    strcmp(newName, remote->equivalent_name) == 0)
+		newName = remote->second_name;
+	int rc = zfs_fskit_remote_rename(remote, from, oldName, object, to, newName,
+	    over, replace);
+	if (rc == 0)
+		strlcpy(resolved, newName, sizeof (remote->name));
+	return (rc);
 }
 
 int
 zfs_fskit_remote_reclaim(zfs_fskit_remote_t *remote, uint64_t object)
 {
+	if (object == second_child_object) {
+		assert(remote->second_name != NULL && !remote->second_lookup);
+		return (0);
+	}
 	assert(object == child_object);
 	reclaim_count++;
 	if (!remote->linked)
@@ -447,6 +497,15 @@ int zfs_fskit_getattr(const char *pool, uint64_t object, zfs_item_attrs_t *attrs
 }
 int zfs_fskit_lookup(const char *pool, uint64_t dir, const char *name,
     uint64_t *object) { abort(); }
+int
+zfs_fskit_lookup_resolved(const char *pool, uint64_t dir, const char *name,
+    uint64_t *object, bool *absent, char *resolved)
+{
+	assert(local_name_lookup != NULL && strcmp(pool, "Fixture") == 0);
+	zfs_item_attrs_t attrs;
+	return (zfs_fskit_remote_lookup_resolved(local_name_lookup, dir, name,
+	    object, &attrs, absent, resolved));
+}
 int zfs_fskit_readdir_batch(const char *pool, uint64_t dir, uint64_t cursor,
     bool with_attrs, zfs_readdir_entry_t *entries, size_t capacity,
     size_t *count) { abort(); }
@@ -459,6 +518,13 @@ int zfs_fskit_read(const char *pool, uint64_t object, off_t offset, size_t lengt
 @property (nonatomic) NSArray<NSString *> *taskOptions;
 @end
 @implementation FixtureOptions
+@end
+
+/* FSFileName initializers stop at NUL. Inject malformed data at the callback. */
+@interface FixtureNameData : NSObject
+@property (nonatomic) NSData *data;
+@end
+@implementation FixtureNameData
 @end
 
 @interface FixturePacker : NSObject
@@ -789,6 +855,188 @@ test_operations(FSTaskOptions *options)
 }
 
 static void
+test_filename_roundtrip(FSTaskOptions *options, NSData *bytes, const char *equivalent)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSFileName *name = [FSFileName nameWithData:bytes];
+	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
+	__block FSItem *child = nil;
+	[volume createItemNamed:name type:FSItemTypeFile inDirectory:root attributes:set
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && [used.data isEqual:bytes]);
+		child = item;
+	}];
+	assert(child != nil);
+	assert(strlen(remote->name) == bytes.length &&
+	    memcmp(remote->name, bytes.bytes, bytes.length) == 0);
+	[volume lookupItemNamed:name inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item == child && [used.data isEqual:bytes]);
+	}];
+	__block FSFileName *stored = name;
+	if (equivalent != NULL) {
+		remote->equivalent_name = equivalent;
+		FSFileName *query = [FSFileName nameWithCString:equivalent];
+		assert(![query.data isEqual:bytes]);
+		[volume lookupItemNamed:query inDirectory:root
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			assert(error == nil && item == child && [used.data isEqual:bytes]);
+			stored = used;
+		}];
+	}
+
+	FixturePacker *packer = [[FixturePacker alloc] init];
+	packer.names = [NSMutableArray array];
+	packer.capacity = 1;
+	FSItemGetAttributesRequest *get = [[FSItemGetAttributesRequest alloc] init];
+	get.wantedAttributes = FSItemAttributeFileID;
+	[volume enumerateDirectory:root startingAtCookie:FSDirectoryCookieInitial
+	    verifier:FSDirectoryVerifierInitial providingAttributes:get
+	    usingPacker:(FSDirectoryEntryPacker *)packer
+	    replyHandler:^(FSDirectoryVerifier verifier, NSError *error) {
+		assert(error == nil);
+	}];
+	assert(packer.names.count == 1 && [packer.names.firstObject.data isEqual:bytes]);
+	assert(packer.lastAttributes.fileID == child_object);
+
+	FSFileName *renamed = [FSFileName nameWithCString:"renamed"];
+	[volume renameItem:child inDirectory:root named:stored
+	    toNewName:renamed inDirectory:root overItem:nil
+	    replyHandler:^(FSFileName *used, NSError *error) {
+		assert(error == nil && [used.data isEqual:renamed.data]);
+	}];
+	assert(strcmp(remote->name, "renamed") == 0);
+	[volume renameItem:child inDirectory:root named:renamed toNewName:name
+	    inDirectory:root overItem:nil replyHandler:^(FSFileName *used, NSError *error) {
+		assert(error == nil && [used.data isEqual:bytes]);
+	}];
+	[volume removeItem:child named:packer.names.firstObject fromDirectory:root
+	    replyHandler:^(NSError *error) { assert(error == nil); }];
+	assert(!remote->linked);
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
+test_local_filename_lookup(FSTaskOptions *options, const char *query, const char *stored)
+{
+	zfs_fskit_remote_t fixture = {
+		.equivalent_name = query,
+		.mode = S_IFREG | 0600,
+		.created = true,
+		.linked = true,
+	};
+	assert(strlcpy(fixture.name, stored, sizeof (fixture.name)) < sizeof (fixture.name));
+	local_name_lookup = &fixture;
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture" poolGUID:fixture_guid];
+	FSItem *root = activate(volume, options);
+	NSData *expected = [NSData dataWithBytes:stored length:strlen(stored)];
+	[volume lookupItemNamed:[FSFileName nameWithCString:query] inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item != nil && [used.data isEqual:expected]);
+	}];
+	assert([volume finishWithForce:NO] == 0);
+	local_name_lookup = NULL;
+}
+
+static void
+test_rename_over_equivalent_filename(FSTaskOptions *options, const char *query,
+    const char *stored)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	remote->second_lookup = true;
+	remote->second_name = stored;
+	remote->equivalent_name = query;
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSFileName *source = [FSFileName nameWithCString:"source"];
+	FSFileName *destination = [FSFileName nameWithCString:query];
+	FSFileName *expected = [FSFileName nameWithCString:stored];
+	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
+	__block FSItem *child = nil;
+	[volume createItemNamed:source type:FSItemTypeFile inDirectory:root attributes:set
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil);
+		child = item;
+	}];
+	__block FSItem *replaced = nil;
+	[volume lookupItemNamed:destination inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && [used.data isEqual:expected.data]);
+		replaced = item;
+	}];
+	assert(child != nil && replaced != nil && child != replaced);
+	[volume renameItem:child inDirectory:root named:source toNewName:destination
+	    inDirectory:root overItem:replaced replyHandler:^(FSFileName *used, NSError *error) {
+		assert(error == nil && [used.data isEqual:expected.data]);
+	}];
+	assert(!remote->second_lookup && strcmp(remote->name, stored) == 0);
+	[volume lookupItemNamed:expected inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(error == nil && item == child && [used.data isEqual:expected.data]);
+	}];
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
+test_filenames(FSTaskOptions *options)
+{
+	const char nfd[] = "20mmbox-c\u030cr\u030cs\u030cr\u030ce\u030ca\u0301.stl";
+	const char nfc[] = "20mmbox-\u010d\u0159\u0161\u0159\u011b\u00e1.stl";
+	const char non_utf8[] = "native-\xff";
+	test_filename_roundtrip(options,
+	    [NSData dataWithBytes:nfd length:sizeof (nfd) - 1], nfc);
+	test_filename_roundtrip(options,
+	    [NSData dataWithBytes:nfc length:sizeof (nfc) - 1], nfd);
+	test_local_filename_lookup(options, nfd, nfc);
+	test_rename_over_equivalent_filename(options, nfd, nfc);
+	test_filename_roundtrip(options,
+	    [NSData dataWithBytes:non_utf8 length:sizeof (non_utf8) - 1], NULL);
+
+	char longest[NAME_MAX + 1];
+	memset(longest, 'a', sizeof (longest));
+	/* Finish the largest allowed name with a multibyte character. */
+	memcpy(longest + NAME_MAX - 2, "\xc3\xa9", 2);
+	test_filename_roundtrip(options, [NSData dataWithBytes:longest length:NAME_MAX], NULL);
+
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	assert(volume.maximumNameLength == NAME_MAX && !volume.truncatesLongNames);
+	FSItem *root = activate(volume, options);
+	FSItemSetAttributesRequest *set = [[FSItemSetAttributesRequest alloc] init];
+	/* The decomposed form of the same name is a byte over the limit. */
+	memcpy(longest + NAME_MAX - 2, "e\xcc\x81", 3);
+	FSFileName *too_long = [FSFileName nameWithBytes:longest length:sizeof (longest)];
+	FixtureNameData *embedded_nul = [[FixtureNameData alloc] init];
+	const char malformed[] = "name\0tail";
+	embedded_nul.data = [NSData dataWithBytes:malformed length:sizeof (malformed) - 1];
+	unsigned lookups = remote_lookup_count;
+	for (FSFileName *invalid in @[too_long, [FSFileName nameWithCString:""],
+	    [FSFileName nameWithCString:"folder/file"], (FSFileName *)embedded_nul]) {
+		int code = invalid == too_long ? ENAMETOOLONG : EINVAL;
+		[volume createItemNamed:invalid type:FSItemTypeFile inDirectory:root attributes:set
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			assert(item == nil && used == nil);
+			expect_error(error, code);
+		}];
+		[volume lookupItemNamed:invalid inDirectory:root
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			assert(item == nil && used == nil);
+			expect_error(error, code);
+		}];
+	}
+	assert(!remote->created && remote_lookup_count == lookups);
+	assert([volume finishWithForce:NO] == 0);
+}
+
+static void
 test_statistics(void)
 {
 	zfs_fskit_remote_t *remote;
@@ -1081,6 +1329,7 @@ main(void)
 		test_statistics();
 		assert(rmdir(dir) == 0);
 		test_links((FSTaskOptions *)options);
+		test_filenames((FSTaskOptions *)options);
 		test_directory_remainder((FSTaskOptions *)options);
 		test_parallel_writes((FSTaskOptions *)options);
 		test_parallel_metadata((FSTaskOptions *)options);

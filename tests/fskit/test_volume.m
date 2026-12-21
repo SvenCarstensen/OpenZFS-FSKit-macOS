@@ -59,6 +59,59 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 	CHECK(called == 9);
 }
 
+/* Finder looks up a decomposed path after creating its parent in NFC. */
+static void
+test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
+{
+	FSFileName *folder = [FSFileName nameWithCString:"Ger\u00E4te"];
+	FSFileName *alias = [FSFileName nameWithCString:"Gera\u0308te"];
+	FSFileName *file = [FSFileName nameWithCString:
+	    "20mmbox-c\u030Cr\u030Cs\u030Cr\u030Ce\u030Ca\u0301.stl"];
+	FSFileName *composed = [FSFileName nameWithCString:
+	    "20mmbox-\u010D\u0159\u0161\u0159\u011B\u00E1.stl"];
+	CHECK(![folder.data isEqual:alias.data] && ![file.data isEqual:composed.data]);
+	__block unsigned called = 0;
+	__block FSItem *dir, *item;
+	[volume lookupItemNamed:alias inDirectory:root
+	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
+		CHECK(!f && e.code == ENOENT); called++;
+	}];
+	[volume createItemNamed:folder type:FSItemTypeDirectory inDirectory:root
+	    attributes:[FSItemSetAttributesRequest new]
+	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
+		CHECK(!e && f && [n.data isEqual:folder.data]); dir = f; called++;
+	}];
+	[volume lookupItemNamed:alias inDirectory:root
+	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
+		CHECK(!e && f == dir && [n.data isEqual:folder.data]); called++;
+	}];
+	[volume createItemNamed:file type:FSItemTypeFile inDirectory:dir
+	    attributes:[FSItemSetAttributesRequest new]
+	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
+		CHECK(!e && f && [n.data isEqual:file.data]); item = f; called++;
+	}];
+	[volume writeContents:payload toFile:item atOffset:0
+	    replyHandler:^(size_t n, NSError *e) {
+		CHECK(!e && n == payload.length); called++;
+	}];
+	[volume lookupItemNamed:composed inDirectory:dir
+	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
+		CHECK(!e && f == item && [n.data isEqual:file.data]); item = f; called++;
+	}];
+	NSMutableData *read = [NSMutableData dataWithLength:payload.length];
+	[volume readFromFile:item offset:0 length:read.length intoBuffer:(id)read
+	    replyHandler:^(size_t n, NSError *e) {
+		CHECK(!e && n == payload.length && [read isEqual:payload]); called++;
+	}];
+	[volume removeItem:item named:composed fromDirectory:dir
+	    replyHandler:^(NSError *e) { CHECK(!e); called++; }];
+	[volume removeItem:dir named:alias fromDirectory:root
+	    replyHandler:^(NSError *e) { CHECK(!e); called++; }];
+	CHECK(called == 9);
+	printf("Finder Unicode path and %zu payload bytes verified\n",
+	    (size_t)payload.length);
+}
+
 static void
 test_mount(BOOL readOnly)
 {
@@ -104,6 +157,12 @@ test_mount(BOOL readOnly)
 			CHECK(e.code == EROFS);
 		}];
 	} else {
+		NSData *stl = [NSMutableData dataWithLength:684];
+		if ([NSProcessInfo.processInfo.arguments containsObject:@"--stdin-stl"]) {
+			stl = [[NSFileHandle fileHandleWithStandardInput] readDataOfLength:685];
+			CHECK(stl.length == 684);
+		}
+		test_finder_names(volume, root, stl);
 		test_metadata(volume, file);
 		NSData *payload = [@"native volume" dataUsingEncoding:NSUTF8StringEncoding];
 		[volume writeContents:payload toFile:file atOffset:0

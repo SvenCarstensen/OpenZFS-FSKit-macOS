@@ -283,7 +283,16 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
-Build 2426 runs the pool service with user-initiated QoS. The extension
+Build 2427 handles a Finder path whose components alternate between composed
+and decomposed UTF-8. For example, macOS can create the directory `Geräte`
+using NFC and look for it in NFD to create a child. An exact byte match
+wins. On a miss, the service tries the NFC and NFD spellings and returns
+the stored name to FSKit. A lookup that would match two different keys
+without an exact hit fails instead of selecting one. Existing entries and
+dataset properties are left in place. Names are case-sensitive, raw
+non-UTF-8 names remain byte-exact and components are limited to 255 bytes.
+
+The menu app runs the pool service with user-initiated QoS. The extension
 and service share one authenticated connection. Up to four reads, writes,
 attribute queries or extended attribute reads can run concurrently on
 independent objects. Each xattr read has its own bounded buffer. Opening

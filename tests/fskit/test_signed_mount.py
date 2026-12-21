@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from urllib.parse import unquote_to_bytes, urlsplit
 
 
@@ -182,6 +183,61 @@ def wait_ready(service, log, url):
     raise TestError(f"Timed out waiting for {log.name}.")
 
 
+def unicode_name_forms(name):
+    return tuple(unicodedata.normalize(form, name).encode("utf-8")
+                 for form in ("NFC", "NFD"))
+
+
+def verify_unicode_file(directory, names, original, payload):
+    for name in names:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not os.path.samestat(os.fstat(stream.fileno()), original):
+                raise TestError(f"The filename {name!r} resolved to a different file.")
+            if stream.read(len(payload) + 1) != payload:
+                raise TestError(f"The filename {name!r} returned different payload bytes.")
+
+
+def verify_unicode_absent(directory, names):
+    for name in names:
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        raise TestError(f"The removed name {name!r} still resolves.")
+
+
+def verify_unicode_names(root, payload):
+    directory_nfc, directory_nfd = unicode_name_forms("Geräte")
+    file_nfc, file_nfd = unicode_name_forms("20mmbox-čřšřěá.stl")
+    renamed_nfc, renamed_nfd = b"renamed-" + file_nfc, b"renamed-" + file_nfd
+
+    os.mkdir(directory_nfc, 0o700, dir_fd=root)
+    original_directory = os.stat(directory_nfc, dir_fd=root, follow_symlinks=False)
+    directory = os.open(directory_nfd, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=root)
+    try:
+        if not os.path.samestat(os.fstat(directory), original_directory):
+            raise TestError("The NFD directory path resolved to a different directory.")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(file_nfd, flags, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+            original = os.fstat(stream.fileno())
+            verify_unicode_file(directory, (file_nfc, file_nfd), original, payload)
+            os.rename(file_nfc, renamed_nfd, src_dir_fd=directory, dst_dir_fd=directory)
+            verify_unicode_absent(directory, (file_nfc, file_nfd))
+            verify_unicode_file(directory, (renamed_nfc, renamed_nfd), original, payload)
+        os.unlink(renamed_nfc, dir_fd=directory)
+        verify_unicode_absent(directory, (renamed_nfc, renamed_nfd))
+    finally:
+        os.close(directory)
+    os.rmdir(directory_nfd, dir_fd=root)
+    verify_unicode_absent(root, (directory_nfc, directory_nfd))
+
+
 class Fixture:
     def __init__(self, base, host, helper, mounts):
         base.mkdir(mode=0o700, exist_ok=True)
@@ -268,6 +324,7 @@ class Fixture:
                     stream.write(payload)
                     stream.flush()
                     os.fsync(stream.fileno())
+                verify_unicode_names(fd, payload)
             with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
                 if stream.read(len(payload) + 1) != payload:
                     raise TestError("The mounted pool returned different payload bytes.")
@@ -322,7 +379,7 @@ def main():
                 print(f"Helper PID {fixture.service.pid} remains running. Unmount the test volume "
                       "before stopping it or removing the fixture.", file=sys.stderr)
         return 1
-    print("Signed FSKit mount, payload write and read-only reimport passed.")
+    print("Signed FSKit mount, payload write, Unicode names and read-only reimport passed.")
     return 0
 
 

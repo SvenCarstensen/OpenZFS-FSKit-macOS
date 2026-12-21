@@ -35,6 +35,16 @@ The mock also checks single-use lookup attributes, confirmed negative
 lookups, partial failures and metadata invalidation. An eight-entry packer
 consumes 1,200 directory rows in 38 requests, plus a separate EOF probe.
 Extended attribute reads cover both sides of the old 512-byte threshold.
+Build 2427 tests Finder's composed/decomposed path sequence with `Geräte`
+and `20mmbox-čřšřěá.stl`. The [volume test](test_volume.m) uses the real
+callbacks, a private socket and a file-backed pool. It checks a negative
+lookup followed by creation, reading back the payload via the other spelling,
+then removing both entries. The [mutation test](test_mutations.c) also seeds
+two byte-distinct entries as they may occur on an imported dataset. It
+checks exact matches, rejects ambiguous aliases and exercises replacement.
+The optional [signed mount test](test_signed_mount.py) exercises the same
+name forms via POSIX directory descriptors after mount verification.
+
 The build 2426 [metadata fixture](test_parallel_metadata.inc) tests local
 open/close during a blocked write, concurrent xattr reads, same-object
 ordering, mutation barriers and cache lifetime after partial failures.

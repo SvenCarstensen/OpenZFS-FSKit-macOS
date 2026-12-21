@@ -593,10 +593,12 @@ struct lookup_attributes {
 		if (rc == 0 && item == nil) {
 			uint64_t child = 0;
 			zfs_item_attrs_t raw = {0};
+			bool missing = false;
+			char stored[ZFS_FSKIT_NAME_SIZE];
 			if (_remote != NULL) {
-				bool missing = false;
-				rc = zfs_fskit_remote_lookup_attrs(_remote, dir.object,
-				    component, &child, &raw, &missing);
+				rc = zfs_fskit_remote_lookup_resolved(_remote,
+				    dir.object, component, &child, &raw, &missing,
+				    stored);
 				if (rc == ENOENT && missing && key != nil) {
 					if (_negativeLookups.count >= metadataCacheLimit)
 						[_negativeLookups removeAllObjects];
@@ -604,10 +606,12 @@ struct lookup_attributes {
 					    @(NSProcessInfo.processInfo.systemUptime + metadataCacheLifetime);
 				}
 			} else {
-				rc = zfs_fskit_lookup(_poolName.UTF8String,
-				    dir.object, component, &child);
+				rc = zfs_fskit_lookup_resolved(_poolName.UTF8String,
+				    dir.object, component, &child, &missing, stored);
 			}
 			if (rc == 0 && child != 0) {
+				if (strcmp(component, stored) != 0)
+					name = [FSFileName nameWithCString:stored];
 				item = [self itemForObject:child parent:parent ? 0 : dir.object];
 				if (raw.obj_id == child)
 					[self cacheAttributes:&raw];
@@ -1185,8 +1189,12 @@ struct lookup_attributes {
 			rc = copy_component(destinationName, to, NO);
 		if (rc == 0) {
 			[self invalidateMetadata];
-			rc = zfs_fskit_remote_rename(_remote, source.object, from,
-			    zitem.object, destination.object, to, over.object, over != nil);
+			char stored[ZFS_FSKIT_NAME_SIZE];
+			rc = zfs_fskit_remote_rename_resolved(_remote, source.object,
+			    from, zitem.object, destination.object, to, over.object,
+			    over != nil, stored);
+			if (rc == 0 && strcmp(to, stored) != 0)
+				destinationName = [FSFileName nameWithCString:stored];
 		}
 		if (rc == 0 && over != zitem) {
 			zitem.parent = destination.object;

@@ -3,6 +3,7 @@
 #define	FSKIT_NO_POSIX_WRAPPER
 #include <sys/zfs_context.h>
 #include <sys/dmu.h>
+#include <sys/zap.h>
 
 #include "fskit_pool.h"
 #include "zfs_fskit.h"
@@ -52,6 +53,98 @@ verify_entry(const char *pool, uint64_t parent, const char *name,
 	uint64_t actual;
 	CHECK(zfs_fskit_lookup(pool, parent, name, &actual), 0);
 	REQUIRE(actual == expected);
+}
+
+/* Reproduce two distinct keys from an older, byte-sensitive writer.
+ * Only change the spelling of a regular fixture file in the same directory. */
+static void
+fixture_move_key(const char *pool, uint64_t dir, const char *from, const char *to)
+{
+	objset_t *os;
+	uint64_t entry;
+	dmu_tx_t *tx;
+	for (unsigned attempt = 0; ; attempt++) {
+		CHECK(dmu_objset_hold(pool, FTAG, &os), 0);
+		CHECK(zap_lookup(os, dir, from, 8, 1, &entry), 0);
+		tx = dmu_tx_create(os);
+		dmu_tx_hold_zap(tx, dir, B_FALSE, from);
+		dmu_tx_hold_zap(tx, dir, B_TRUE, to);
+		/* The object-set hold takes the pool configuration lock. */
+		int rc = dmu_tx_assign(tx, DMU_TX_NOWAIT);
+		if (rc == 0)
+			break;
+		dmu_tx_abort(tx);
+		dmu_objset_rele(os, FTAG);
+		REQUIRE(rc == ERESTART && attempt < 100);
+		usleep(10000);
+	}
+	CHECK(zap_add(os, dir, to, 8, 1, &entry, tx), 0);
+	CHECK(zap_remove(os, dir, from, tx), 0);
+	dmu_tx_commit(tx);
+	dmu_objset_rele(os, FTAG);
+}
+
+static void
+test_unicode_conflicts(const char *pool, uint64_t dir)
+{
+	const char *nfc = "\u00e4-\u00e9";
+	const char *nfd = "a\u0308-e\u0301";
+	const char *mixed = "\u00e4-e\u0301";
+	uint64_t a, b, obj;
+	char stored[ZFS_FSKIT_NAME_SIZE];
+	bool absent;
+	CHECK(zfs_fskit_create(pool, dir, nfc, S_IFREG | 0600, getuid(),
+	    getgid(), &a), 0);
+	CHECK(zfs_fskit_create(pool, dir, "other", S_IFREG | 0600, getuid(),
+	    getgid(), &b), 0);
+	verify_entry(pool, dir, mixed, a);
+	CHECK(zfs_fskit_link(pool, b, dir, nfd), EEXIST);
+	CHECK(zfs_fskit_unlink(pool, dir, nfd, b, false), ESTALE);
+	CHECK(zfs_fskit_rename_resolved(pool, dir, nfd, a, dir, nfc, 0,
+	    false, stored), 0);
+	REQUIRE(strcmp(stored, nfc) == 0);
+	fixture_move_key(pool, dir, "other", nfd);
+	verify_entry(pool, dir, nfc, a);
+	verify_entry(pool, dir, nfd, b);
+	CHECK(zfs_fskit_lookup_checked(pool, dir, mixed, &obj, &absent), EEXIST);
+	REQUIRE(!absent);
+	CHECK(zfs_fskit_unlink(pool, dir, mixed, a, false), EEXIST);
+	CHECK(zfs_fskit_unlink(pool, dir, nfc, b, false), ESTALE);
+	CHECK(zfs_fskit_rename(pool, dir, nfc, a, dir, mixed, 0, false), EEXIST);
+	verify_entry(pool, dir, nfc, a);
+	verify_entry(pool, dir, nfd, b);
+	CHECK(zfs_fskit_unlink(pool, dir, nfd, b, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, b), 0);
+	verify_entry(pool, dir, nfd, a);
+	CHECK(zfs_fskit_create(pool, dir, "replacement", S_IFREG | 0600,
+	    getuid(), getgid(), &b), 0);
+	CHECK(zfs_fskit_rename_resolved(pool, dir, "replacement", b, dir,
+	    nfd, a, true, stored), 0);
+	REQUIRE(strcmp(stored, nfc) == 0);
+	CHECK(zfs_fskit_reclaim(pool, a), 0);
+	verify_entry(pool, dir, nfc, b);
+	CHECK(zfs_fskit_unlink(pool, dir, mixed, b, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, b), 0);
+
+	/* NFC is 255 bytes. NFD expansion must not probe a truncated key. */
+	char limit[ZFS_FSKIT_NAME_SIZE];
+	memset(limit, 'q', sizeof (limit) - 3);
+	memcpy(limit + sizeof (limit) - 3, "\u00e9", 3);
+	const char *distinct[] = {
+		"\u00e9", "\u00c9", "e", "\u2460", "1", "\xff", limit
+	};
+	uint64_t ids[sizeof (distinct) / sizeof (distinct[0])];
+	for (size_t i = 0; i < sizeof (ids) / sizeof (ids[0]); i++) {
+		CHECK(zfs_fskit_create(pool, dir, distinct[i], S_IFREG | 0600,
+		    getuid(), getgid(), &ids[i]), 0);
+	}
+	verify_entry(pool, dir, "e\u0301", ids[0]);
+	verify_entry(pool, dir, "E\u0301", ids[1]);
+	for (size_t i = 0; i < sizeof (ids) / sizeof (ids[0]); i++) {
+		verify_entry(pool, dir, distinct[i], ids[i]);
+		CHECK(zfs_fskit_unlink(pool, dir, distinct[i], ids[i], false), 0);
+		CHECK(zfs_fskit_reclaim(pool, ids[i]), 0);
+	}
 }
 
 static void
@@ -112,6 +205,7 @@ main(int argc, char **argv)
 	    &objects_free, &objects_used), 0);
 	REQUIRE(bytes_free > 0 && bytes_used > 0 && objects_free > 0);
 	verify_entry(pool, root, "..", root);
+	test_unicode_conflicts(pool, root);
 
 	uint32_t uid = getuid(), gid = getgid();
 	/* A cached snapshot must reflect inheritance, not the caller's GID. */

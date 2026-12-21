@@ -254,6 +254,34 @@ test_oversized_reply(bool write)
 	zfs_fskit_remote_close(fixture.remote);
 }
 
+static void
+test_name_replies(void)
+{
+	CHECK(fsr_name_matches("Ger\u00e4te", "Gera\u0308te"));
+	CHECK(fsr_name_matches("Gera\u0308te", "Ger\u00e4te"));
+	CHECK(fsr_name_matches("\xff", "\xff"));
+	CHECK(!fsr_name_matches("\xff", "\xfe"));
+	CHECK(!fsr_name_matches("file", "File"));
+	CHECK(!fsr_name_matches("1", "\u2460"));
+	CHECK(!fsr_name_matches("item", "../item"));
+
+	for (unsigned i = 0; i < 3; i++) {
+		struct fixture f = fixture_open();
+		fsr_reply_t p = { .version = FSR_VERSION, .value = { 7 } };
+		if (i == 0)
+			memset(p.dirent.name, 'x', sizeof (p.dirent.name));
+		else if (i == 1)
+			strcpy(p.dirent.name, "wrong");
+		CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
+		uint64_t child;
+		CHECK(zfs_fskit_remote_lookup(f.remote, 1, "name", &child) ==
+		    EPROTO);
+		CHECK(zfs_fskit_remote_failed(f.remote));
+		CHECK(close(f.peer) == 0);
+		zfs_fskit_remote_close(f.remote);
+	}
+}
+
 #include "test_compact.inc"
 
 static void
@@ -280,6 +308,7 @@ main(void)
 	test_oversized_reply(false);
 	test_oversized_reply(true);
 	test_compact();
+	test_name_replies();
 	alarm(0);
 	return (EXIT_SUCCESS);
 }

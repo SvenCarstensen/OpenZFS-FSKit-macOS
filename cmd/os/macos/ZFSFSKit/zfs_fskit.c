@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <os/log.h>
+#include <CoreFoundation/CFString.h>
 /* Route C-level messages into the unified log (visible via `log stream`). */
 #define	FSKIT_LOG(fmt, ...) \
 	os_log(OS_LOG_DEFAULT, "ZFSFSKit: " fmt, ##__VA_ARGS__)
@@ -916,9 +917,86 @@ zfs_fskit_getattr(const char *poolname, uint64_t obj,
 	return (rc);
 }
 
+/*
+ * Finder can create a directory using composed UTF-8 and then pass the
+ * decomposed path when creating its children. The writable ZPL dataset uses
+ * byte keys. Always prefer a literal hit, even on imported datasets where
+ * both spellings already exist. Do not fold case, compatibility characters
+ * or opaque non-UTF-8 names. Probe at most two additional ZAP keys.
+ *
+ * The caller holds the bridge lock for the entire lookup or mutation.
+ * Return the key itself so a subsequent hold/update/remove uses its bytes.
+ */
+static int
+resolve_dirent(objset_t *os, uint64_t dir, const char *name, uint64_t *value,
+    char *resolved)
+{
+	_Static_assert(ZFS_FSKIT_NAME_SIZE == ZAP_MAXNAMELEN,
+	    "The name buffer must hold a complete ZAP key");
+	size_t len = strnlen(name, ZFS_FSKIT_NAME_SIZE);
+	if (len == ZFS_FSKIT_NAME_SIZE)
+		return (ENAMETOOLONG);
+	memcpy(resolved, name, len + 1);
+	int rc = zap_lookup(os, dir, name, sizeof (*value), 1, value);
+	if (rc != ENOENT)
+		return (rc);
+	const unsigned char *p = (const unsigned char *)name;
+	while (*p != 0 && *p < 0x80)
+		p++;
+	if (*p == 0)
+		return (ENOENT);
+
+	CFStringRef text = CFStringCreateWithBytes(kCFAllocatorDefault,
+	    (const UInt8 *)name, len, kCFStringEncodingUTF8, false);
+	if (text == NULL)
+		return (ENOENT);
+	CFMutableStringRef form = CFStringCreateMutableCopy(kCFAllocatorDefault,
+	    0, text);
+	CFRelease(text);
+	if (form == NULL)
+		return (ENOMEM);
+
+	const CFStringNormalizationForm forms[] = {
+		kCFStringNormalizationFormC, kCFStringNormalizationFormD
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(forms); i++) {
+		char key[ZFS_FSKIT_NAME_SIZE];
+		CFStringNormalize(form, forms[i]);
+		/* Normalization may expand beyond the ZPL component limit. */
+		if (!CFStringGetCString(form, key, sizeof (key),
+		    kCFStringEncodingUTF8) || !strcmp(key, name) ||
+		    !strcmp(key, resolved))
+			continue;
+		uint64_t candidate;
+		int err = zap_lookup(os, dir, key, sizeof (candidate), 1,
+		    &candidate);
+		if (err == ENOENT)
+			continue;
+		if (err != 0 || rc == 0) {
+			/* Two equivalent keys and no literal hit are ambiguous. */
+			rc = err != 0 ? err : EEXIST;
+			break;
+		}
+		*value = candidate;
+		(void) strlcpy(resolved, key, ZFS_FSKIT_NAME_SIZE);
+		rc = 0;
+	}
+	CFRelease(form);
+	return (rc);
+}
+
 int
 zfs_fskit_lookup_checked(const char *poolname, uint64_t dir_obj,
     const char *name, uint64_t *child_obj, bool *absent)
+{
+	char resolved[ZFS_FSKIT_NAME_SIZE];
+	return (zfs_fskit_lookup_resolved(poolname, dir_obj, name, child_obj,
+	    absent, resolved));
+}
+
+int
+zfs_fskit_lookup_resolved(const char *poolname, uint64_t dir_obj,
+    const char *name, uint64_t *child_obj, bool *absent, char *resolved)
 {
 	*absent = false;
 	objset_t *os;
@@ -937,12 +1015,14 @@ zfs_fskit_lookup_checked(const char *poolname, uint64_t dir_obj,
 			rc = ENOTDIR;
 		if (rc == 0 && strcmp(name, ".") == 0) {
 			*child_obj = dir_obj;
+			(void) strlcpy(resolved, ".", ZFS_FSKIT_NAME_SIZE);
 		} else if (rc == 0 && strcmp(name, "..") == 0) {
+			(void) strlcpy(resolved, "..", ZFS_FSKIT_NAME_SIZE);
 			rc = sa_lookup(hdl, table[ZPL_PARENT], child_obj,
 			    sizeof (*child_obj));
 		} else if (rc == 0) {
 			uint64_t raw_val;
-			rc = zap_lookup(os, dir_obj, name, 8, 1, &raw_val);
+			rc = resolve_dirent(os, dir_obj, name, &raw_val, resolved);
 			*absent = rc == ENOENT;
 			if (rc == 0)
 				*child_obj = ZFS_DIRENT_OBJ(raw_val);
@@ -1619,10 +1699,13 @@ validate_component(const char *name)
 }
 
 static int
-expect_dirent(objset_t *os, uint64_t dir, const char *name, uint64_t obj)
+expect_dirent(objset_t *os, uint64_t dir, const char *name, uint64_t obj,
+    char *resolved)
 {
+	char scratch[ZFS_FSKIT_NAME_SIZE];
 	uint64_t value;
-	int error = zap_lookup(os, dir, name, sizeof (value), 1, &value);
+	int error = resolve_dirent(os, dir, name, &value,
+	    resolved != NULL ? resolved : scratch);
 	if (error == ENOENT)
 		return (obj == 0 ? 0 : ENOENT);
 	if (error == 0 && ZFS_DIRENT_OBJ(value) != obj)
@@ -1790,7 +1873,7 @@ create_item(const char *pool, uint64_t parent, const char *name,
 		error = EEXIST;
 		goto out;
 	}
-	error = expect_dirent(ds->os, parent, name, 0);
+	error = expect_dirent(ds->os, parent, name, 0, NULL);
 	if (error != 0)
 		goto out;
 	if (dir.flags & ZFS_INHERIT_ACE) {
@@ -2283,7 +2366,7 @@ zfs_fskit_link(const char *pool, uint64_t obj, uint64_t parent,
 		error = EEXIST;
 		goto out;
 	}
-	error = expect_dirent(ds->os, parent, name, 0);
+	error = expect_dirent(ds->os, parent, name, 0, NULL);
 	if (error == 0)
 		error = mutation_item_open(ds, obj, &item);
 	if (error != 0)
@@ -2350,8 +2433,11 @@ zfs_fskit_unlink(const char *pool, uint64_t parent, const char *name,
 	error = mutation_dir_open(ds, parent, &dir);
 	if (error == 0 && (dir.flags & ZFS_APPENDONLY))
 		error = EPERM;
-	if (error == 0)
-		error = expect_dirent(ds->os, parent, name, expected_obj);
+	char stored[ZFS_FSKIT_NAME_SIZE];
+	if (error == 0) {
+		error = expect_dirent(ds->os, parent, name, expected_obj, stored);
+		name = stored;
+	}
 	if (error == 0)
 		error = mutation_item_open(ds, expected_obj, &item);
 	if (error == 0)
@@ -2433,6 +2519,17 @@ zfs_fskit_rename(const char *pool,
     uint64_t src_parent, const char *src_name, uint64_t src_obj,
     uint64_t dst_parent, const char *dst_name, uint64_t dst_obj, bool replace)
 {
+	char resolved[ZFS_FSKIT_NAME_SIZE];
+	return (zfs_fskit_rename_resolved(pool, src_parent, src_name, src_obj,
+	    dst_parent, dst_name, dst_obj, replace, resolved));
+}
+
+int
+zfs_fskit_rename_resolved(const char *pool,
+    uint64_t src_parent, const char *src_name, uint64_t src_obj,
+    uint64_t dst_parent, const char *dst_name, uint64_t dst_obj, bool replace,
+    char *resolved)
+{
 	int error = validate_component(src_name);
 	if (error == 0)
 		error = validate_component(dst_name);
@@ -2447,23 +2544,36 @@ zfs_fskit_rename(const char *pool,
 	mutation_item_t from = {0}, to = {0}, moving = {0}, target = {0};
 	mutation_item_t *dest_dir = same_dir ? &from : &to;
 	error = mutation_dir_open(ds, src_parent, &from);
-	if (error == 0)
-		error = expect_dirent(ds->os, src_parent, src_name, src_obj);
+	char stored[ZFS_FSKIT_NAME_SIZE];
+	if (error == 0) {
+		error = expect_dirent(ds->os, src_parent, src_name, src_obj,
+		    stored);
+		src_name = stored;
+	}
 	if (error == 0 && !same_dir)
 		error = mutation_dir_open(ds, dst_parent, &to);
 	if (error != 0)
 		goto out;
-	if (same_dir && strcmp(src_name, dst_name) == 0) {
-		error = dst_obj == 0 || dst_obj == src_obj ? 0 : ESTALE;
-		goto out;
-	}
 	if (dst_parent == ds->root_obj && strcmp(dst_name, ".zfs") == 0) {
 		error = EEXIST;
 		goto out;
 	}
-	error = expect_dirent(ds->os, dst_parent, dst_name, dst_obj);
+	uint64_t existing;
+	error = resolve_dirent(ds->os, dst_parent, dst_name, &existing, resolved);
+	if (error == ENOENT && dst_obj == 0) {
+		error = 0;
+	} else if (error == 0) {
+		/* A different spelling of the same entry is a no-op. */
+		if (same_dir && !strcmp(src_name, resolved)) {
+			error = dst_obj == 0 || dst_obj == src_obj ? 0 : ESTALE;
+			goto out;
+		}
+		if (ZFS_DIRENT_OBJ(existing) != dst_obj)
+			error = dst_obj == 0 ? EEXIST : ESTALE;
+	}
 	if (error != 0 || dst_obj == src_obj)
 		goto out;
+	dst_name = resolved;
 	if (from.size == 2 || (dst_obj != 0 && dest_dir->size == 2)) {
 		error = EIO;
 		goto out;

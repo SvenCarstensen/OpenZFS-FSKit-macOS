@@ -141,7 +141,8 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 			return (ENOTDIR);
 		bool absent = false;
 		int err = q->op == FSR_ROOT ? zfs_fskit_root_obj(pool, v) :
-		    zfs_fskit_lookup_checked(pool, q->obj, q->name, v, &absent);
+		    zfs_fskit_lookup_resolved(pool, q->obj, q->name, v,
+		    &absent, p->dirent.name);
 		v[1] = absent;
 		return (err ? err : remember(pool, handles, *v, NULL, 0,
 		    &p->attr));
@@ -277,8 +278,9 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 			return (ESTALE);
 		if (replaced)
 			replaced->may_be_unlinked = true;
-		return (zfs_fskit_rename(pool, q->obj, q->name, q->value,
-		    q->target, q->other, q->expected, q->flags != 0));
+		return (zfs_fskit_rename_resolved(pool, q->obj, q->name,
+		    q->value, q->target, q->other, q->expected, q->flags != 0,
+		    p->dirent.name));
 	}
 	case FSR_RECLAIM: {
 		int err = h->may_be_unlinked ? reclaim_handle(pool, h) : 0;
