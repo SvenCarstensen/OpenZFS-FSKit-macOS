@@ -8,6 +8,7 @@
 #import "DirectoryRemainder.h"
 #include <errno.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -129,7 +130,6 @@ struct lookup_attributes {
 	NSMutableSet<NSNumber *> *_pendingReclaims;
 	NSMutableDictionary<NSNumber *, NSData *> *_lookupAttributes;
 	NSMutableDictionary<NSArray *, NSNumber *> *_negativeLookups;
-	NSMutableData *_xattrBuffer;
 }
 
 - (instancetype)initWithPoolName:(NSString *)poolName poolGUID:(uint64_t)poolGUID
@@ -175,7 +175,7 @@ struct lookup_attributes {
 		zfs_fskit_remote_close(_remote);
 }
 
-/* File transfers and remote getattr pin the volume through _activeIO.
+/* File transfers and remote attribute reads pin the volume through _activeIO.
  * They leave the group before a callback and never re-enter the monitor
  * while holding a group lease. Mutations and teardown drain the group
  * under the monitor. */
@@ -254,6 +254,24 @@ struct lookup_attributes {
 	[_negativeLookups removeAllObjects];
 }
 
+- (void)invalidateAttributesForObject:(uint64_t)object
+{
+	[_lookupAttributes removeObjectForKey:@(object)];
+	ZFSDirectoryRemainderInvalidateAttributes(&_directoryRemainder, object);
+}
+
+- (void)cacheAttributes:(const zfs_item_attrs_t *)raw
+{
+	struct lookup_attributes snapshot = {
+		.attrs = *raw,
+		.expires = NSProcessInfo.processInfo.systemUptime + metadataCacheLifetime,
+	};
+	if (_lookupAttributes.count >= metadataCacheLimit)
+		[_lookupAttributes removeAllObjects];
+	_lookupAttributes[@(raw->obj_id)] = [NSData dataWithBytes:&snapshot
+	    length:sizeof (snapshot)];
+}
+
 - (void)invalidateMetadataIfRemoteFailed
 {
 	if (_remote != NULL && zfs_fskit_remote_failed(_remote))
@@ -300,7 +318,6 @@ struct lookup_attributes {
 		}
 		[_items removeAllObjects];
 		[_pendingReclaims removeAllObjects];
-		_xattrBuffer = nil;
 		_finished = YES;
 		return (0);
 	}
@@ -528,10 +545,11 @@ struct lookup_attributes {
 		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
 			if ([newAttributes isValid:FSItemAttributeSize]) {
-				[self invalidateMetadata];
-				bool consumed;
+				[self invalidateAttributesForObject:zitem.object];
+				bool consumed = false;
 				rc = zfs_fskit_remote_truncate_getattr(_remote,
 				    zitem.object, newAttributes.size, &raw, &consumed);
+				[self invalidateMetadataIfRemoteFailed];
 				if (consumed)
 					newAttributes.consumedAttributes = FSItemAttributeSize;
 			} else {
@@ -591,17 +609,8 @@ struct lookup_attributes {
 			}
 			if (rc == 0 && child != 0) {
 				item = [self itemForObject:child parent:parent ? 0 : dir.object];
-				if (raw.obj_id == child) {
-					struct lookup_attributes snapshot = {
-						.attrs = raw,
-						.expires = NSProcessInfo.processInfo.systemUptime +
-						    metadataCacheLifetime,
-					};
-					if (_lookupAttributes.count >= metadataCacheLimit)
-						[_lookupAttributes removeAllObjects];
-					_lookupAttributes[@(child)] = [NSData dataWithBytes:&snapshot
-					    length:sizeof (snapshot)];
-				}
+				if (raw.obj_id == child)
+					[self cacheAttributes:&raw];
 			}
 		}
 		if (rc == 0 && item == nil)
@@ -642,7 +651,6 @@ struct lookup_attributes {
     replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
-		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		int rc = (modes & FSVolumeOpenModesWrite) ? [self mutationError] : 0;
 		if (rc == 0 && [self liveItem:item] == nil)
 			rc = ESTALE;
@@ -654,7 +662,6 @@ struct lookup_attributes {
      replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
-		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		reply(posix_error([self liveItem:item] == nil ? ESTALE : 0));
 	}
 }
@@ -680,9 +687,9 @@ struct lookup_attributes {
 			return (write ? EFBIG : EINVAL);
 		if (length == 0)
 			return (0);
-		if (write)
-			[self invalidateMetadata];
 		object = live.object;
+		if (write)
+			[self invalidateAttributesForObject:object];
 		dispatch_group_enter(_activeIO);
 	}
 	@try {
@@ -729,7 +736,9 @@ struct lookup_attributes {
  * small SA. Never claim it or other unimplemented attributes to FSKit. */
 - (BOOL)xattrOperationsInhibited
 {
-	return (_remote == NULL);
+	@synchronized (self) {
+		return (_remote == NULL);
+	}
 }
 
 - (NSArray<FSFileName *> *)supportedXattrNamesForItem:(FSItem *)item
@@ -760,68 +769,78 @@ struct lookup_attributes {
 
 - (NSData *)readXattr:(FSFileName *)name ofItem:(FSItem *)item error:(int *)err
 {
-	ZFSItem *live = [self liveItem:item];
-	if (!live || !_remote) {
-		*err = live ? ENOTSUP : ESTALE;
-		return (nil);
-	}
+	zfs_fskit_remote_t *remote;
+	uint64_t object;
 	char key[NAME_MAX + 1];
-	if (name && (![self supportedXattr:name.data ofItem:item] ||
-	    copy_component(name, key, NO))) {
-		*err = ENOTSUP;
-		return (nil);
+	@synchronized (self) {
+		ZFSItem *live = [self liveItem:item];
+		remote = _remote;
+		if (live == nil || remote == NULL) {
+			*err = live == nil ? ESTALE : ENOTSUP;
+			return (nil);
+		}
+		if (name && (![self supportedXattr:name.data ofItem:item] ||
+		    copy_component(name, key, NO))) {
+			*err = ENOTSUP;
+			return (nil);
+		}
+		object = live.object;
+		dispatch_group_enter(_activeIO);
 	}
-	/* Reads are serialized under the volume monitor. Copy the returned
-	 * bytes so the next request can reuse the receive buffer. */
-	if (_xattrBuffer == nil)
-		_xattrBuffer = [NSMutableData dataWithLength:ZFS_FSKIT_XATTR_MAX];
-	size_t len = _xattrBuffer.length;
-	*err = name ? zfs_fskit_remote_getxattr(_remote, live.object,
-	    key, _xattrBuffer.mutableBytes, &len) : zfs_fskit_remote_listxattr(
-	    _remote, live.object, _xattrBuffer.mutableBytes, &len);
-	if (*err)
-		return (nil);
-	if (len > _xattrBuffer.length) {
-		*err = EPROTO;
-		return (nil);
+
+	void *buffer = malloc(ZFS_FSKIT_XATTR_MAX);
+	@try {
+		if (buffer == NULL) {
+			*err = ENOMEM;
+			return (nil);
+		}
+		size_t len = ZFS_FSKIT_XATTR_MAX;
+		@synchronized (_ioLocks[object % 64]) {
+			*err = name ? zfs_fskit_remote_getxattr(remote, object,
+			    key, buffer, &len) : zfs_fskit_remote_listxattr(
+			    remote, object, buffer, &len);
+		}
+		if (*err != 0)
+			return (nil);
+		if (len > ZFS_FSKIT_XATTR_MAX) {
+			*err = EPROTO;
+			return (nil);
+		}
+		return ([NSData dataWithBytes:buffer length:len]);
+	} @finally {
+		free(buffer);
+		dispatch_group_leave(_activeIO);
 	}
-	return ([NSData dataWithBytes:_xattrBuffer.bytes length:len]);
 }
 
 - (void)getXattrNamed:(FSFileName *)name ofItem:(FSItem *)item
          replyHandler:(void (^)(NSData *, NSError *))reply
 {
-	@synchronized (self) {
-		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
-		int rc = 0;
-		NSData *value = [self readXattr:name ofItem:item error:&rc];
-		reply(value, posix_error(rc));
-	}
+	int rc = 0;
+	NSData *value = [self readXattr:name ofItem:item error:&rc];
+	reply(value, posix_error(rc));
 }
 
 - (void)listXattrsOfItem:(FSItem *)item
             replyHandler:(void (^)(NSArray<FSFileName *> *, NSError *))reply
 {
-	@synchronized (self) {
-		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
-		int rc = 0;
-		NSData *data = [self readXattr:nil ofItem:item error:&rc];
-		NSMutableArray *names = [NSMutableArray array];
-		const char *bytes = data.bytes;
-		for (size_t n = 0; n < data.length; ) {
-			size_t len = strnlen(bytes + n, data.length - n);
-			if (!len || len == data.length - n) {
-				rc = EPROTO;
-				break;
-			}
-			FSFileName *name = [self supportedXattr:[NSData
-			    dataWithBytes:bytes + n length:len] ofItem:item];
-			if (name)
-				[names addObject:name];
-			n += len + 1;
+	int rc = 0;
+	NSData *data = [self readXattr:nil ofItem:item error:&rc];
+	NSMutableArray *names = [NSMutableArray array];
+	const char *bytes = data.bytes;
+	for (size_t n = 0; n < data.length; ) {
+		size_t len = strnlen(bytes + n, data.length - n);
+		if (!len || len == data.length - n) {
+			rc = EPROTO;
+			break;
 		}
-		reply(rc ? nil : names, posix_error(rc));
+		FSFileName *name = [self supportedXattr:[NSData
+		    dataWithBytes:bytes + n length:len] ofItem:item];
+		if (name)
+			[names addObject:name];
+		n += len + 1;
 	}
+	reply(rc ? nil : names, posix_error(rc));
 }
 
 - (void)setXattrNamed:(FSFileName *)name toData:(NSData *)value
@@ -840,8 +859,9 @@ struct lookup_attributes {
 		if (!rc)
 			rc = copy_component(name, key, NO);
 		if (!rc && policy == FSSetXattrPolicyDelete) {
-			[self invalidateMetadata];
+			[self invalidateAttributesForObject:live.object];
 			rc = zfs_fskit_remote_removexattr(_remote, live.object, key);
+			[self invalidateMetadataIfRemoteFailed];
 		} else if (!rc) {
 			uint32_t flags = 0;
 			switch (policy) {
@@ -853,9 +873,10 @@ struct lookup_attributes {
 			if (!rc && !value)
 				rc = EINVAL;
 			if (!rc) {
-				[self invalidateMetadata];
+				[self invalidateAttributesForObject:live.object];
 				rc = zfs_fskit_remote_setxattr(_remote, live.object, key,
 				    value.bytes, value.length, flags);
+				[self invalidateMetadataIfRemoteFailed];
 			}
 		}
 		reply(posix_error(rc));
@@ -1002,10 +1023,11 @@ struct lookup_attributes {
 			mode |= type == FSItemTypeDirectory ? 0700 : 0600;
 		}
 		uint64_t object = 0;
+		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
 			[self invalidateMetadata];
-			rc = zfs_fskit_remote_create(_remote, dir.object, component,
-			    mode, geteuid(), getegid(), &object);
+			rc = zfs_fskit_remote_create_attrs(_remote, dir.object,
+			    component, mode, geteuid(), getegid(), &object, &raw);
 		}
 		if (rc == 0 && object == 0)
 			rc = EIO;
@@ -1014,6 +1036,8 @@ struct lookup_attributes {
 			return;
 		}
 		dir.verifier = ++_lastVerifier;
+		if (raw.obj_id == object)
+			[self cacheAttributes:&raw];
 		newAttributes.consumedAttributes = consumed;
 		reply([self itemForObject:object parent:dir.object], name, nil);
 	}
@@ -1063,12 +1087,13 @@ struct lookup_attributes {
 		if (rc == 0 && (bytes.length == 0 || memchr(bytes.bytes, '\0', bytes.length)))
 			rc = EINVAL;
 		uint64_t object = 0;
+		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
 			[self invalidateMetadata];
 			memcpy(target, bytes.bytes, bytes.length);
 			target[bytes.length] = '\0';
-			rc = zfs_fskit_remote_symlink(_remote, dir.object, component,
-			    target, geteuid(), getegid(), &object);
+			rc = zfs_fskit_remote_symlink_attrs(_remote, dir.object,
+			    component, target, geteuid(), getegid(), &object, &raw);
 		}
 		if (rc == 0 && object == 0)
 			rc = EIO;
@@ -1077,6 +1102,8 @@ struct lookup_attributes {
 			return;
 		}
 		dir.verifier = ++_lastVerifier;
+		if (raw.obj_id == object)
+			[self cacheAttributes:&raw];
 		FSItemAttribute consumed = creation_ownership(newAttributes);
 		if ([newAttributes isValid:FSItemAttributeMode] &&
 		    (newAttributes.mode & ALLPERMS) == 0777)
@@ -1121,13 +1148,10 @@ struct lookup_attributes {
 			rc = zitem != nil && dir != nil ? copy_component(name, component, NO) : ESTALE;
 		if (rc == 0 && zitem.object == _root)
 			rc = EBUSY;
-		zfs_item_attrs_t raw = {0};
-		if (rc == 0)
-			rc = [self statObject:zitem.object into:&raw];
 		if (rc == 0) {
 			[self invalidateMetadata];
-			rc = zfs_fskit_remote_unlink(_remote, dir.object, component,
-			    zitem.object, S_ISDIR(raw.mode));
+			rc = zfs_fskit_remote_remove(_remote, dir.object, component,
+			    zitem.object);
 		}
 		if (rc == 0) {
 			dir.verifier = ++_lastVerifier;

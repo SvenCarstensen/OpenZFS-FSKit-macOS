@@ -29,6 +29,20 @@ ZFSDirectoryRemainderInvalidate(ZFSDirectoryRemainder *remainder)
 	remainder->count = 0;
 }
 
+static inline void
+ZFSDirectoryRemainderInvalidateAttributes(ZFSDirectoryRemainder *remainder,
+    uint64_t object)
+{
+	if (!remainder->position.with_attrs)
+		return;
+	for (size_t i = 0; i < remainder->count; i++) {
+		if (remainder->entries[i].dirent.obj_id == object) {
+			ZFSDirectoryRemainderInvalidate(remainder);
+			return;
+		}
+	}
+}
+
 static inline size_t
 ZFSDirectoryRemainderTake(ZFSDirectoryRemainder *remainder,
     ZFSDirectoryPosition position, zfs_readdir_entry_t *entries, bool *last_batch)

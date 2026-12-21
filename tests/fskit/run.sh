@@ -51,6 +51,7 @@ if [ "$mode" != handles ]; then
         "$suite/test_rpc_errors.c" "$src/fskit_rpc.m" -framework Foundation \
         -o "$work/rpc-errors"
     "$work/rpc-errors"
+    ./fskit-rpc-write-stream-test
     if [ "$mode" != copy ]; then
         ./fskit-activator-test "$work"
         python3 "$suite/test_ssds.py"

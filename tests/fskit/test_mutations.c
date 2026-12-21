@@ -114,6 +114,23 @@ main(int argc, char **argv)
 	verify_entry(pool, root, "..", root);
 
 	uint32_t uid = getuid(), gid = getgid();
+	/* A cached snapshot must reflect inheritance, not the caller's GID. */
+	uint64_t group, nested;
+	zfs_item_attrs_t initial, fresh;
+	CHECK(zfs_fskit_create(pool, root, "group", S_IFDIR | S_ISGID | 0750,
+	    uid, gid, &group), 0);
+	CHECK(zfs_fskit_create_attrs(pool, group, "nested", S_IFDIR | 0750,
+	    uid, gid + 1, &nested, &initial), 0);
+	CHECK(zfs_fskit_getattr(pool, nested, &fresh), 0);
+	REQUIRE(initial.obj_id == nested && initial.parent_id == group &&
+	    initial.gid == gid && initial.gid == fresh.gid &&
+	    initial.mode == fresh.mode && (initial.mode & S_ISGID) &&
+	    initial.nlink == 2 && initial.size == 2);
+	CHECK(zfs_fskit_unlink(pool, group, "nested", nested, true), 0);
+	CHECK(zfs_fskit_reclaim(pool, nested), 0);
+	CHECK(zfs_fskit_unlink(pool, root, "group", group, true), 0);
+	CHECK(zfs_fskit_reclaim(pool, group), 0);
+
 	CHECK(zfs_fskit_create(pool, root, "a", S_IFDIR | 0750, uid, gid, &a), 0);
 	CHECK(zfs_fskit_create(pool, root, "b", S_IFDIR | 0755, uid, gid, &b), 0);
 	CHECK(zfs_fskit_create(pool, a, "file", S_IFREG | 0640, uid, gid, &file), 0);

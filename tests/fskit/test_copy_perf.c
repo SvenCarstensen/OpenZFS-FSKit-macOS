@@ -175,8 +175,8 @@ small_files(zfs_fskit_remote_t *remote, uint64_t dir, bool write)
 	    SMALL_FILES, bytes, now() - start);
 }
 
-/* Keep the sequential interval separate from the eight-worker test.
- * Exercise full frames and one call that crosses the 4 MiB boundary. */
+/* Send the same single large request to both generations of the client.
+ * The older one splits this into synchronous frames internally. */
 static void
 sequential_file(zfs_fskit_remote_t *remote, uint64_t root, bool write)
 {
@@ -186,14 +186,7 @@ sequential_file(zfs_fskit_remote_t *remote, uint64_t root, bool write)
 	if (write) {
 		uint64_t file = create_item(remote, root, "stream", S_IFREG | 0600);
 		double start = now();
-		for (size_t offset = 0; offset < STREAM_SIZE; offset += STREAM_CHUNK) {
-			size_t bytes = STREAM_SIZE - offset;
-			bool last = bytes <= STREAM_CHUNK + 17;
-			write_bytes(remote, file, offset, expected + offset,
-			    last ? bytes : STREAM_CHUNK);
-			if (last)
-				break;
-		}
+		write_bytes(remote, file, 0, expected, STREAM_SIZE);
 		print_rate("Sequential write", 1, STREAM_SIZE, now() - start);
 	} else {
 		uint64_t file = lookup_item(remote, root, "stream");
@@ -205,6 +198,40 @@ sequential_file(zfs_fskit_remote_t *remote, uint64_t root, bool write)
 		free(got);
 	}
 	free(expected);
+}
+
+/* Emulate CREATE + first GETATTR + remove + final RECLAIM. Each name is
+ * new. Compare the same externally observable sequence in both builds. */
+static void
+metadata_cycle(zfs_fskit_remote_t *r, uint64_t parent)
+{
+	double start = now();
+	for (unsigned i = 0; i < SMALL_FILES; i++) {
+		char name[NAME_LEN];
+		file_name(name, i);
+		zfs_item_attrs_t attr;
+		uint64_t obj;
+#ifdef FSR_UNLINK_BY_HANDLE
+		CHECK(zfs_fskit_remote_create_attrs(r, parent, name, S_IFREG | 0600,
+		    getuid(), getgid(), &obj, &attr));
+#else
+		obj = create_item(r, parent, name, S_IFREG | 0600);
+		CHECK(zfs_fskit_remote_getattr(r, obj, &attr));
+#endif
+		REQUIRE(attr.obj_id == obj && attr.size == 0 &&
+		    S_ISREG(attr.mode) && attr.nlink == 1);
+#ifdef FSR_UNLINK_BY_HANDLE
+		CHECK(zfs_fskit_remote_remove(r, parent, name, obj));
+#else
+		CHECK(zfs_fskit_remote_getattr(r, obj, &attr));
+		CHECK(zfs_fskit_remote_unlink(r, parent, name, obj, S_ISDIR(attr.mode)));
+#endif
+		CHECK(zfs_fskit_remote_reclaim(r, obj));
+	}
+	double elapsed = now() - start;
+	REQUIRE(elapsed > 0);
+	printf("Create/stat/remove/reclaim: %.3f s, %.1f files/s (%u files)\n",
+	    elapsed, SMALL_FILES / elapsed, SMALL_FILES);
 }
 
 struct start_gate {
@@ -414,7 +441,11 @@ main(int argc, char **argv)
 		double start = now();
 		CHECK(zfs_fskit_remote_sync(remote));
 		printf("Sync: %.3f s\n", now() - start);
+		double start_stream = now();
 		sequential_file(remote, root, true);
+		CHECK(zfs_fskit_remote_sync(remote));
+		printf("Stream including sync: %.3f s\n", now() - start_stream);
+		metadata_cycle(remote, root);
 		CHECK(zfs_fskit_remote_sync(remote));
 	} else {
 		uint64_t small = lookup_item(remote, root, "small");

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: CDDL-1.0
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -344,6 +345,79 @@ test_handles(void)
 	return (0);
 }
 
+/* Compare the CREATE reply with a fresh read of the committed ZPL SA. */
+static void
+check_created(zfs_fskit_remote_t *r, uint64_t obj, const zfs_item_attrs_t *snap)
+{
+	zfs_item_attrs_t a;
+	EXPECT(zfs_fskit_remote_getattr(r, obj, &a), 0);
+	REQUIRE(a.obj_id == obj && snap->obj_id == obj &&
+	    snap->parent_id == a.parent_id && snap->mode == a.mode &&
+	    snap->uid == a.uid && snap->gid == a.gid && snap->size == a.size &&
+	    snap->flags == a.flags && snap->nlink == a.nlink);
+#define	CHECK_TIME(x) REQUIRE(snap->x.tv_sec == a.x.tv_sec && \
+	    snap->x.tv_nsec == a.x.tv_nsec)
+	CHECK_TIME(atime);
+	CHECK_TIME(mtime);
+	CHECK_TIME(ctime);
+	CHECK_TIME(btime);
+#undef CHECK_TIME
+}
+
+struct metadata_reader {
+	zfs_fskit_remote_t *remote;
+	uint64_t object;
+	unsigned char marker;
+};
+
+static void *
+read_metadata(void *arg)
+{
+	const struct metadata_reader *job = arg;
+	const char key[] = "com.apple.FinderInfo";
+	unsigned char value[32];
+	char names[128];
+	for (int i = 0; i < 48; i++) {
+		size_t len = sizeof (value);
+		EXPECT(zfs_fskit_remote_getxattr(job->remote, job->object,
+		    key, value, &len), 0);
+		REQUIRE(len == sizeof (value) && value[0] == job->marker &&
+		    value[len - 1] == job->marker);
+		len = sizeof (names);
+		EXPECT(zfs_fskit_remote_listxattr(job->remote, job->object,
+		    names, &len), 0);
+		REQUIRE(len == sizeof (key) && !memcmp(names, key, len));
+	}
+	return (NULL);
+}
+
+static void
+test_metadata_readers(zfs_fskit_remote_t *r, uint64_t parent)
+{
+	struct metadata_reader jobs[4];
+	pthread_t threads[4];
+	const char *names[] = { "tag-a", "tag-b", "tag-c", "tag-d" };
+	for (unsigned i = 0; i < 4; i++) {
+		unsigned char payload[32];
+		jobs[i].remote = r;
+		jobs[i].marker = i + 1;
+		memset(payload, jobs[i].marker, sizeof (payload));
+		EXPECT(zfs_fskit_remote_create(r, parent, names[i],
+		    S_IFREG | 0600, getuid(), getgid(), &jobs[i].object), 0);
+		EXPECT(zfs_fskit_remote_setxattr(r, jobs[i].object,
+		    "com.apple.FinderInfo", payload, sizeof (payload), 0), 0);
+	}
+	for (unsigned i = 0; i < 4; i++)
+		REQUIRE(pthread_create(&threads[i], NULL, read_metadata, &jobs[i]) == 0);
+	for (unsigned i = 0; i < 4; i++)
+		REQUIRE(pthread_join(threads[i], NULL) == 0);
+	for (unsigned i = 0; i < 4; i++) {
+		EXPECT(zfs_fskit_remote_remove(r, parent, names[i], jobs[i].object), 0);
+		EXPECT(zfs_fskit_remote_reclaim(r, jobs[i].object), 0);
+		EXPECT(zfs_fskit_remote_remove(r, parent, names[i], jobs[i].object), ESTALE);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -386,27 +460,33 @@ main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof (expected); i++)
 		expected[i] = (unsigned char)(i * 13 + i / 123);
 	if (!strcmp(argv[1], "write")) {
-		EXPECT(zfs_fskit_remote_create(r, root, "folder", S_IFDIR | 0700,
-		    getuid(), getgid(), &dir), 0);
-		EXPECT(zfs_fskit_remote_create(r, dir, "part", S_IFREG | 0600,
-		    getuid(), getgid(), &obj), 0);
+		EXPECT(zfs_fskit_remote_create_attrs(r, root, "folder", S_IFDIR | 0700,
+		    getuid(), getgid(), &dir, &attr), 0);
+		check_created(r, dir, &attr);
+		test_metadata_readers(r, dir);
+		EXPECT(zfs_fskit_remote_create_attrs(r, dir, "part", S_IFREG | 0600,
+		    getuid(), getgid(), &obj, &attr), 0);
+		check_created(r, obj, &attr);
+		EXPECT(zfs_fskit_remote_remove(r, root, "folder", dir), ENOTEMPTY);
 		EXPECT(zfs_fskit_remote_lookup(r, dir, "..", &a), 0);
 		REQUIRE(a == root);
 		EXPECT(zfs_fskit_remote_link(r, obj, dir, "hard"), 0);
 		EXPECT(zfs_fskit_remote_lookup(r, dir, "hard", &a), 0);
 		REQUIRE(a == obj);
-		EXPECT(zfs_fskit_remote_unlink(r, dir, "hard", obj, false), 0);
+		EXPECT(zfs_fskit_remote_remove(r, dir, "hard", obj), 0);
 		char target[FSR_MAX_LINK];
-		EXPECT(zfs_fskit_remote_symlink(r, dir, "soft", "../data",
-		    getuid(), getgid(), &a), 0);
+		EXPECT(zfs_fskit_remote_symlink_attrs(r, dir, "soft", "../data",
+		    getuid(), getgid(), &a, &attr), 0);
+		check_created(r, a, &attr);
+		EXPECT(zfs_fskit_remote_remove(r, dir, "soft", obj), ESTALE);
 		uint64_t nested = create_directory(r, dir, "nested");
 		test_readdir_pages(r, dir, obj, nested, a);
-		EXPECT(zfs_fskit_remote_unlink(r, dir, "nested", nested, true), 0);
+		EXPECT(zfs_fskit_remote_remove(r, dir, "nested", nested), 0);
 		EXPECT(zfs_fskit_remote_reclaim(r, nested), 0);
 		EXPECT(zfs_fskit_remote_readlink(r, a, target, 4), ERANGE);
 		EXPECT(zfs_fskit_remote_readlink(r, a, target, sizeof (target)), 0);
 		REQUIRE(!strcmp(target, "../data"));
-		EXPECT(zfs_fskit_remote_unlink(r, dir, "soft", a, false), 0);
+		EXPECT(zfs_fskit_remote_remove(r, dir, "soft", a), 0);
 		EXPECT(zfs_fskit_remote_reclaim(r, a), 0);
 		EXPECT(zfs_fskit_remote_write(r, obj, -1, 1, expected, &actual),
 		    EINVAL);

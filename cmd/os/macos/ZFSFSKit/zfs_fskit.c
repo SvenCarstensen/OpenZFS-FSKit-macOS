@@ -69,7 +69,7 @@
 /* Serializes namespace transactions, lookups, and write registration. */
 static pthread_rwlock_t bridge_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-/* Data I/O and getattr share a bridge lease. Take the object stripe first
+/* Data I/O, getattr and xattr reads share a lease. Take the stripe first
  * so a reader sees coherent size, timestamps and contents. Namespace,
  * other metadata, sync and teardown take the exclusive bridge lease. */
 static pthread_mutex_t data_locks[64];
@@ -1770,7 +1770,7 @@ initialize_created_item(writable_dataset_t *ds, uint64_t obj,
 static int
 create_item(const char *pool, uint64_t parent, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, const char *target,
-    size_t target_size, uint64_t *obj_out)
+    size_t target_size, uint64_t *obj_out, zfs_item_attrs_t *snapshot)
 {
 	*obj_out = 0;
 	bool is_dir = S_ISDIR(mode);
@@ -1865,8 +1865,22 @@ create_item(const char *pool, uint64_t parent, const char *name,
 	else
 		VERIFY0(dmu_object_free(ds->os, obj, tx));
 	error = commit_mutation(ds, tx, error);
-	if (error == 0)
+	if (error == 0) {
 		*obj_out = obj;
+		/* These are the exact SA values used above, including the final
+		 * inherited GID/mode. Publish only after successful commit. */
+		if (snapshot != NULL) {
+			struct timespec now = { .tv_sec = (time_t)timestamp[0],
+			    .tv_nsec = (long)timestamp[1] };
+			*snapshot = (zfs_item_attrs_t){
+				.obj_id = obj, .parent_id = parent, .mode = mode,
+				.uid = uid, .gid = gid, .flags = bsd_flags(flags),
+				.size = is_dir ? 2 : target_size,
+				.nlink = is_dir ? 2 : 1,
+				.atime = now, .mtime = now, .ctime = now, .btime = now,
+			};
+		}
+	}
 out:
 	mutation_item_close(&dir);
 	pthread_rwlock_unlock(&bridge_lock);
@@ -1877,18 +1891,36 @@ int
 zfs_fskit_create(const char *pool, uint64_t parent, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj_out)
 {
+	return (zfs_fskit_create_attrs(pool, parent, name, mode, uid, gid,
+	    obj_out, NULL));
+}
+
+int
+zfs_fskit_create_attrs(const char *pool, uint64_t parent, const char *name,
+    uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj_out,
+    zfs_item_attrs_t *snapshot)
+{
 	if (mode & ~(S_IFMT | ALLPERMS) ||
 	    (!S_ISDIR(mode) && !S_ISREG(mode))) {
 		*obj_out = 0;
 		return (EINVAL);
 	}
 	return (create_item(pool, parent, name, mode, uid, gid, NULL, 0,
-	    obj_out));
+	    obj_out, snapshot));
 }
 
 int
 zfs_fskit_symlink(const char *pool, uint64_t parent, const char *name,
     const char *target, uint32_t uid, uint32_t gid, uint64_t *obj_out)
+{
+	return (zfs_fskit_symlink_attrs(pool, parent, name, target, uid, gid,
+	    obj_out, NULL));
+}
+
+int
+zfs_fskit_symlink_attrs(const char *pool, uint64_t parent, const char *name,
+    const char *target, uint32_t uid, uint32_t gid, uint64_t *obj_out,
+    zfs_item_attrs_t *snapshot)
 {
 	size_t length = strnlen(target, MAXPATHLEN);
 	if (length == 0 || length == MAXPATHLEN) {
@@ -1896,7 +1928,7 @@ zfs_fskit_symlink(const char *pool, uint64_t parent, const char *name,
 		return (length == 0 ? EINVAL : ENAMETOOLONG);
 	}
 	return (create_item(pool, parent, name, S_IFLNK | 0777, uid, gid,
-	    target, length, obj_out));
+	    target, length, obj_out, snapshot));
 }
 
 int
@@ -2977,9 +3009,13 @@ zfs_fskit_getxattr(const char *pool, uint64_t obj, const char *name,
 	objset_t *os;
 	sa_attr_type_t *table;
 	bool held;
-	error = open_dataset_sa(pool, &os, &table, &held);
-	if (error != 0)
+	pthread_mutex_t *lock = data_lock(obj);
+	pthread_rwlock_rdlock(&bridge_lock);
+	error = open_dataset_sa_locked(pool, &os, &table, &held);
+	if (error != 0) {
+		pthread_mutex_unlock(lock);
 		return (error);
+	}
 	fskit_xattrs_t attrs = {0};
 	error = xattr_open(os, table, obj, false, held, &attrs);
 	if (error == 0) {
@@ -2991,6 +3027,7 @@ zfs_fskit_getxattr(const char *pool, uint64_t obj, const char *name,
 	}
 	xattr_close(&attrs);
 	close_dataset_sa(os, held);
+	pthread_mutex_unlock(lock);
 	return (error);
 }
 
@@ -3040,9 +3077,13 @@ zfs_fskit_listxattr(const char *pool, uint64_t obj, void *names, size_t *size)
 	objset_t *os;
 	sa_attr_type_t *table;
 	bool held;
-	int error = open_dataset_sa(pool, &os, &table, &held);
-	if (error != 0)
+	pthread_mutex_t *lock = data_lock(obj);
+	pthread_rwlock_rdlock(&bridge_lock);
+	int error = open_dataset_sa_locked(pool, &os, &table, &held);
+	if (error != 0) {
+		pthread_mutex_unlock(lock);
 		return (error);
+	}
 	fskit_xattrs_t attrs = {0};
 	nvlist_t *visible = NULL;
 	size_t length = 0;
@@ -3076,6 +3117,7 @@ zfs_fskit_listxattr(const char *pool, uint64_t obj, void *names, size_t *size)
 	nvlist_free(visible);
 	xattr_close(&attrs);
 	close_dataset_sa(os, held);
+	pthread_mutex_unlock(lock);
 	return (error);
 }
 

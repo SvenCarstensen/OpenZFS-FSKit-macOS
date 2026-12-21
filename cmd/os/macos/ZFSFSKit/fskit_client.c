@@ -45,10 +45,15 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	if (!err)
 		err = fsr_recv(r->fd, p, sizeof (*p));
 	if (!err && (p->version != FSR_VERSION || p->error > ELAST ||
-	    ((dst || q->op == FSR_WRITE) && p->value[0] > q->length)))
+	    ((dst || q->op == FSR_WRITE || q->op == FSR_WRITE_STREAM) &&
+	    p->value[0] > q->length)))
 		err = EPROTO;
+	if (!err && q->op == FSR_READDIR_BATCH)
+		err = fsr_readdir_check_reply(q, p);
 	if (!err && !p->error && dst)
 		err = fsr_recv(r->fd, dst, p->value[0]);
+	if (!err && !p->error && q->op == FSR_READDIR_BATCH)
+		err = fsr_readdir_unpack(q, p, dst);
 	if (err) {
 		atomic_store(&r->failed, true);
 		shutdown(r->fd, SHUT_RDWR);
@@ -273,20 +278,8 @@ zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *r, uint64_t dir,
 	    .flags = with_attrs ? FSR_READDIR_ATTRS : 0 };
 	fsr_reply_t p;
 	int err = exchange(r, &q, &p, NULL, entries);
-	if (!err) {
-		if (p.value[0] % sizeof (*entries))
-			return (EPROTO);
-		size_t n = p.value[0] / sizeof (*entries);
-		for (size_t i = 0; i < n; i++) {
-			const zfs_dirent_t *e = &entries[i].dirent;
-			if (!e->obj_id || !e->next_cookie || e->next_cookie == cookie ||
-			    !e->name[0] || !memchr(e->name, 0, sizeof (e->name)) ||
-			    (with_attrs && e->obj_id != entries[i].attrs.obj_id))
-				return (EPROTO);
-			cookie = e->next_cookie;
-		}
-		*count = n;
-	}
+	if (!err)
+		*count = p.value[1];
 	return (err);
 }
 
@@ -294,20 +287,46 @@ int
 zfs_fskit_remote_create(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj)
 {
+	zfs_item_attrs_t attrs;
+	return (zfs_fskit_remote_create_attrs(r, dir, name, mode, uid, gid,
+	    obj, &attrs));
+}
+
+int
+zfs_fskit_remote_create_attrs(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
+    uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj,
+    zfs_item_attrs_t *attrs)
+{
 	/* Ownership always derives from the service's local credentials. */
 	(void) uid;
 	(void) gid;
 	fsr_reply_t p;
 	fsr_request_t q = { .op = FSR_CREATE, .obj = dir, .flags = mode };
 	int err = request(r, q, name, NULL, &p);
-	if (!err)
+	if (!err) {
+		if (!p.value[0] || p.attr.obj_id != p.value[0] ||
+		    p.attr.parent_id != dir ||
+		    (p.attr.mode & S_IFMT) != (mode & S_IFMT))
+			return (EPROTO);
 		*obj = p.value[0];
+		*attrs = p.attr;
+	}
 	return (err);
 }
 
 int
 zfs_fskit_remote_symlink(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
     const char *target, uint32_t uid, uint32_t gid, uint64_t *obj)
+{
+	zfs_item_attrs_t attrs;
+	return (zfs_fskit_remote_symlink_attrs(r, dir, name, target, uid, gid,
+	    obj, &attrs));
+}
+
+int
+zfs_fskit_remote_symlink_attrs(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
+    const char *target, uint32_t uid, uint32_t gid, uint64_t *obj,
+    zfs_item_attrs_t *attrs)
 {
 	(void) uid;
 	(void) gid;
@@ -319,8 +338,14 @@ zfs_fskit_remote_symlink(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
 		return (ENAMETOOLONG);
 	fsr_reply_t p;
 	int err = exchange(r, &q, &p, target, NULL);
-	if (!err)
+	if (!err) {
+		if (!p.value[0] || p.attr.obj_id != p.value[0] ||
+		    p.attr.parent_id != dir ||
+		    !S_ISLNK(p.attr.mode))
+			return (EPROTO);
 		*obj = p.value[0];
+		*attrs = p.attr;
+	}
 	return (err);
 }
 
@@ -354,12 +379,14 @@ transfer(zfs_fskit_remote_t *r, uint64_t obj, off_t off, size_t length,
 	*actual = 0;
 	if (off < 0 || length > (uint64_t)(INT64_MAX - off))
 		return (EINVAL);
-	const size_t limit = src ? FSR_MAX_WRITE : FSR_MAX_IO;
+	const size_t limit = src ? FSR_MAX_WRITE_STREAM : FSR_MAX_IO;
 	while (*actual < length) {
 		size_t n = length - *actual;
-		fsr_request_t q = { .op = src ? FSR_WRITE : FSR_READ,
+		fsr_request_t q = { .op = FSR_READ,
 		    .obj = obj, .value = off + *actual,
 		    .length = n > limit ? limit : n };
+		if (src)
+			q.op = q.length > FSR_MAX_WRITE ? FSR_WRITE_STREAM : FSR_WRITE;
 		fsr_reply_t p;
 		int err = exchange(r, &q, &p, src ? src + *actual : NULL,
 		    dst ? dst + *actual : NULL);
@@ -417,6 +444,15 @@ zfs_fskit_remote_truncate_getattr(zfs_fskit_remote_t *r, uint64_t obj,
 	}
 	*consumed = p.value[0] != 0;
 	return (err);
+}
+
+int
+zfs_fskit_remote_remove(zfs_fskit_remote_t *r, uint64_t dir,
+    const char *name, uint64_t expected)
+{
+	fsr_request_t q = { .op = FSR_UNLINK, .obj = dir, .value = expected,
+	    .flags = FSR_UNLINK_BY_HANDLE };
+	return (request(r, q, name, NULL, NULL));
 }
 
 int

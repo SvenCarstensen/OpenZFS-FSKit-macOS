@@ -283,22 +283,32 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
-The menu app starts the pool service with user-initiated QoS. The extension
-and service share one authenticated connection. Up to four reads, writes
-or attribute requests on independent objects can run concurrently. Replies
-stay in request order. Namespace changes, sync, reclaim and disconnect wait
-for outstanding operations. Writes use frames of up to 4 MiB, reads up to
-1 MiB. Both endpoints request at least 256 KiB of local socket buffer space
-per direction when available. They send a header and payload together. A
-failed transfer reports confirmed bytes without replaying the write.
+Build 2426 runs the pool service with user-initiated QoS. The extension
+and service share one authenticated connection. Up to four reads, writes,
+attribute queries or extended attribute reads can run concurrently on
+independent objects. Each xattr read has its own bounded buffer. Opening
+and closing an item only checks its live handle and applicable write mode.
+Namespace changes, xattr updates, sync, reclaim and disconnect still wait
+for outstanding operations. Replies stay in request order.
 
-On a remote mount, the first lookup of a new handle can supply the next
-attribute request. Only confirmed missing names enter the negative cache.
-Each cache holds up to 64 entries for at most one second. Directory scans
-fetch up to 32 entries at a time and retain one unused batch tail for the
-same directory, verifier, cookie and attribute request. Pending mutations
-invalidate these results before they can change the underlying data.
-Extended attribute reads reuse a bounded 64 KiB receive buffer.
+Reads use frames of up to 1 MiB. Writes up to 4 MiB use a single direct
+frame. Larger calls use streams of at most 64 MiB with two alternating
+4 MiB buffers per active slot. The service can receive the next chunk
+while writing the current one. It stops applying data at the first error
+or short write, consumes the remaining frame and reports only confirmed
+bytes. If the connection fails, the client retains earlier complete replies
+and never replays an uncertain write.
+
+The first lookup of a new handle, file or directory creation and symlink
+creation can supply the next attribute request. Only confirmed missing
+names enter the negative cache. Each cache holds up to 64 entries for at
+most one second. Directory scans fetch up to 32 entries at a time, sending
+the actual name bytes and including attributes only when requested. A scan
+can reuse its remaining entries for the same directory, verifier, cookie
+and attribute request. Data and xattr changes invalidate snapshots for the
+affected object, including hard-link aliases. Namespace changes discard
+all cached results. Removal uses the type from the service handle and
+verifies the parent, name and object identity in the storage layer.
 
 The pool service reuses the active writable dataset and its system
 attribute table under the existing lifetime lock. File size changes

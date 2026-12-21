@@ -275,9 +275,15 @@ int zfs_fskit_statfs(const char *_Nonnull pool,
 int zfs_fskit_create(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, uint32_t mode, uint32_t uid, uint32_t gid,
     uint64_t *_Nonnull obj);
+int zfs_fskit_create_attrs(const char *_Nonnull pool, uint64_t parent,
+    const char *_Nonnull name, uint32_t mode, uint32_t uid, uint32_t gid,
+    uint64_t *_Nonnull obj, zfs_item_attrs_t *_Nullable attrs);
 int zfs_fskit_symlink(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, const char *_Nonnull target, uint32_t uid,
     uint32_t gid, uint64_t *_Nonnull obj);
+int zfs_fskit_symlink_attrs(const char *_Nonnull pool, uint64_t parent,
+    const char *_Nonnull name, const char *_Nonnull target, uint32_t uid,
+    uint32_t gid, uint64_t *_Nonnull obj, zfs_item_attrs_t *_Nullable attrs);
 /* target includes a trailing NUL. Returns ERANGE if capacity is too small. */
 int zfs_fskit_readlink(const char *_Nonnull pool, uint64_t obj,
     char *_Nonnull target, size_t capacity);

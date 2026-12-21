@@ -14,7 +14,8 @@ if BUILD_FSKIT
 
 noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
-	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test
+	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test \
+	fskit-rpc-write-stream-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h \
 	%D%/DirectoryRemainder.h
@@ -71,9 +72,19 @@ zfs_fskit_disks_LDFLAGS = -framework IOKit -framework CoreFoundation -framework 
 
 zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c
 zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
+zfs_fskit_pool_CFLAGS = $(AM_CFLAGS) -fblocks
 zfs_fskit_pool_OBJCFLAGS = -fobjc-arc
 zfs_fskit_pool_LDADD = $(ZFSFSKit_LDADD)
 zfs_fskit_pool_LDFLAGS = -framework Foundation $(zfs_fskit_disks_LDFLAGS)
+
+# The receiver fixture includes the service with a synthetic write backend.
+fskit_rpc_write_stream_test_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) \
+	tests/fskit/test_rpc_write_stream.c
+fskit_rpc_write_stream_test_CPPFLAGS = $(fskit_flags)
+fskit_rpc_write_stream_test_CFLAGS = $(zfs_fskit_pool_CFLAGS)
+fskit_rpc_write_stream_test_OBJCFLAGS = -fobjc-arc
+fskit_rpc_write_stream_test_LDADD = $(ZFSFSKit_LDADD)
+fskit_rpc_write_stream_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
 
 fskit_pool_test_SOURCES = $(fskit_pool) tests/fskit/test_pool.c
 fskit_pool_test_CPPFLAGS = $(fskit_flags)
@@ -177,7 +188,8 @@ clean-local:
 	rm -rf ZFSFSKit.appex
 
 dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
-	tests/fskit/test_remainder.inc \
+	tests/fskit/test_remainder.inc tests/fskit/test_parallel_metadata.inc \
+	tests/fskit/test_compact.inc \
 	tests/fskit/test_xattr_engine.h tests/fskit/test_rpc_errors.c \
 	tests/fskit/test_copy_perf.c tests/fskit/test_copy_perf.sh \
 	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \

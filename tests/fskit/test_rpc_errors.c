@@ -142,47 +142,91 @@ test_pipelined_reads(bool disconnect)
 }
 
 static void
-test_partial_write(void)
+test_write_stream(int error, size_t count, bool disconnect)
 {
-	enum { TAIL_SIZE = 16, COMMITTED_TAIL = 7 };
+	enum { TAIL_SIZE = 16 };
 	struct fixture fixture = fixture_open();
-	size_t length = FSR_MAX_WRITE + TAIL_SIZE;
+	size_t length = 2 * FSR_MAX_WRITE + TAIL_SIZE;
 	unsigned char *source = malloc(length);
 	unsigned char *received = malloc(FSR_MAX_WRITE);
 	CHECK(source != NULL && received != NULL);
 	memset(source, 'a', FSR_MAX_WRITE);
-	memset(source + FSR_MAX_WRITE, 'b', TAIL_SIZE);
+	memset(source + FSR_MAX_WRITE, 'b', FSR_MAX_WRITE);
+	memset(source + 2 * FSR_MAX_WRITE, 'c', TAIL_SIZE);
 	struct io_call call = { .remote = fixture.remote, .object = 42,
 	    .write = true, .buffer = source, .length = length,
 	    .actual = SIZE_MAX };
 	CHECK(pthread_create(&call.thread, NULL, perform_io, &call) == 0);
 
-	fsr_request_t request = receive_request(fixture.peer, FSR_WRITE,
-	    IO_OFFSET, FSR_MAX_WRITE);
+	fsr_request_t request = receive_request(fixture.peer, FSR_WRITE_STREAM,
+	    IO_OFFSET, length);
 	CHECK(request.obj == call.object);
-	CHECK(fsr_recv(fixture.peer, received, FSR_MAX_WRITE) == 0);
-	CHECK(memcmp(received, source, FSR_MAX_WRITE) == 0);
-	send_reply(fixture.peer, 0, FSR_MAX_WRITE);
-
-	request = receive_request(fixture.peer, FSR_WRITE,
-	    IO_OFFSET + FSR_MAX_WRITE, TAIL_SIZE);
-	CHECK(request.obj == call.object);
-	CHECK(fsr_recv(fixture.peer, received, TAIL_SIZE) == 0);
-	CHECK(memcmp(received, source + FSR_MAX_WRITE, TAIL_SIZE) == 0);
-	send_reply(fixture.peer, EIO, COMMITTED_TAIL);
+	/* Withhold the only reply until the full stream body has arrived. */
+	for (size_t offset = 0; offset < length; offset += FSR_MAX_WRITE) {
+		size_t n = MIN(length - offset, FSR_MAX_WRITE);
+		CHECK(fsr_recv(fixture.peer, received, n) == 0);
+		CHECK(memcmp(received, source + offset, n) == 0);
+	}
+	if (disconnect) {
+		fsr_reply_t reply = { .version = FSR_VERSION, .value = { count } };
+		CHECK(fsr_send(fixture.peer, &reply,
+		    offsetof(fsr_reply_t, attr)) == 0);
+		CHECK(close(fixture.peer) == 0);
+	} else {
+		send_reply(fixture.peer, error, count);
+	}
 
 	CHECK(pthread_join(call.thread, NULL) == 0);
-	CHECK(call.error == EIO);
-	CHECK(call.actual == FSR_MAX_WRITE + COMMITTED_TAIL);
-	CHECK(!zfs_fskit_remote_failed(fixture.remote));
-	/* A retry must leave bytes on the peer or block the client above. */
-	ssize_t pending = recv(fixture.peer, received, 1, MSG_DONTWAIT);
-	CHECK(pending == 0 || (pending < 0 &&
-	    (errno == EAGAIN || errno == EWOULDBLOCK)));
+	CHECK(zfs_fskit_remote_failed(fixture.remote) == disconnect);
+	CHECK(call.actual == (disconnect ? 0 : count));
+	if (disconnect) {
+		CHECK(call.error != 0);
+	} else {
+		CHECK(call.error == error);
+		/* A retry leaves bytes on the peer or blocks the client above. */
+		CHECK(recv(fixture.peer, received, 1, MSG_DONTWAIT) == -1);
+		CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+		CHECK(close(fixture.peer) == 0);
+	}
 	free(received);
 	free(source);
 	zfs_fskit_remote_close(fixture.remote);
+}
+
+/* A large call crossing the stream limit must retain the confirmed
+ * prefix if the following ordinary frame fails after a partial write. */
+static void
+test_stream_boundary(void)
+{
+	struct fixture fixture = fixture_open();
+	size_t length = FSR_MAX_WRITE_STREAM + 17;
+	unsigned char *source = calloc(1, length);
+	unsigned char *received = malloc(FSR_MAX_WRITE);
+	CHECK(source != NULL && received != NULL);
+	source[FSR_MAX_WRITE_STREAM - 1] = 'a';
+	source[FSR_MAX_WRITE_STREAM] = 'b';
+	struct io_call call = { .remote = fixture.remote, .object = 42,
+	    .write = true, .buffer = source, .length = length };
+	CHECK(pthread_create(&call.thread, NULL, perform_io, &call) == 0);
+	(void) receive_request(fixture.peer, FSR_WRITE_STREAM, IO_OFFSET,
+	    FSR_MAX_WRITE_STREAM);
+	for (size_t pos = 0; pos < FSR_MAX_WRITE_STREAM; pos += FSR_MAX_WRITE) {
+		CHECK(fsr_recv(fixture.peer, received, FSR_MAX_WRITE) == 0);
+		CHECK(!memcmp(source + pos, received, FSR_MAX_WRITE));
+	}
+	send_reply(fixture.peer, 0, FSR_MAX_WRITE_STREAM);
+	(void) receive_request(fixture.peer, FSR_WRITE,
+	    IO_OFFSET + FSR_MAX_WRITE_STREAM, 17);
+	CHECK(fsr_recv(fixture.peer, received, 17) == 0);
+	CHECK(!memcmp(source + FSR_MAX_WRITE_STREAM, received, 17));
+	send_reply(fixture.peer, ENOSPC, 3);
+	CHECK(pthread_join(call.thread, NULL) == 0);
+	CHECK(call.error == ENOSPC && call.actual == FSR_MAX_WRITE_STREAM + 3);
+	CHECK(!zfs_fskit_remote_failed(fixture.remote));
 	CHECK(close(fixture.peer) == 0);
+	free(received);
+	free(source);
+	zfs_fskit_remote_close(fixture.remote);
 }
 
 static void
@@ -210,6 +254,8 @@ test_oversized_reply(bool write)
 	zfs_fskit_remote_close(fixture.remote);
 }
 
+#include "test_compact.inc"
+
 static void
 timed_out(int signum)
 {
@@ -226,9 +272,14 @@ main(void)
 	alarm(15);
 	test_pipelined_reads(false);
 	test_pipelined_reads(true);
-	test_partial_write();
+	test_write_stream(0, 2 * FSR_MAX_WRITE + 16, false);
+	test_write_stream(0, FSR_MAX_WRITE + 7, false);
+	test_write_stream(EIO, FSR_MAX_WRITE + 7, false);
+	test_write_stream(0, FSR_MAX_WRITE, true);
+	test_stream_boundary();
 	test_oversized_reply(false);
 	test_oversized_reply(true);
+	test_compact();
 	alarm(0);
 	return (EXIT_SUCCESS);
 }

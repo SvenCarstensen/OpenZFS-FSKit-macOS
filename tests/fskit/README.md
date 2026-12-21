@@ -35,12 +35,28 @@ The mock also checks single-use lookup attributes, confirmed negative
 lookups, partial failures and metadata invalidation. An eight-entry packer
 consumes 1,200 directory rows in 38 requests, plus a separate EOF probe.
 Extended attribute reads cover both sides of the old 512-byte threshold.
+The build 2426 [metadata fixture](test_parallel_metadata.inc) tests local
+open/close during a blocked write, concurrent xattr reads, same-object
+ordering, mutation barriers and cache lifetime after partial failures.
+The remote suite compares creation snapshots against stored attributes,
+reads four distinct xattr values concurrently and rejects stale removes.
+[Compact directory tests](test_compact.inc) check payload lengths, exact
+filename bytes, cursor validation and malformed replies. The service-side
+[stream fixture](test_rpc_write_stream.c) uses a gated mock write backend
+to verify reception during a blocked write, buffer reuse, truncation,
+short writes, ordered replies and failures. The client fixture also crosses
+the 64 MiB stream boundary with an injected partial ENOSPC.
 
 The benchmark writes 1,200 small files (512 to 4,096 bytes), eight larger
 files using eight threads on one connection and a 32 MiB sequential file
 with a 17-byte tail. It verifies the contents and EOF after a read-only
-reimport. The sequential timer excludes the explicit sync before and after
-that transfer. Small-file verification consumes the lookup snapshot when
+reimport. A single client call supplies all 32 MiB plus 17 bytes. The
+sequential timer covers just the write. A second interval includes
+creation and the following sync. A separate 1,200-file loop measures
+creation, initial attributes, removal and reclaim on new names. It models
+the older frontend's explicit type check before removal and the new
+frontend's use of the creation snapshot and authorized handle.
+Small-file verification consumes the lookup snapshot when
 built with the new client. Supply the path of a second, already built
 source tree as the optional argument to benchmark its matching client and
 service. Run each build several times in alternating order and compare

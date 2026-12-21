@@ -7,21 +7,25 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460006u
+#define FSR_VERSION 0x5a460007u
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (1024u * 1024u)
 /* Larger contiguous writes only. Other request limits remain unchanged. */
 #define FSR_MAX_WRITE (4u * FSR_MAX_IO)
+/* A stream has one body and one cumulative reply, with 4 MiB write chunks. */
+#define FSR_MAX_WRITE_STREAM (64u * FSR_MAX_IO)
 enum fsr_op {
 	FSR_PROBE = 1, FSR_OPEN, FSR_ROOT, FSR_STATFS, FSR_GETATTR, FSR_LOOKUP,
 	FSR_READDIR, FSR_READ, FSR_CREATE, FSR_WRITE, FSR_TRUNCATE,
 	FSR_UNLINK, FSR_RENAME, FSR_RECLAIM, FSR_SYNC,
 	FSR_SYMLINK, FSR_READLINK, FSR_LINK, FSR_READDIR_BATCH,
 	FSR_TRUNCATE_GETATTR, FSR_GETXATTR, FSR_LISTXATTR,
-	FSR_SETXATTR, FSR_REMOVEXATTR
+	FSR_SETXATTR, FSR_REMOVEXATTR, FSR_WRITE_STREAM
 };
 
 #define FSR_READDIR_ATTRS 1u
+/* Use the authorized target handle to select unlink vs rmdir. */
+#define FSR_UNLINK_BY_HANDLE 2u
 
 typedef struct fsr_request {
 	uint32_t version, op, length, flags;
@@ -41,4 +45,13 @@ int fsr_check_peer(int);
 int fsr_send(int, const void *, size_t);
 int fsr_send_frame(int, const void *, size_t, const void *, size_t);
 int fsr_recv(int, void *, size_t);
+
+/* READDIR_BATCH keeps the unpacked capacity in request.length. A successful
+ * reply reports the packed byte length and entry count in value[0] and [1].
+ * Both peers use their existing entry buffer for the packed payload. */
+int fsr_readdir_pack(const fsr_request_t *, fsr_reply_t *,
+    zfs_readdir_entry_t *, size_t);
+int fsr_readdir_check_reply(const fsr_request_t *, const fsr_reply_t *);
+int fsr_readdir_unpack(const fsr_request_t *, const fsr_reply_t *,
+    zfs_readdir_entry_t *);
 #endif
