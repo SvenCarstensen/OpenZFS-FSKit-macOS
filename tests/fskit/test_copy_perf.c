@@ -26,10 +26,14 @@
 #define	LARGE_CHUNKS 4
 #define	NAME_LEN 16
 #define	BATCH_CAPACITY 32
+#define	STREAM_CHUNK (4u * 1024u * 1024u)
+#define	STREAM_SIZE (8u * STREAM_CHUNK + 17u)
 
-_Static_assert(SMALL_FILES * SMALL_MAX +
-    WORKERS * LARGE_CHUNKS * LARGE_CHUNK <= 48u * 1024u * 1024u,
-    "copy fixture exceeds 48 MiB");
+/* The small files cycle evenly through 512, 1024, ..., 4096 bytes. */
+_Static_assert(SMALL_FILES % (SMALL_MAX / 512u) == 0, "uneven size cycle");
+_Static_assert(SMALL_FILES * ((512u + SMALL_MAX) / 2) + STREAM_SIZE +
+    WORKERS * LARGE_CHUNKS * LARGE_CHUNK <= 80u * 1024u * 1024u,
+    "copy fixture exceeds 80 MiB");
 
 static double
 now(void)
@@ -149,8 +153,19 @@ small_files(zfs_fskit_remote_t *remote, uint64_t dir, bool write)
 			    S_IFREG | 0600);
 			write_bytes(remote, object, 0, expected, size);
 		} else {
+#ifdef FSR_MAX_WRITE
+			uint64_t object;
+			zfs_item_attrs_t attr;
+			bool absent;
+			CHECK(zfs_fskit_remote_lookup_attrs(remote, dir, name,
+			    &object, &attr, &absent));
+			REQUIRE(!absent && attr.obj_id == object &&
+			    S_ISREG(attr.mode) && attr.size == size);
+#else
+			/* Allow the same benchmark to be run against build 2424. */
 			uint64_t object = lookup_item(remote, dir, name);
 			check_file(remote, object, size);
+#endif
 			read_bytes(remote, object, 0, expected, got, size, true);
 			check_eof(remote, object, size);
 		}
@@ -158,6 +173,38 @@ small_files(zfs_fskit_remote_t *remote, uint64_t dir, bool write)
 	}
 	print_rate(write ? "Small-file create and write" : "Small-file reimport read",
 	    SMALL_FILES, bytes, now() - start);
+}
+
+/* Keep the sequential interval separate from the eight-worker test.
+ * Exercise full frames and one call that crosses the 4 MiB boundary. */
+static void
+sequential_file(zfs_fskit_remote_t *remote, uint64_t root, bool write)
+{
+	unsigned char *expected = malloc(STREAM_SIZE);
+	REQUIRE(expected != NULL);
+	fill_payload(expected, STREAM_SIZE, 23);
+	if (write) {
+		uint64_t file = create_item(remote, root, "stream", S_IFREG | 0600);
+		double start = now();
+		for (size_t offset = 0; offset < STREAM_SIZE; offset += STREAM_CHUNK) {
+			size_t bytes = STREAM_SIZE - offset;
+			bool last = bytes <= STREAM_CHUNK + 17;
+			write_bytes(remote, file, offset, expected + offset,
+			    last ? bytes : STREAM_CHUNK);
+			if (last)
+				break;
+		}
+		print_rate("Sequential write", 1, STREAM_SIZE, now() - start);
+	} else {
+		uint64_t file = lookup_item(remote, root, "stream");
+		unsigned char *got = malloc(STREAM_SIZE + 1);
+		REQUIRE(got != NULL);
+		check_file(remote, file, STREAM_SIZE);
+		read_bytes(remote, file, 0, expected, got, STREAM_SIZE, true);
+		check_eof(remote, file, STREAM_SIZE);
+		free(got);
+	}
+	free(expected);
 }
 
 struct start_gate {
@@ -206,6 +253,10 @@ large_io(void *arg)
 		if (job->write)
 			write_bytes(job->remote, job->object, offset,
 			    job->expected + offset, size);
+		/* Size must reflect this worker's acknowledged writes even
+		 * while unrelated objects still have transfers in flight. */
+		check_file(job->remote, job->object,
+		    job->write ? offset + size : job->size);
 		read_bytes(job->remote, job->object, offset,
 		    job->expected + offset, job->got, size, size == remaining);
 		if (delayed_seed) {
@@ -363,11 +414,14 @@ main(int argc, char **argv)
 		double start = now();
 		CHECK(zfs_fskit_remote_sync(remote));
 		printf("Sync: %.3f s\n", now() - start);
+		sequential_file(remote, root, true);
+		CHECK(zfs_fskit_remote_sync(remote));
 	} else {
 		uint64_t small = lookup_item(remote, root, "small");
 		uint64_t large = lookup_item(remote, root, "large");
 		small_files(remote, small, false);
 		large_files(remote, large, false);
+		sequential_file(remote, root, false);
 		scan_directory(remote, small, false);
 #ifdef FSR_READDIR_ATTRS
 		scan_directory(remote, small, true);

@@ -7,9 +7,11 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a460005u
+#define FSR_VERSION 0x5a460006u
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (1024u * 1024u)
+/* Larger contiguous writes only. Other request limits remain unchanged. */
+#define FSR_MAX_WRITE (4u * FSR_MAX_IO)
 enum fsr_op {
 	FSR_PROBE = 1, FSR_OPEN, FSR_ROOT, FSR_STATFS, FSR_GETATTR, FSR_LOOKUP,
 	FSR_READDIR, FSR_READ, FSR_CREATE, FSR_WRITE, FSR_TRUNCATE,
@@ -37,5 +39,6 @@ typedef struct fsr_reply {
 int fsr_address(struct sockaddr_un *);
 int fsr_check_peer(int);
 int fsr_send(int, const void *, size_t);
+int fsr_send_frame(int, const void *, size_t, const void *, size_t);
 int fsr_recv(int, void *, size_t);
 #endif

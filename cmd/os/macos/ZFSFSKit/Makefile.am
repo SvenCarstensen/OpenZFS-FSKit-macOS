@@ -16,7 +16,8 @@ noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test
 
-fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h
+fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h \
+	%D%/DirectoryRemainder.h
 fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
 fskit_volume_test_CPPFLAGS = $(fskit_flags) -DZFS_FSKIT_NO_EXTENSION_MAIN
 fskit_volume_test_OBJCFLAGS = -fobjc-arc
@@ -176,6 +177,7 @@ clean-local:
 	rm -rf ZFSFSKit.appex
 
 dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
+	tests/fskit/test_remainder.inc \
 	tests/fskit/test_xattr_engine.h tests/fskit/test_rpc_errors.c \
 	tests/fskit/test_copy_perf.c tests/fskit/test_copy_perf.sh \
 	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \

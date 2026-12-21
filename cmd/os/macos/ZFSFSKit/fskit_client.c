@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <sys/param.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -13,6 +14,7 @@
 struct zfs_fskit_remote {
 	int fd;
 	bool read_only;
+	atomic_bool failed;
 	pthread_mutex_t send_lock, reply_lock;
 	pthread_cond_t turn;
 	uint64_t sent, received;
@@ -29,11 +31,12 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	q->version = FSR_VERSION;
 	pthread_mutex_lock(&r->send_lock);
 	uint64_t seq = r->sent++;
-	int err = fsr_send(r->fd, q, sizeof (*q));
-	if (!err && src)
-		err = fsr_send(r->fd, src, q->length);
-	if (err)
+	int err = fsr_send_frame(r->fd, q, sizeof (*q), src,
+	    src ? q->length : 0);
+	if (err) {
+		atomic_store(&r->failed, true);
 		shutdown(r->fd, SHUT_RDWR);
+	}
 	pthread_mutex_unlock(&r->send_lock);
 
 	pthread_mutex_lock(&r->reply_lock);
@@ -47,6 +50,7 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	if (!err && !p->error && dst)
 		err = fsr_recv(r->fd, dst, p->value[0]);
 	if (err) {
+		atomic_store(&r->failed, true);
 		shutdown(r->fd, SHUT_RDWR);
 		/* No acknowledged bytes may be inferred from a partial reply. */
 		memset(p, 0, sizeof (*p));
@@ -55,6 +59,14 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	pthread_cond_broadcast(&r->turn);
 	pthread_mutex_unlock(&r->reply_lock);
 	return (err ? err : (int)p->error);
+}
+
+/* A known transport failure also ends the lifetime of cached answers.
+ * A filesystem errno delivered in a complete frame does not. */
+bool
+zfs_fskit_remote_failed(const zfs_fskit_remote_t *r)
+{
+	return (atomic_load(&r->failed));
 }
 
 bool
@@ -90,6 +102,7 @@ begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_onl
 	zfs_fskit_remote_t *r = calloc(1, sizeof (*r));
 	if (!r)
 		return (ENOMEM);
+	atomic_init(&r->failed, false);
 	err = pthread_mutex_init(&r->send_lock, NULL);
 	if (!err) {
 		err = pthread_mutex_init(&r->reply_lock, NULL);
@@ -202,12 +215,32 @@ int
 zfs_fskit_remote_lookup(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
     uint64_t *obj)
 {
-	fsr_reply_t p;
+	zfs_item_attrs_t attr;
+	bool absent;
+	return (zfs_fskit_remote_lookup_attrs(r, dir, name, obj, &attr,
+	    &absent));
+}
+
+int
+zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *r, uint64_t dir,
+    const char *name, uint64_t *obj, zfs_item_attrs_t *attr, bool *absent)
+{
+	fsr_reply_t p = {0};
 	fsr_request_t q = { .op = FSR_LOOKUP, .obj = dir };
+	*absent = false;
+	memset(attr, 0, sizeof (*attr));
 	int err = request(r, q, name, NULL, &p);
-	if (!err)
-		*obj = p.value[0];
-	return (err);
+	if (err) {
+		/* Only a failed directory search is a cacheable miss. */
+		*absent = err == ENOENT && p.value[1] == 1;
+		return (err);
+	}
+	if (!p.value[0] || p.value[1] ||
+	    (p.attr.obj_id && p.attr.obj_id != p.value[0]))
+		return (EPROTO);
+	*obj = p.value[0];
+	*attr = p.attr;
+	return (0);
 }
 
 int
@@ -321,11 +354,12 @@ transfer(zfs_fskit_remote_t *r, uint64_t obj, off_t off, size_t length,
 	*actual = 0;
 	if (off < 0 || length > (uint64_t)(INT64_MAX - off))
 		return (EINVAL);
+	const size_t limit = src ? FSR_MAX_WRITE : FSR_MAX_IO;
 	while (*actual < length) {
 		size_t n = length - *actual;
 		fsr_request_t q = { .op = src ? FSR_WRITE : FSR_READ,
 		    .obj = obj, .value = off + *actual,
-		    .length = n > FSR_MAX_IO ? FSR_MAX_IO : n };
+		    .length = n > limit ? limit : n };
 		fsr_reply_t p;
 		int err = exchange(r, &q, &p, src ? src + *actual : NULL,
 		    dst ? dst + *actual : NULL);

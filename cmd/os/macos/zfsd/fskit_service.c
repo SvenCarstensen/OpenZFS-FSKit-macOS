@@ -62,7 +62,7 @@ find_handle(avl_tree_t *handles, uint64_t obj, avl_index_t *where)
 /* Creation supplies reserved storage and the type validated by the backend. */
 static int
 remember(const char *pool, avl_tree_t *handles, uint64_t obj,
-    struct handle *h, uint32_t mode)
+    struct handle *h, uint32_t mode, zfs_item_attrs_t *snapshot)
 {
 	avl_index_t where;
 	if (find_handle(handles, obj, &where)) {
@@ -80,6 +80,9 @@ remember(const char *pool, avl_tree_t *handles, uint64_t obj,
 			return (ENOMEM);
 		mode = attr.mode;
 		may_be_unlinked = attr.nlink == 0;
+		/* Preserve the attributes we already paid to read. A known
+		 * handle deliberately returns no snapshot, not stale data. */
+		*snapshot = attr;
 	}
 	struct handle entry = {
 		.id = obj,
@@ -136,9 +139,12 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 	case FSR_LOOKUP: {
 		if (q->op == FSR_LOOKUP && !directory)
 			return (ENOTDIR);
+		bool absent = false;
 		int err = q->op == FSR_ROOT ? zfs_fskit_root_obj(pool, v) :
-		    zfs_fskit_lookup(pool, q->obj, q->name, v);
-		return (err ? err : remember(pool, handles, *v, NULL, 0));
+		    zfs_fskit_lookup_checked(pool, q->obj, q->name, v, &absent);
+		v[1] = absent;
+		return (err ? err : remember(pool, handles, *v, NULL, 0,
+		    &p->attr));
 	}
 	case FSR_CREATE:
 	case FSR_SYMLINK: {
@@ -161,7 +167,7 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 			free(created);
 			return (err);
 		}
-		return (remember(pool, handles, *v, created, mode));
+		return (remember(pool, handles, *v, created, mode, &p->attr));
 	}
 	case FSR_STATFS:
 		return (zfs_fskit_statfs(pool, v, v + 1, v + 2, v + 3));
@@ -242,15 +248,11 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 			return (EFBIG);
 		return (zfs_fskit_truncate(pool, q->obj, q->value));
 	case FSR_TRUNCATE_GETATTR: {
-		int err = zfs_fskit_getattr(pool, q->obj, &p->attr);
-		if (err || !S_ISREG(p->attr.mode))
-			return (err);
-		err = zfs_fskit_truncate(pool, q->obj, q->value);
-		if (err)
-			return (err);
-		/* Preserve consumption even if the post-truncate stat fails. */
-		*v = 1;
-		return (zfs_fskit_getattr(pool, q->obj, &p->attr));
+		bool consumed = false;
+		int err = zfs_fskit_truncate_getattr(pool, q->obj, q->value,
+		    &p->attr, &consumed);
+		*v = consumed;
+		return (err);
 	}
 	case FSR_UNLINK: {
 		struct handle *item = find_handle(handles, q->value, NULL);
@@ -295,8 +297,8 @@ valid_component(const char *s)
 	return (*s && !strchr(s, '/') && strcmp(s, ".") && strcmp(s, ".."));
 }
 
-/* The poll thread owns the namespace and the AVL tree. Only READ and
- * WRITE may overlap. While workers have shared access to that tree the
+/* The poll thread owns the namespace and the AVL tree. READ, WRITE
+ * and GETATTR may overlap on different objects. While they run the
  * poll thread cannot mutate it, release handles or export the pool.
  * Each data slot owns its payload through the ordered socket reply. */
 #define	IO_DEPTH	4
@@ -359,9 +361,8 @@ io_run(void *arg)
 
 	/* Send in wire order even if DMU completed out of order. A transport
 	 * failure invalidates the session, including any queued replies. */
-	int err = fsr_send(job->fd, &p, sizeof (p));
-	if (!err && !p.error && job->request.op == FSR_READ)
-		err = fsr_send(job->fd, job->data, p.value[0]);
+	size_t bytes = !p.error && job->request.op == FSR_READ ? p.value[0] : 0;
+	int err = fsr_send_frame(job->fd, &p, sizeof (p), job->data, bytes);
 	if (err)
 		shutdown(job->fd, SHUT_RDWR);
 	pthread_mutex_lock(&w->lock);
@@ -380,7 +381,8 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	int err = fsr_recv(fd, &q, sizeof (q));
 	if (err)
 		return (err);
-	if (q.version != FSR_VERSION || q.length > FSR_MAX_IO ||
+	size_t limit = q.op == FSR_WRITE ? FSR_MAX_WRITE : FSR_MAX_IO;
+	if (q.version != FSR_VERSION || q.length > limit ||
 	    (q.length && q.op != FSR_READ && q.op != FSR_WRITE &&
 	    q.op != FSR_SYMLINK && q.op != FSR_READLINK &&
 	    q.op != FSR_READDIR_BATCH && q.op != FSR_GETXATTR &&
@@ -395,7 +397,7 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	    !memchr(q.name, 0, sizeof (q.name)) ||
 	    !memchr(q.other, 0, sizeof (q.other)))
 		return (EPROTO);
-	bool io = q.op == FSR_READ || q.op == FSR_WRITE;
+	bool io = q.op == FSR_READ || q.op == FSR_WRITE || q.op == FSR_GETATTR;
 	if (!io)
 		io_drain(w);
 	struct io_job *job = io ? io_slot(w, q.obj) : &w->jobs[0];
@@ -427,12 +429,11 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 		p.error = EINVAL;
 	else
 		p.error = dispatch_request(pool, handles, &q, &p, data);
-	err = fsr_send(fd, &p, sizeof (p));
-	if (!err && !p.error && (q.op == FSR_READLINK ||
+	bool payload = !p.error && (q.op == FSR_READLINK ||
 	    q.op == FSR_READDIR_BATCH || q.op == FSR_GETXATTR ||
-	    q.op == FSR_LISTXATTR))
-		err = fsr_send(fd, data, p.value[0]);
-	return (err);
+	    q.op == FSR_LISTXATTR);
+	return (fsr_send_frame(fd, &p, sizeof (p), data,
+	    payload ? p.value[0] : 0));
 }
 
 static int
@@ -578,10 +579,10 @@ serve(const char *pool, uint64_t guid)
 	}
 	struct io_window window = { .lock = PTHREAD_MUTEX_INITIALIZER,
 	    .changed = PTHREAD_COND_INITIALIZER };
-	unsigned char *data = malloc(IO_DEPTH * FSR_MAX_IO);
+	unsigned char *data = malloc(IO_DEPTH * FSR_MAX_WRITE);
 	if (data)
 		for (unsigned i = 0; i < IO_DEPTH; i++)
-			window.jobs[i].data = data + i * FSR_MAX_IO;
+			window.jobs[i].data = data + i * FSR_MAX_WRITE;
 	struct pollfd fds[2] = { {server, POLLIN, 0}, {-1, POLLIN, 0} };
 	avl_tree_t handles;
 	if (!data || listen(server, 4)) {

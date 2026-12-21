@@ -284,12 +284,26 @@ mount rules or the visibility of any drive.
 ## Finder copies
 
 The menu app starts the pool service with user-initiated QoS. The extension
-and service use one authenticated connection. Up to four independent file
-requests can share it. The service sends replies in order and drains file
-I/O before metadata changes, sync, reclaim or disconnect. The maximum data
-frame is 1 MiB. A failed transfer reports confirmed bytes without replaying
-the write. Directory scans fetch up to 32 entries per request. A file size
-change returns the resulting attributes in the same request.
+and service share one authenticated connection. Up to four reads, writes
+or attribute requests on independent objects can run concurrently. Replies
+stay in request order. Namespace changes, sync, reclaim and disconnect wait
+for outstanding operations. Writes use frames of up to 4 MiB, reads up to
+1 MiB. Both endpoints request at least 256 KiB of local socket buffer space
+per direction when available. They send a header and payload together. A
+failed transfer reports confirmed bytes without replaying the write.
+
+On a remote mount, the first lookup of a new handle can supply the next
+attribute request. Only confirmed missing names enter the negative cache.
+Each cache holds up to 64 entries for at most one second. Directory scans
+fetch up to 32 entries at a time and retain one unused batch tail for the
+same directory, verifier, cookie and attribute request. Pending mutations
+invalidate these results before they can change the underlying data.
+Extended attribute reads reuse a bounded 64 KiB receive buffer.
+
+The pool service reuses the active writable dataset and its system
+attribute table under the existing lifetime lock. File size changes
+and the resulting attributes share one handle. The service still checks
+pool and device identity before mutation.
 
 New regular files start with a small first block. It grows towards the
 dataset record size on writes or extensions. The change does not rewrite

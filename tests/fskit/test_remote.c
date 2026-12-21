@@ -147,7 +147,7 @@ test_handshake(uint64_t guid)
 		REQUIRE(p.error == (i == 2 ? 0 : EPROTO));
 		if (i == 2) {
 			q.op = FSR_WRITE;
-			q.length = FSR_MAX_IO + 1;
+			q.length = FSR_MAX_WRITE + 1;
 			EXPECT(fsr_send(fd, &q, sizeof (q)), 0);
 			EXPECT(fsr_recv(fd, &p, sizeof (p)), ECONNRESET);
 		}
@@ -436,7 +436,21 @@ main(int argc, char **argv)
 	size_t attr_len = 0;
 	EXPECT(zfs_fskit_remote_getxattr(r, 1, "com.apple.FinderInfo", NULL,
 	    &attr_len), ESTALE);
-	EXPECT(zfs_fskit_remote_lookup(r, root, "data", &obj), 0);
+	bool absent = true;
+	EXPECT(zfs_fskit_remote_lookup_attrs(r, root, "../bad", &obj, &attr,
+	    &absent), EINVAL);
+	REQUIRE(!absent && !attr.obj_id);
+	EXPECT(zfs_fskit_remote_lookup_attrs(r, root, "not-present", &obj,
+	    &attr, &absent), ENOENT);
+	REQUIRE(absent && !attr.obj_id);
+	EXPECT(zfs_fskit_remote_lookup_attrs(r, root, "data", &obj, &attr,
+	    &absent), 0);
+	REQUIRE(!absent && attr.obj_id == obj && attr.size == sizeof (expected)
+	    && S_ISREG(attr.mode));
+	/* Existing handles never return a second, possibly stale snapshot. */
+	EXPECT(zfs_fskit_remote_lookup_attrs(r, root, "data", &a, &attr,
+	    &absent), 0);
+	REQUIRE(!absent && a == obj && !attr.obj_id);
 	EXPECT(zfs_fskit_remote_getxattr(r, obj, "com.apple.FinderInfo", NULL,
 	    &attr_len), 0);
 	REQUIRE(attr_len == 32);

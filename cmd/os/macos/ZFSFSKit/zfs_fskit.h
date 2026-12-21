@@ -220,6 +220,10 @@ int zfs_fskit_lookup(const char *_Nonnull poolname,
     uint64_t dir_obj,
     const char *_Nonnull name,
     uint64_t *_Nonnull child_obj);
+/* Sets absent only when a named entry is missing from a valid directory. */
+int zfs_fskit_lookup_checked(const char *_Nonnull poolname, uint64_t dir_obj,
+    const char *_Nonnull name, uint64_t *_Nonnull child_obj,
+    bool *_Nonnull absent);
 
 /*
  * Read one directory entry starting at 'cookie'.
@@ -282,6 +286,11 @@ int zfs_fskit_link(const char *_Nonnull pool, uint64_t obj, uint64_t parent,
 int zfs_fskit_write(const char *_Nonnull pool, uint64_t obj, off_t offset,
     size_t length, const void *_Nonnull buf, size_t *_Nonnull actual);
 int zfs_fskit_truncate(const char *_Nonnull pool, uint64_t obj, uint64_t size);
+/* Return attributes with the resulting size. For non-regular objects,
+ * return attributes with consumed clear. Preserve consumption if a
+ * successful truncate is followed by a failed attribute read. */
+int zfs_fskit_truncate_getattr(const char *_Nonnull pool, uint64_t obj,
+    uint64_t size, zfs_item_attrs_t *_Nonnull attrs, bool *_Nonnull consumed);
 int zfs_fskit_unlink(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, uint64_t expected_obj, bool is_dir);
 /* Pass dst_obj=0 if the destination must be absent. */

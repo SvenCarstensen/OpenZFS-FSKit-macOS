@@ -40,6 +40,7 @@ fixture_open(void)
 	zfs_fskit_remote_t *remote = calloc(1, sizeof (*remote));
 	CHECK(remote != NULL);
 	remote->fd = pair[0];
+	atomic_init(&remote->failed, false);
 	CHECK(pthread_mutex_init(&remote->send_lock, NULL) == 0);
 	CHECK(pthread_mutex_init(&remote->reply_lock, NULL) == 0);
 	CHECK(pthread_cond_init(&remote->turn, NULL) == 0);
@@ -134,6 +135,7 @@ test_pipelined_reads(bool disconnect)
 				CHECK(data[i][j] == 'a' + i);
 		}
 	}
+	CHECK(zfs_fskit_remote_failed(fixture.remote) == disconnect);
 	zfs_fskit_remote_close(fixture.remote);
 	if (!disconnect)
 		CHECK(close(fixture.peer) == 0);
@@ -144,34 +146,35 @@ test_partial_write(void)
 {
 	enum { TAIL_SIZE = 16, COMMITTED_TAIL = 7 };
 	struct fixture fixture = fixture_open();
-	size_t length = FSR_MAX_IO + TAIL_SIZE;
+	size_t length = FSR_MAX_WRITE + TAIL_SIZE;
 	unsigned char *source = malloc(length);
-	unsigned char *received = malloc(FSR_MAX_IO);
+	unsigned char *received = malloc(FSR_MAX_WRITE);
 	CHECK(source != NULL && received != NULL);
-	memset(source, 'a', FSR_MAX_IO);
-	memset(source + FSR_MAX_IO, 'b', TAIL_SIZE);
+	memset(source, 'a', FSR_MAX_WRITE);
+	memset(source + FSR_MAX_WRITE, 'b', TAIL_SIZE);
 	struct io_call call = { .remote = fixture.remote, .object = 42,
 	    .write = true, .buffer = source, .length = length,
 	    .actual = SIZE_MAX };
 	CHECK(pthread_create(&call.thread, NULL, perform_io, &call) == 0);
 
 	fsr_request_t request = receive_request(fixture.peer, FSR_WRITE,
-	    IO_OFFSET, FSR_MAX_IO);
+	    IO_OFFSET, FSR_MAX_WRITE);
 	CHECK(request.obj == call.object);
-	CHECK(fsr_recv(fixture.peer, received, FSR_MAX_IO) == 0);
-	CHECK(memcmp(received, source, FSR_MAX_IO) == 0);
-	send_reply(fixture.peer, 0, FSR_MAX_IO);
+	CHECK(fsr_recv(fixture.peer, received, FSR_MAX_WRITE) == 0);
+	CHECK(memcmp(received, source, FSR_MAX_WRITE) == 0);
+	send_reply(fixture.peer, 0, FSR_MAX_WRITE);
 
 	request = receive_request(fixture.peer, FSR_WRITE,
-	    IO_OFFSET + FSR_MAX_IO, TAIL_SIZE);
+	    IO_OFFSET + FSR_MAX_WRITE, TAIL_SIZE);
 	CHECK(request.obj == call.object);
 	CHECK(fsr_recv(fixture.peer, received, TAIL_SIZE) == 0);
-	CHECK(memcmp(received, source + FSR_MAX_IO, TAIL_SIZE) == 0);
+	CHECK(memcmp(received, source + FSR_MAX_WRITE, TAIL_SIZE) == 0);
 	send_reply(fixture.peer, EIO, COMMITTED_TAIL);
 
 	CHECK(pthread_join(call.thread, NULL) == 0);
 	CHECK(call.error == EIO);
-	CHECK(call.actual == FSR_MAX_IO + COMMITTED_TAIL);
+	CHECK(call.actual == FSR_MAX_WRITE + COMMITTED_TAIL);
+	CHECK(!zfs_fskit_remote_failed(fixture.remote));
 	/* A retry must leave bytes on the peer or block the client above. */
 	ssize_t pending = recv(fixture.peer, received, 1, MSG_DONTWAIT);
 	CHECK(pending == 0 || (pending < 0 &&
@@ -202,6 +205,7 @@ test_oversized_reply(bool write)
 	CHECK(close(fixture.peer) == 0);
 	CHECK(pthread_join(call.thread, NULL) == 0);
 	CHECK(call.error == EPROTO);
+	CHECK(zfs_fskit_remote_failed(fixture.remote));
 	CHECK(call.actual == 0);
 	zfs_fskit_remote_close(fixture.remote);
 }

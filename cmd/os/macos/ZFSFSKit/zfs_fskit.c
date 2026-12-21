@@ -69,9 +69,9 @@
 /* Serializes namespace transactions, lookups, and write registration. */
 static pthread_rwlock_t bridge_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-/* Independent data I/O shares a bridge lease. Keep each object's size,
- * block growth and contents consistent even for non-RPC callers. Namespace,
- * metadata, sync and teardown always take the exclusive bridge lease. */
+/* Data I/O and getattr share a bridge lease. Take the object stripe first
+ * so a reader sees coherent size, timestamps and contents. Namespace,
+ * other metadata, sync and teardown take the exclusive bridge lease. */
 static pthread_mutex_t data_locks[64];
 static pthread_once_t data_once = PTHREAD_ONCE_INIT;
 
@@ -676,18 +676,42 @@ zfs_fskit_root_obj(const char *poolname, uint64_t *root_obj_out)
 /* SA setup / teardown helpers (pattern from cmd/zdb/zdb.c) */
 /* ------------------------------------------------------------------ */
 
-/*
- * Open a ZFS dataset objset and initialise the SA attribute table.
- * On success *osp and *sa_table_out are set; caller must close with
- * close_dataset_sa().
- */
-/*
- * open_dataset_sa — open a ZFS dataset objset and initialise the SA table.
- *
- * sa_setup() fills in a sa_attr_type_t* array indexed by zpl_attr_t.
- * Its last argument is sa_attr_type_t** (pointer-to-pointer), so we
- * take sa_attr_type_t** here and pass it straight through.
- */
+typedef struct test_vdev {
+	char *path;
+	dev_t device;
+	ino_t inode;
+} test_vdev_t;
+
+typedef struct writable_dataset {
+	struct writable_dataset *next;
+	char *name;
+	uint64_t guid;
+	objset_t *os;
+	sa_attr_type_t *table;
+	uint64_t root_obj;
+	uint64_t unlinked_obj;
+	test_vdev_t *vdevs;
+	size_t vdev_count;
+	uint64_t top_guid;
+	zfs_fskit_disk_topology_t disk_topology;
+	zfs_fskit_disk_t disks[ZFS_FSKIT_DISK_VDEVS];
+	size_t disk_count;
+} writable_dataset_t;
+
+static writable_dataset_t *writable_datasets;
+
+/* The bridge lock protects the registration and its owned objset. */
+static writable_dataset_t *
+find_writable_dataset(const char *pool)
+{
+	for (writable_dataset_t *ds = writable_datasets; ds != NULL;
+	    ds = ds->next) {
+		if (strcmp(ds->name, pool) == 0)
+			return (ds);
+	}
+	return (NULL);
+}
+
 /*
  * Tag for dmu_objset_hold/rele pairs that span open_dataset_sa and
  * close_dataset_sa.  FTAG (__func__) would differ between the two
@@ -696,6 +720,7 @@ zfs_fskit_root_obj(const char *poolname, uint64_t *root_obj_out)
  * tag is not found in the reader list).
  */
 static const void *const ds_sa_tag = "zfs_fskit_sa";
+static pthread_mutex_t ds_sa_setup_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int
 setup_dataset_sa(objset_t *os, sa_attr_type_t **table)
@@ -714,13 +739,27 @@ setup_dataset_sa(objset_t *os, sa_attr_type_t **table)
 	return (sa_setup(os, sa_attrs, zfs_attr_table, ZPL_END, table));
 }
 
+/* Keep the caller's bridge lock on success. A fresh hold also keeps the
+ * DSL config lock until close_dataset_sa(). */
 static int
 open_dataset_sa_locked(const char *poolname, objset_t **osp,
-    sa_attr_type_t **table)
+    sa_attr_type_t **table, bool *held)
 {
+	writable_dataset_t *ds = find_writable_dataset(poolname);
+	*held = ds == NULL;
+	if (ds != NULL) {
+		/* Ownership pins both the objset and its initialized SA table. */
+		*osp = ds->os;
+		*table = ds->table;
+		return (0);
+	}
+
 	int error = dmu_objset_hold(poolname, ds_sa_tag, osp);
 	if (error == 0) {
+		/* zfs_get_zplprop() can lazily initialize the version. */
+		pthread_mutex_lock(&ds_sa_setup_lock);
 		error = setup_dataset_sa(*osp, table);
+		pthread_mutex_unlock(&ds_sa_setup_lock);
 		if (error != 0)
 			dmu_objset_rele(*osp, ds_sa_tag);
 	}
@@ -730,17 +769,18 @@ open_dataset_sa_locked(const char *poolname, objset_t **osp,
 }
 
 static int
-open_dataset_sa(const char *name, objset_t **os, sa_attr_type_t **table)
+open_dataset_sa(const char *name, objset_t **os, sa_attr_type_t **table,
+    bool *held)
 {
 	pthread_rwlock_wrlock(&bridge_lock);
-	return (open_dataset_sa_locked(name, os, table));
+	return (open_dataset_sa_locked(name, os, table, held));
 }
 
 static void
-close_dataset_sa(objset_t *os)
+close_dataset_sa(objset_t *os, bool held)
 {
-	/* The objset owns its SA tables until it is evicted. */
-	dmu_objset_rele(os, ds_sa_tag);
+	if (held)
+		dmu_objset_rele(os, ds_sa_tag);
 	pthread_rwlock_unlock(&bridge_lock);
 }
 
@@ -852,32 +892,39 @@ int
 zfs_fskit_getattr(const char *poolname, uint64_t obj,
     zfs_item_attrs_t *attrs)
 {
-	objset_t *os = NULL;
-	sa_attr_type_t *sa_table = NULL;
-	sa_handle_t *hdl = NULL;
-	int rc;
-
-	rc = open_dataset_sa(poolname, &os, &sa_table);
-	if (rc != 0)
+	objset_t *os;
+	sa_attr_type_t *table;
+	bool held;
+	pthread_mutex_t *lock = data_lock(obj);
+	pthread_rwlock_rdlock(&bridge_lock);
+	int rc = open_dataset_sa_locked(poolname, &os, &table, &held);
+	if (rc != 0) {
+		pthread_mutex_unlock(lock);
 		return (rc);
+	}
+
+	sa_handle_t *hdl;
 	rc = open_item_sa(os, obj, &hdl);
 	if (rc == 0) {
 		memset(attrs, 0, sizeof (*attrs));
-		rc = fill_attrs_from_sa(hdl, obj, sa_table, attrs);
+		rc = fill_attrs_from_sa(hdl, obj, table, attrs);
 		sa_handle_destroy(hdl);
 	}
 
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
+	pthread_mutex_unlock(lock);
 	return (rc);
 }
 
 int
-zfs_fskit_lookup(const char *poolname, uint64_t dir_obj,
-    const char *name, uint64_t *child_obj)
+zfs_fskit_lookup_checked(const char *poolname, uint64_t dir_obj,
+    const char *name, uint64_t *child_obj, bool *absent)
 {
+	*absent = false;
 	objset_t *os;
 	sa_attr_type_t *table;
-	int rc = open_dataset_sa(poolname, &os, &table);
+	bool held;
+	int rc = open_dataset_sa(poolname, &os, &table, &held);
 	if (rc != 0)
 		return (rc);
 
@@ -896,13 +943,23 @@ zfs_fskit_lookup(const char *poolname, uint64_t dir_obj,
 		} else if (rc == 0) {
 			uint64_t raw_val;
 			rc = zap_lookup(os, dir_obj, name, 8, 1, &raw_val);
+			*absent = rc == ENOENT;
 			if (rc == 0)
 				*child_obj = ZFS_DIRENT_OBJ(raw_val);
 		}
 		sa_handle_destroy(hdl);
 	}
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
 	return (rc);
+}
+
+int
+zfs_fskit_lookup(const char *poolname, uint64_t dir_obj,
+    const char *name, uint64_t *child_obj)
+{
+	bool absent;
+	return (zfs_fskit_lookup_checked(poolname, dir_obj, name, child_obj,
+	    &absent));
 }
 
 int
@@ -914,9 +971,10 @@ zfs_fskit_read(const char *poolname, uint64_t obj,
 		return (EINVAL);
 	objset_t *os;
 	sa_attr_type_t *table;
+	bool held;
 	pthread_mutex_t *lock = data_lock(obj);
 	pthread_rwlock_rdlock(&bridge_lock);
-	int rc = open_dataset_sa_locked(poolname, &os, &table);
+	int rc = open_dataset_sa_locked(poolname, &os, &table, &held);
 	if (rc != 0) {
 		pthread_mutex_unlock(lock);
 		return (rc);
@@ -942,7 +1000,7 @@ zfs_fskit_read(const char *poolname, uint64_t obj,
 				*actual_out = length;
 		}
 	}
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
 	pthread_mutex_unlock(lock);
 	return (rc);
 }
@@ -999,7 +1057,8 @@ zfs_fskit_readdir_batch(const char *poolname, uint64_t dir_obj,
 
 	objset_t *os;
 	sa_attr_type_t *table;
-	int rc = open_dataset_sa(poolname, &os, &table);
+	bool held;
+	int rc = open_dataset_sa(poolname, &os, &table, &held);
 	if (rc != 0)
 		return (rc);
 
@@ -1040,7 +1099,7 @@ zfs_fskit_readdir_batch(const char *poolname, uint64_t dir_obj,
 
 	zap_cursor_fini(&zc);
 	zap_attribute_free(za);
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
 	return (rc);
 }
 
@@ -1058,41 +1117,6 @@ zfs_fskit_readdir_next(const char *poolname, uint64_t dir_obj,
 	if (attrs_out != NULL)
 		*attrs_out = entry.attrs;
 	return (0);
-}
-
-typedef struct test_vdev {
-	char *path;
-	dev_t device;
-	ino_t inode;
-} test_vdev_t;
-
-typedef struct writable_dataset {
-	struct writable_dataset *next;
-	char *name;
-	uint64_t guid;
-	objset_t *os;
-	sa_attr_type_t *table;
-	uint64_t root_obj;
-	uint64_t unlinked_obj;
-	test_vdev_t *vdevs;
-	size_t vdev_count;
-	uint64_t top_guid;
-	zfs_fskit_disk_topology_t disk_topology;
-	zfs_fskit_disk_t disks[ZFS_FSKIT_DISK_VDEVS];
-	size_t disk_count;
-} writable_dataset_t;
-
-static writable_dataset_t *writable_datasets;
-
-static writable_dataset_t *
-find_writable_dataset(const char *pool)
-{
-	for (writable_dataset_t *ds = writable_datasets; ds != NULL;
-	    ds = ds->next) {
-		if (strcmp(ds->name, pool) == 0)
-			return (ds);
-	}
-	return (NULL);
 }
 
 static void
@@ -1327,7 +1351,7 @@ verify_writable_pool(const writable_dataset_t *ds, spa_t *spa)
 }
 
 static int
-verify_write_properties(const char *pool, objset_t *os)
+verify_write_properties(objset_t *os)
 {
 	uint64_t version, norm, case_mode, utf8only, readonly;
 	int error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &version);
@@ -1338,8 +1362,8 @@ verify_write_properties(const char *pool, objset_t *os)
 	if (error == 0)
 		error = zfs_get_zplprop(os, ZFS_PROP_UTF8ONLY, &utf8only);
 	if (error == 0)
-		error = dsl_prop_get_integer(pool,
-		    zfs_prop_to_name(ZFS_PROP_READONLY), &readonly, NULL);
+		error = dsl_prop_get_int_ds(dmu_objset_ds(os),
+		    zfs_prop_to_name(ZFS_PROP_READONLY), &readonly);
 	if (error != 0)
 		return (error);
 	if (readonly || dmu_objset_is_snapshot(os))
@@ -1422,8 +1446,21 @@ enable_writes(const char *pool, uint64_t expected_guid,
 	}
 
 	objset_t *os;
-	if (error == 0 && (error = dmu_objset_hold(pool, ds, &os)) == 0) {
-		error = setup_dataset_sa(os, &ds->table);
+	if (error == 0) {
+		/*
+		 * Own the objset without holding the DSL config lock during
+		 * DMU transaction assignment. Skip implicit quota upgrades.
+		 */
+		error = dmu_objset_own(pool, DMU_OST_ZFS, B_TRUE, B_FALSE,
+		    ds, &os);
+	}
+	if (error == 0) {
+		ds->os = os;
+		dsl_pool_t *dp = dmu_objset_pool(os);
+		dsl_pool_config_enter(dp, FTAG);
+		error = verify_write_properties(os);
+		if (error == 0)
+			error = setup_dataset_sa(os, &ds->table);
 		if (error == 0) {
 			error = zap_lookup(os, MASTER_NODE_OBJ, ZFS_ROOT_OBJ,
 			    sizeof (uint64_t), 1, &ds->root_obj);
@@ -1432,21 +1469,7 @@ enable_writes(const char *pool, uint64_t expected_guid,
 			error = zap_lookup(os, MASTER_NODE_OBJ, ZFS_UNLINKED_SET,
 			    sizeof (uint64_t), 1, &ds->unlinked_obj);
 		}
-		dmu_objset_rele(os, ds);
-	}
-	if (error == 0) {
-		/*
-		 * Own the objset without holding the DSL config lock during
-		 * DMU transaction assignment. Skip implicit quota upgrades.
-		 */
-		error = dmu_objset_own(pool, DMU_OST_ZFS, B_TRUE, B_FALSE,
-		    ds, &os);
-		if (error == 0) {
-			ds->os = os;
-			error = verify_write_properties(pool, os);
-		}
-		if (error == 0)
-			error = setup_dataset_sa(os, &ds->table);
+		dsl_pool_config_exit(dp, FTAG);
 	}
 	if (error == 0) {
 		ds->next = writable_datasets;
@@ -1534,12 +1557,8 @@ typedef struct mutation_item {
 } mutation_item_t;
 
 static int
-mutation_item_open(writable_dataset_t *ds, uint64_t obj, mutation_item_t *item)
+mutation_item_load(writable_dataset_t *ds, mutation_item_t *item)
 {
-	item->obj = obj;
-	int error = open_item_sa(ds->os, obj, &item->hdl);
-	if (error != 0)
-		return (error);
 	int count = 0;
 	uint64_t mtime[2], ctime[2];
 	sa_bulk_attr_t bulk[7];
@@ -1554,10 +1573,18 @@ mutation_item_open(writable_dataset_t *ds, uint64_t obj, mutation_item_t *item)
 #undef ITEM_ATTR
 	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_MTIME], NULL, mtime, 16);
 	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CTIME], NULL, ctime, 16);
-	error = sa_bulk_lookup(item->hdl, bulk, count);
+	int error = sa_bulk_lookup(item->hdl, bulk, count);
 	if (error == 0 && (item->flags & ZFS_XATTR))
 		error = ENOTSUP;
 	return (error);
+}
+
+static int
+mutation_item_open(writable_dataset_t *ds, uint64_t obj, mutation_item_t *item)
+{
+	item->obj = obj;
+	int error = open_item_sa(ds->os, obj, &item->hdl);
+	return (error != 0 ? error : mutation_item_load(ds, item));
 }
 
 static void
@@ -1877,7 +1904,8 @@ zfs_fskit_readlink(const char *pool, uint64_t obj, char *target, size_t capacity
 {
 	objset_t *os;
 	sa_attr_type_t *table;
-	int error = open_dataset_sa(pool, &os, &table);
+	bool held;
+	int error = open_dataset_sa(pool, &os, &table, &held);
 	if (error != 0)
 		return (error);
 
@@ -1916,7 +1944,7 @@ zfs_fskit_readlink(const char *pool, uint64_t obj, char *target, size_t capacity
 	}
 	if (hdl != NULL)
 		sa_handle_destroy(hdl);
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
 	return (error);
 }
 
@@ -2058,6 +2086,40 @@ zfs_fskit_write(const char *pool, uint64_t obj, off_t offset, size_t length,
 	return (error);
 }
 
+static int
+truncate_file_data(writable_dataset_t *ds, const mutation_item_t *item,
+    uint64_t size)
+{
+	int error = check_file_data(item);
+	if (error == 0 && (item->flags & ZFS_APPENDONLY))
+		error = EPERM;
+	if (error == 0 && size != item->size) {
+		uint64_t growth = file_block_growth(ds, item, size);
+		dmu_tx_t *tx = dmu_tx_create(ds->os);
+		dmu_tx_hold_sa(tx, item->hdl, B_FALSE);
+		hold_file_block_growth(tx, item->obj, growth);
+		if (size < item->size) {
+			dmu_tx_hold_free(tx, item->obj, size, DMU_OBJECT_END);
+			dmu_tx_mark_netfree(tx);
+		}
+		error = dmu_tx_assign(tx, DMU_TX_WAIT);
+		if (error != 0) {
+			dmu_tx_abort(tx);
+		} else {
+			if (size < item->size) {
+				error = dmu_free_range(ds->os, item->obj, size,
+				    DMU_OBJECT_END, tx);
+			} else {
+				error = grow_file_block(ds, item, growth, tx);
+			}
+			if (error == 0)
+				update_file_data(ds, item, size, tx);
+			error = commit_mutation(ds, tx, error);
+		}
+	}
+	return (error);
+}
+
 int
 zfs_fskit_truncate(const char *pool, uint64_t obj, uint64_t size)
 {
@@ -2070,35 +2132,52 @@ zfs_fskit_truncate(const char *pool, uint64_t obj, uint64_t size)
 	mutation_item_t item = {0};
 	error = mutation_item_open(ds, obj, &item);
 	if (error == 0)
-		error = check_file_data(&item);
-	if (error == 0 && (item.flags & ZFS_APPENDONLY))
-		error = EPERM;
-	if (error == 0 && size != item.size) {
-		uint64_t growth = file_block_growth(ds, &item, size);
-		dmu_tx_t *tx = dmu_tx_create(ds->os);
-		dmu_tx_hold_sa(tx, item.hdl, B_FALSE);
-		hold_file_block_growth(tx, obj, growth);
-		if (size < item.size) {
-			dmu_tx_hold_free(tx, obj, size, DMU_OBJECT_END);
-			dmu_tx_mark_netfree(tx);
-		}
-		error = dmu_tx_assign(tx, DMU_TX_WAIT);
-		if (error != 0) {
-			dmu_tx_abort(tx);
-		} else {
-			if (size < item.size) {
-				error = dmu_free_range(ds->os, obj, size,
-				    DMU_OBJECT_END, tx);
-			} else {
-				error = grow_file_block(ds, &item, growth, tx);
-			}
-			if (error == 0)
-				update_file_data(ds, &item, size, tx);
-			error = commit_mutation(ds, tx, error);
-		}
-	}
+		error = truncate_file_data(ds, &item, size);
 	mutation_item_close(&item);
 	pthread_rwlock_unlock(&bridge_lock);
+	return (error);
+}
+
+int
+zfs_fskit_truncate_getattr(const char *pool, uint64_t obj, uint64_t size,
+    zfs_item_attrs_t *attrs, bool *consumed)
+{
+	*consumed = false;
+	objset_t *os;
+	sa_attr_type_t *table;
+	bool held;
+	int error = open_dataset_sa(pool, &os, &table, &held);
+	if (error != 0)
+		return (error);
+
+	mutation_item_t item = { .obj = obj };
+	error = open_item_sa(os, obj, &item.hdl);
+	if (error == 0) {
+		memset(attrs, 0, sizeof (*attrs));
+		error = fill_attrs_from_sa(item.hdl, obj, table, attrs);
+	}
+	if (error != 0 || !S_ISREG(attrs->mode))
+		goto out;
+	if (size > INT64_MAX) {
+		error = EFBIG;
+		goto out;
+	}
+
+	/* A fresh read-only hold has the DSL lock. Only the owned objset
+	 * is authorized to assign a transaction here. */
+	writable_dataset_t *ds = find_writable_dataset(pool);
+	error = ds == NULL ? EROFS : verify_writable_pool(ds, ds->os->os_spa);
+	if (error == 0)
+		error = mutation_item_load(ds, &item);
+	if (error == 0)
+		error = truncate_file_data(ds, &item, size);
+	if (error == 0) {
+		*consumed = true;
+		error = fill_attrs_from_sa(item.hdl, obj, table, attrs);
+	}
+out:
+	mutation_item_close(&item);
+	close_dataset_sa(os, held);
 	return (error);
 }
 
@@ -2748,16 +2827,15 @@ xattr_legacy_item(objset_t *os, sa_attr_type_t *table, uint64_t obj,
 
 static int
 xattr_open(objset_t *os, sa_attr_type_t *table, uint64_t obj,
-    bool write, fskit_xattrs_t *attrs)
+    bool write, bool config_held, fskit_xattrs_t *attrs)
 {
 	uint64_t property;
 	const char *propname = zfs_prop_to_name(ZFS_PROP_XATTR);
-	/* Read handles already hold the DSL configuration lock. */
 	dsl_pool_t *dp = dmu_objset_pool(os);
-	if (write)
+	if (!config_held)
 		dsl_pool_config_enter(dp, FTAG);
 	int error = dsl_prop_get_int_ds(dmu_objset_ds(os), propname, &property);
-	if (write)
+	if (!config_held)
 		dsl_pool_config_exit(dp, FTAG);
 	if (error != 0)
 		return (error);
@@ -2898,11 +2976,12 @@ zfs_fskit_getxattr(const char *pool, uint64_t obj, const char *name,
 
 	objset_t *os;
 	sa_attr_type_t *table;
-	error = open_dataset_sa(pool, &os, &table);
+	bool held;
+	error = open_dataset_sa(pool, &os, &table, &held);
 	if (error != 0)
 		return (error);
 	fskit_xattrs_t attrs = {0};
-	error = xattr_open(os, table, obj, false, &attrs);
+	error = xattr_open(os, table, obj, false, held, &attrs);
 	if (error == 0) {
 		char key[XATTR_MAC_PREFIX_LEN + ZFS_FSKIT_XATTR_NAME_MAX + 1];
 		(void) snprintf(key, sizeof (key), XATTR_MAC_PREFIX "%s", name);
@@ -2911,7 +2990,7 @@ zfs_fskit_getxattr(const char *pool, uint64_t obj, const char *name,
 			error = xattr_read_value(os, table, &attrs, name, value, size);
 	}
 	xattr_close(&attrs);
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
 	return (error);
 }
 
@@ -2960,13 +3039,14 @@ zfs_fskit_listxattr(const char *pool, uint64_t obj, void *names, size_t *size)
 		return (EINVAL);
 	objset_t *os;
 	sa_attr_type_t *table;
-	int error = open_dataset_sa(pool, &os, &table);
+	bool held;
+	int error = open_dataset_sa(pool, &os, &table, &held);
 	if (error != 0)
 		return (error);
 	fskit_xattrs_t attrs = {0};
 	nvlist_t *visible = NULL;
 	size_t length = 0;
-	error = xattr_open(os, table, obj, false, &attrs);
+	error = xattr_open(os, table, obj, false, held, &attrs);
 	if (error == 0)
 		error = nvlist_alloc(&visible, NV_UNIQUE_NAME, KM_SLEEP);
 	if (error == 0) {
@@ -2995,7 +3075,7 @@ zfs_fskit_listxattr(const char *pool, uint64_t obj, void *names, size_t *size)
 	}
 	nvlist_free(visible);
 	xattr_close(&attrs);
-	close_dataset_sa(os);
+	close_dataset_sa(os, held);
 	return (error);
 }
 
@@ -3085,7 +3165,7 @@ xattr_change(const char *pool, uint64_t obj, const char *name,
 	if (error != 0)
 		return (error);
 	fskit_xattrs_t attrs = {0};
-	error = xattr_open(ds->os, ds->table, obj, true, &attrs);
+	error = xattr_open(ds->os, ds->table, obj, true, false, &attrs);
 	if (error != 0)
 		goto out;
 

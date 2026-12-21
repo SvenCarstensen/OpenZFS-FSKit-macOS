@@ -30,17 +30,26 @@ The copy suite exercises FSKit callbacks, metadata, sparse and growing
 files, simulated disks, recovery and a read-only reimport. A socket-pair
 test checks reply ordering, partial writes, broken connections and invalid
 response lengths. The frontend mock blocks two independent writes to check
-that a sync cannot finish early.
+that a separate attribute read can proceed and sync cannot finish early.
+The mock also checks single-use lookup attributes, confirmed negative
+lookups, partial failures and metadata invalidation. An eight-entry packer
+consumes 1,200 directory rows in 38 requests, plus a separate EOF probe.
+Extended attribute reads cover both sides of the old 512-byte threshold.
 
-The benchmark writes 1,200 small files (512 to 4,096 bytes) and eight larger
-files using eight threads on one connection. It verifies the contents and
-EOF after a read-only reimport. Supply the path of a second, already built
+The benchmark writes 1,200 small files (512 to 4,096 bytes), eight larger
+files using eight threads on one connection and a 32 MiB sequential file
+with a 17-byte tail. It verifies the contents and EOF after a read-only
+reimport. The sequential timer excludes the explicit sync before and after
+that transfer. Small-file verification consumes the lookup snapshot when
+built with the new client. Supply the path of a second, already built
 source tree as the optional argument to benchmark its matching client and
 service. Run each build several times in alternating order and compare
 medians under similar system load.
 
 Rates measure the local client and service on file-backed RAIDZ1. The
-large mixed rate counts both reads and writes. Sync is timed separately.
+large mixed rate counts both reads and writes. Each worker checks the
+current file size between transfers while the other workers are active.
+Sync is timed separately.
 Directory scans in the new build also check a batched listing after the
 single-entry scan, which can benefit from warm caches. The batch test
 needs 38 requests for 1,200 entries, down from 1,201 individual requests.

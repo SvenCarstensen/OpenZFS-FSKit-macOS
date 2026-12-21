@@ -123,6 +123,15 @@ main(int argc, char **argv)
 	    EINVAL);
 	CHECK(zfs_fskit_create(pool, file, "child", S_IFREG | 0644, uid, gid,
 	    &other), ENOTDIR);
+	bool absent;
+	CHECK(zfs_fskit_lookup_checked(pool, a, "missing", &other, &absent),
+	    ENOENT);
+	REQUIRE(absent);
+	CHECK(zfs_fskit_lookup_checked(pool, file, "missing", &other, &absent),
+	    ENOTDIR);
+	REQUIRE(!absent);
+	CHECK(zfs_fskit_lookup_checked(pool, a, "..", &other, &absent), 0);
+	REQUIRE(!absent && other == root);
 
 	static unsigned char payload[256 * 1024 + 11], readback[sizeof (payload)];
 	for (size_t i = 0; i < sizeof (payload); i++)
@@ -139,7 +148,16 @@ main(int argc, char **argv)
 	REQUIRE(actual == 11);
 	for (size_t i = 0; i < actual; i++)
 		REQUIRE(readback[i] == 0);
-	CHECK(zfs_fskit_truncate(pool, file, 130), 0);
+	zfs_item_attrs_t attrs;
+	bool consumed;
+	CHECK(zfs_fskit_truncate_getattr(pool, file, 130, &attrs, &consumed), 0);
+	REQUIRE(consumed && attrs.obj_id == file && attrs.size == 130);
+	CHECK(zfs_fskit_truncate_getattr(pool, file, UINT64_MAX, &attrs,
+	    &consumed), EFBIG);
+	REQUIRE(!consumed);
+	CHECK(zfs_fskit_truncate_getattr(pool, a, UINT64_MAX, &attrs,
+	    &consumed), 0);
+	REQUIRE(!consumed && attrs.obj_id == a && S_ISDIR(attrs.mode));
 	CHECK(zfs_fskit_truncate(pool, file, 150), 0);
 	CHECK(zfs_fskit_read(pool, file, 129, 40, readback, &actual), 0);
 	REQUIRE(actual == 21 && readback[0] == payload[118]);
@@ -161,11 +179,13 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_read(pool, old_target, 0, 1, readback, &actual), 0);
 	REQUIRE(actual == 1 && readback[0] == marker);
 
-	zfs_item_attrs_t attrs;
 	CHECK(zfs_fskit_getattr(pool, old_target, &attrs), 0);
 	REQUIRE(attrs.nlink == 0);
 	CHECK(zfs_fskit_reclaim(pool, old_target), 0);
 	REQUIRE(zfs_fskit_getattr(pool, old_target, &attrs) != 0);
+	absent = true;
+	REQUIRE(zfs_fskit_lookup_checked(pool, old_target, ".", &other,
+	    &absent) != 0 && !absent);
 	CHECK(zfs_fskit_rename(pool, root, "a", a, b, "moved", 0, false), 0);
 	verify_entry(pool, b, "moved", a);
 	verify_entry(pool, a, "..", b);
@@ -262,6 +282,13 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_guid(pool, &guid), 0);
 	zfs_fskit_disable_test_writes(pool);
 	CHECK(zfs_fskit_truncate(pool, file, 0), EROFS);
+	CHECK(zfs_fskit_truncate_getattr(pool, file, 0, &attrs, &consumed), EROFS);
+	REQUIRE(!consumed);
+	CHECK(zfs_fskit_getattr(pool, file, &attrs), 0);
+	REQUIRE(attrs.size == 150);
+	CHECK(zfs_fskit_read(pool, file, 11, 1, readback, &actual), 0);
+	REQUIRE(actual == 1 && readback[0] == payload[0]);
+	verify_xattr_engine_persisted(pool, file);
 	CHECK(zfs_fskit_enable_test_writes(pool, guid ^ 1, paths,
 	    FSKIT_POOL_VDEVS), EPERM);
 	CHECK(zfs_fskit_enable_test_writes(pool, guid, paths,

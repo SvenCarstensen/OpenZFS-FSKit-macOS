@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/uio.h>
 #include "fskit_rpc.h"
 
 #ifndef FSKIT_APP_GROUP
@@ -56,6 +57,19 @@ fsr_address(struct sockaddr_un *un)
 	}
 }
 
+/* macOS local streams can default to 8 KiB. Give both directions more
+ * room for contiguous transfers. Preserve larger system defaults and
+ * fall back to short sends/receives if the kernel declines the hint. */
+static void
+tune_stream(int fd, int option)
+{
+	int current, target = 256 * 1024;
+	socklen_t size = sizeof (current);
+	if (getsockopt(fd, SOL_SOCKET, option, &current, &size) == 0 &&
+	    size == sizeof (current) && current < target)
+		(void) setsockopt(fd, SOL_SOCKET, option, &target, sizeof (target));
+}
+
 int
 fsr_check_peer(int fd)
 {
@@ -69,6 +83,8 @@ fsr_check_peer(int fd)
 	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout)) ||
 	    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout)))
 		return (errno);
+	tune_stream(fd, SO_SNDBUF);
+	tune_stream(fd, SO_RCVBUF);
 	return (0);
 }
 
@@ -85,6 +101,31 @@ fsr_send(int fd, const void *buf, size_t len)
 		buf = (const char *)buf + n;
 	}
 	return (0);
+}
+
+/* A send lock or ordered reply ticket covers the entire frame. Advance
+ * past a short write, including a split inside the header, exactly once. */
+int
+fsr_send_frame(int fd, const void *header, size_t hlen,
+    const void *body, size_t len)
+{
+	if (!len)
+		return (fsr_send(fd, header, hlen));
+	struct iovec parts[] = {
+		{ (void *)header, hlen }, { (void *)body, len }
+	};
+	ssize_t n;
+	do {
+		n = writev(fd, parts, 2);
+	} while (n < 0 && errno == EINTR);
+	if (n <= 0)
+		return (n ? errno : EPIPE);
+	if ((size_t)n < hlen) {
+		int err = fsr_send(fd, (const char *)header + n, hlen - n);
+		return (err ? err : fsr_send(fd, body, len));
+	}
+	size_t sent = (size_t)n - hlen;
+	return (fsr_send(fd, (const char *)body + sent, len - sent));
 }
 
 int

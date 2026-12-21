@@ -15,6 +15,7 @@ int zfs_fskit_remote_probe(const char *, uint64_t *);
 int zfs_fskit_remote_probe_access(const char *, uint64_t *, bool *);
 int zfs_fskit_remote_open(const char *, uint64_t, zfs_fskit_remote_t *_Nullable *_Nonnull);
 bool zfs_fskit_remote_readonly(const zfs_fskit_remote_t *);
+bool zfs_fskit_remote_failed(const zfs_fskit_remote_t *);
 void zfs_fskit_remote_close(zfs_fskit_remote_t *_Nullable);
 int zfs_fskit_remote_root_obj(zfs_fskit_remote_t *, uint64_t *);
 int zfs_fskit_remote_statfs(zfs_fskit_remote_t *, uint64_t *, uint64_t *,
@@ -22,6 +23,10 @@ int zfs_fskit_remote_statfs(zfs_fskit_remote_t *, uint64_t *, uint64_t *,
 int zfs_fskit_remote_getattr(zfs_fskit_remote_t *, uint64_t, zfs_item_attrs_t *);
 int zfs_fskit_remote_lookup(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t *);
+/* attrs.obj_id is zero when no snapshot is available. The final output is
+ * true only for ENOENT confirmed by the name lookup itself. */
+int zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *, uint64_t, const char *,
+    uint64_t *, zfs_item_attrs_t *, bool *);
 int zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *, uint64_t, uint64_t,
     zfs_dirent_t *, zfs_item_attrs_t *_Nullable);
 int zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *, uint64_t, uint64_t,
