@@ -85,14 +85,53 @@ copy_component(FSFileName *name, char dst[NAME_MAX + 1], BOOL lookup)
 	return (0);
 }
 
+static int
+prepare_timestamps_and_flags(FSItemSetAttributesRequest *attrs,
+    zfs_fskit_metadata_t *change, FSItemAttribute *consumed)
+{
+	if ([attrs isValid:FSItemAttributeAccessTime]) {
+		change->fields |= ZFS_FSKIT_META_ATIME;
+		change->atime = attrs.accessTime;
+		*consumed |= FSItemAttributeAccessTime;
+	}
+	if ([attrs isValid:FSItemAttributeModifyTime]) {
+		change->fields |= ZFS_FSKIT_META_MTIME;
+		change->mtime = attrs.modifyTime;
+		*consumed |= FSItemAttributeModifyTime;
+	}
+	if ([attrs isValid:FSItemAttributeBirthTime]) {
+		change->fields |= ZFS_FSKIT_META_BTIME;
+		change->btime = attrs.birthTime;
+		*consumed |= FSItemAttributeBirthTime;
+	}
+	if ([attrs isValid:FSItemAttributeFlags]) {
+		uint32_t flags = attrs.flags;
+		uint32_t writable = flags & ZFS_FSKIT_WRITABLE_FLAGS;
+		const uint32_t sourceFlags = UF_COMPRESSED | UF_TRACKED;
+		if (flags & ~(ZFS_FSKIT_WRITABLE_FLAGS | sourceFlags))
+			return (ENOTSUP);
+		/* Compression and document tracking are local to the source. */
+		if (flags == 0 || writable != 0) {
+			change->fields |= ZFS_FSKIT_META_FLAGS;
+			change->flags = writable;
+		}
+		if (!(flags & sourceFlags))
+			*consumed |= FSItemAttributeFlags;
+	}
+	return (0);
+}
+
 static FSItemAttribute
-creation_ownership(FSItemSetAttributesRequest *attrs)
+creation_attributes(FSItemSetAttributesRequest *attrs, const zfs_item_attrs_t *raw)
 {
 	FSItemAttribute consumed = 0;
-	if ([attrs isValid:FSItemAttributeUID] && attrs.uid == geteuid())
+	if ([attrs isValid:FSItemAttributeUID] && attrs.uid == raw->uid)
 		consumed |= FSItemAttributeUID;
-	if ([attrs isValid:FSItemAttributeGID] && attrs.gid == getegid())
+	if ([attrs isValid:FSItemAttributeGID] && attrs.gid == raw->gid)
 		consumed |= FSItemAttributeGID;
+	if ([attrs isValid:FSItemAttributeMode] &&
+	    (attrs.mode & ALLPERMS) == (raw->mode & ALLPERMS))
+		consumed |= FSItemAttributeMode;
 	return (consumed);
 }
 
@@ -127,6 +166,7 @@ struct lookup_attributes {
 	NSString *_poolName;
 	uint64_t _poolGUID;
 	zfs_fskit_remote_t *_remote;
+	BOOL _isURLVolume;
 	BOOL _readOnly;
 	BOOL _finished;
 	dispatch_group_t _activeIO;
@@ -169,6 +209,7 @@ struct lookup_attributes {
 		_poolName = [poolName copy];
 		_poolGUID = poolGUID;
 		_remote = remote;
+		_isURLVolume = remote != NULL;
 		_readOnly = remote == NULL || readOnly ||
 		    zfs_fskit_remote_readonly(remote);
 		_items = [[NSMutableDictionary alloc] init];
@@ -519,6 +560,8 @@ struct lookup_attributes {
 	caps.supportsSparseFiles = YES;
 	caps.supports2TBFiles = YES;
 	caps.supports64BitObjectIDs = YES;
+	caps.supportsHiddenFiles = _isURLVolume;
+	caps.doesNotSupportImmutableFiles = YES;
 	/* A bare object number cannot reauthorize an item after reclaim. */
 	caps.supportsPersistentObjectIDs = NO;
 	caps.caseFormat = FSVolumeCaseFormatSensitive;
@@ -681,44 +724,51 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
 			BOOL resize = [newAttributes isValid:FSItemAttributeSize];
+			BOOL sameSize = NO;
 			zfs_fskit_metadata_t change = {0};
-			FSItemAttribute metadata = 0;
+			FSItemAttribute consumed = 0;
+			rc = prepare_timestamps_and_flags(newAttributes, &change, &consumed);
 			if ([newAttributes isValid:FSItemAttributeMode]) {
 				if (newAttributes.mode & (S_ISUID | S_ISGID | S_ISVTX))
 					rc = ENOTSUP;
 				change.fields |= ZFS_FSKIT_META_MODE;
 				change.mode = newAttributes.mode & 0777;
-				metadata |= FSItemAttributeMode;
-			}
-			if ([newAttributes isValid:FSItemAttributeAccessTime]) {
-				change.fields |= ZFS_FSKIT_META_ATIME;
-				change.atime = newAttributes.accessTime;
-				metadata |= FSItemAttributeAccessTime;
-			}
-			if ([newAttributes isValid:FSItemAttributeModifyTime]) {
-				change.fields |= ZFS_FSKIT_META_MTIME;
-				change.mtime = newAttributes.modifyTime;
-				metadata |= FSItemAttributeModifyTime;
+				consumed |= FSItemAttributeMode;
 			}
 
-			/* Truncate and metadata updates are separate transactions. */
-			if (resize && metadata != 0)
-				rc = ENOTSUP;
+			/* A real resize and metadata updates require separate
+			 * transactions. FSKit ignores sizes of nonregular items. */
+			if (rc == 0 && resize && change.fields != 0) {
+				rc = [self statObject:zitem.object into:&raw];
+				[self invalidateMetadataIfRemoteFailed];
+				if (rc == 0 && S_ISREG(raw.mode)) {
+					sameSize = raw.size == newAttributes.size;
+					if (!sameSize)
+						rc = ENOTSUP;
+				}
+				resize = NO;
+			}
 			if (rc == 0 && resize) {
 				[self invalidateAttributesForObject:zitem.object];
-				bool consumed = false;
+				bool sizeConsumed = false;
 				rc = zfs_fskit_remote_truncate_getattr(_remote,
-				    zitem.object, newAttributes.size, &raw, &consumed);
+				    zitem.object, newAttributes.size, &raw, &sizeConsumed);
 				[self invalidateMetadataIfRemoteFailed];
-				if (consumed)
+				if (sizeConsumed)
 					newAttributes.consumedAttributes = FSItemAttributeSize;
-			} else if (rc == 0 && metadata != 0) {
+			} else if (rc == 0 && change.fields != 0) {
 				[self invalidateAttributesForObject:zitem.object];
 				rc = zfs_fskit_remote_set_metadata(_remote, zitem.object,
 				    &change, &raw);
 				[self invalidateMetadataIfRemoteFailed];
-				if (rc == 0)
-					newAttributes.consumedAttributes = metadata;
+				if (rc == 0) {
+					if (sameSize && raw.size == newAttributes.size)
+						consumed |= FSItemAttributeSize;
+					if ((consumed & FSItemAttributeFlags) &&
+					    raw.flags != change.flags)
+						consumed &= ~FSItemAttributeFlags;
+					newAttributes.consumedAttributes = consumed;
+				}
 			} else if (rc == 0) {
 				rc = [self statObject:zitem.object into:&raw];
 			}
@@ -1025,6 +1075,12 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		    [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"],
 		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemFinderComment"],
 		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemWhereFroms"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemDownloadedDate"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemTextContentLanguage"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemKeywords"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemIsScreenCapture"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemScreenCaptureType"],
+		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemScreenCaptureGlobalRect"],
 		    [FSFileName nameWithCString:"com.apple.TextEncoding"],
 		    [FSFileName nameWithCString:"com.apple.lastuseddate#PS"],
 		    [FSFileName nameWithCString:"com.apple.quarantine"]
@@ -1288,20 +1344,20 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		uint32_t mode = type == FSItemTypeFile ? S_IFREG : S_IFDIR;
 		if (rc == 0 && type != FSItemTypeFile && type != FSItemTypeDirectory)
 			rc = ENOTSUP;
-		FSItemAttribute consumed = creation_ownership(newAttributes);
-		if ([newAttributes isValid:FSItemAttributeMode]) {
+		if ([newAttributes isValid:FSItemAttributeMode])
 			mode |= newAttributes.mode & 0777;
-			if ((newAttributes.mode & ALLPERMS) == (mode & 0777))
-				consumed |= FSItemAttributeMode;
-		} else {
+		else
 			mode |= type == FSItemTypeDirectory ? 0700 : 0600;
-		}
+		zfs_fskit_metadata_t initial = {0};
+		FSItemAttribute consumed = 0;
+		if (rc == 0)
+			rc = prepare_timestamps_and_flags(newAttributes, &initial, &consumed);
 		uint64_t object = 0;
 		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
 			[self invalidateMetadata];
 			rc = zfs_fskit_remote_create_attrs(_remote, dir.object,
-			    component, mode, geteuid(), getegid(), &object, &raw);
+			    component, mode, geteuid(), getegid(), &initial, &object, &raw);
 		}
 		if (rc == 0 && object == 0)
 			rc = EIO;
@@ -1310,9 +1366,11 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			return;
 		}
 		dir.verifier = ++_lastVerifier;
-		if (raw.obj_id == object)
+		if (raw.obj_id == object) {
 			[self cacheAttributes:&raw];
-		newAttributes.consumedAttributes = consumed;
+			newAttributes.consumedAttributes = consumed |
+			    creation_attributes(newAttributes, &raw);
+		}
 		reply([self itemForObject:object parent:dir.object], name, nil);
 	}
 }
@@ -1360,6 +1418,14 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			rc = ENAMETOOLONG;
 		if (rc == 0 && (bytes.length == 0 || memchr(bytes.bytes, '\0', bytes.length)))
 			rc = EINVAL;
+		zfs_fskit_metadata_t initial = {0};
+		FSItemAttribute consumed = 0;
+		if (rc == 0)
+			rc = prepare_timestamps_and_flags(newAttributes, &initial, &consumed);
+		if ([newAttributes isValid:FSItemAttributeMode]) {
+			initial.fields |= ZFS_FSKIT_META_MODE;
+			initial.mode = newAttributes.mode & 0777;
+		}
 		uint64_t object = 0;
 		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
@@ -1367,7 +1433,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			memcpy(target, bytes.bytes, bytes.length);
 			target[bytes.length] = '\0';
 			rc = zfs_fskit_remote_symlink_attrs(_remote, dir.object,
-			    component, target, geteuid(), getegid(), &object, &raw);
+			    component, target, geteuid(), getegid(), &initial, &object, &raw);
 		}
 		if (rc == 0 && object == 0)
 			rc = EIO;
@@ -1376,13 +1442,11 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			return;
 		}
 		dir.verifier = ++_lastVerifier;
-		if (raw.obj_id == object)
+		if (raw.obj_id == object) {
 			[self cacheAttributes:&raw];
-		FSItemAttribute consumed = creation_ownership(newAttributes);
-		if ([newAttributes isValid:FSItemAttributeMode] &&
-		    (newAttributes.mode & ALLPERMS) == 0777)
-			consumed |= FSItemAttributeMode;
-		newAttributes.consumedAttributes = consumed;
+			newAttributes.consumedAttributes = consumed |
+			    creation_attributes(newAttributes, &raw);
+		}
 		reply([self itemForObject:object parent:dir.object], name, nil);
 	}
 }

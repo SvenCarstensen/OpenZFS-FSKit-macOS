@@ -525,10 +525,12 @@ main(int argc, char **argv)
 		return (2);
 	}
 	bool read_only = !strcmp(argv[1], "readonly");
-	/* A private staging file must keep its final executable bits and mtime
-	 * through rename, reimport, replacement and recovery. */
+	/* A private staging file must keep its final metadata through rename,
+	 * reimport, replacement and recovery. */
 	zfs_fskit_metadata_t metadata = {
-	    .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_MTIME,
+	    .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_MTIME |
+	    ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS,
+	    .flags = UF_HIDDEN | UF_NODUMP, .btime = { 1600000000, 987654321 },
 	    .mode = 0755, .mtime = { 1700000000, 123456789 } };
 	uint64_t guid, root, obj, dir, a, b, c, d;
 	size_t actual;
@@ -555,13 +557,18 @@ main(int argc, char **argv)
 	for (size_t i = 0; i < sizeof (expected); i++)
 		expected[i] = (unsigned char)(i * 13 + i / 123);
 	if (!strcmp(argv[1], "write")) {
+		zfs_fskit_metadata_t initial = {
+		    .fields = ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS,
+		    .flags = UF_HIDDEN, .btime = { 1234567890, 123456789 } };
 		EXPECT(zfs_fskit_remote_create_attrs(r, root, "folder", S_IFDIR | 0700,
-		    getuid(), getgid(), &dir, &attr), 0);
+		    getuid(), getgid(), &initial, &dir, &attr), 0);
+		REQUIRE(attr.btime.tv_nsec == initial.btime.tv_nsec &&
+		    attr.flags == initial.flags);
 		check_created(r, dir, &attr);
 		test_unicode_names(r, dir);
 		test_metadata_readers(r, dir);
 		EXPECT(zfs_fskit_remote_create_attrs(r, dir, "part", S_IFREG | 0600,
-		    getuid(), getgid(), &obj, &attr), 0);
+		    getuid(), getgid(), NULL, &obj, &attr), 0);
 		check_created(r, obj, &attr);
 		EXPECT(zfs_fskit_remote_remove(r, root, "folder", dir), ENOTEMPTY);
 		EXPECT(zfs_fskit_remote_lookup(r, dir, "..", &a), 0);
@@ -571,8 +578,11 @@ main(int argc, char **argv)
 		REQUIRE(a == obj);
 		EXPECT(zfs_fskit_remote_remove(r, dir, "hard", obj), 0);
 		char target[FSR_MAX_LINK];
+		initial.fields |= ZFS_FSKIT_META_MODE;
+		initial.mode = 0750;
 		EXPECT(zfs_fskit_remote_symlink_attrs(r, dir, "soft", "../data",
-		    getuid(), getgid(), &a, &attr), 0);
+		    getuid(), getgid(), &initial, &a, &attr), 0);
+		REQUIRE(attr.mode == (S_IFLNK | 0750) && attr.flags == UF_HIDDEN);
 		check_created(r, a, &attr);
 		EXPECT(zfs_fskit_remote_remove(r, dir, "soft", obj), ESTALE);
 		uint64_t nested = create_directory(r, dir, "nested");
@@ -628,6 +638,9 @@ main(int argc, char **argv)
 	REQUIRE(!absent && attr.obj_id == obj && attr.size == sizeof (expected)
 	    && S_ISREG(attr.mode));
 	REQUIRE((attr.mode & 07777) == metadata.mode &&
+	    attr.flags == metadata.flags &&
+	    attr.btime.tv_sec == metadata.btime.tv_sec &&
+	    attr.btime.tv_nsec == metadata.btime.tv_nsec &&
 	    attr.mtime.tv_sec == metadata.mtime.tv_sec &&
 	    attr.mtime.tv_nsec == metadata.mtime.tv_nsec);
 	/* Existing handles never return a second, possibly stale snapshot. */

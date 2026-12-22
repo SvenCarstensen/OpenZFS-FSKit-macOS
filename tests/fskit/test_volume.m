@@ -2,6 +2,7 @@
 /* Dispatch real Objective-C volume callbacks over the local transport.
  * There is no system mount or extension registration in this test. */
 #import "ZFSVolume.h"
+#include <sys/stat.h>
 #include <unistd.h>
 
 @interface ZFSFileSystem : FSUnaryFileSystem <FSUnaryFileSystemOperations>
@@ -62,15 +63,59 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 		CHECK(!x && err.code == ENOATTR); called++;
 	}];
 	CHECK(called == 9);
+
+	/* Limited support must agree across discovery, storage and listing. */
+	NSArray<NSString *> *keys = @[
+	    @"com.apple.metadata:kMDItemDownloadedDate",
+	    @"com.apple.metadata:kMDItemTextContentLanguage",
+	    @"com.apple.metadata:kMDItemKeywords",
+	    @"com.apple.metadata:kMDItemIsScreenCapture",
+	    @"com.apple.metadata:kMDItemScreenCaptureType",
+	    @"com.apple.metadata:kMDItemScreenCaptureGlobalRect"
+	];
+	NSArray<NSData *> *advertised =
+	    [[volume supportedXattrNamesForItem:file] valueForKey:@"data"];
+	for (NSString *key in keys) {
+		FSFileName *name = [FSFileName nameWithCString:key.UTF8String];
+		CHECK([advertised containsObject:name.data]);
+		[volume setXattrNamed:name toData:value onItem:file
+		    policy:FSSetXattrPolicyMustCreate replyHandler:^(NSError *err) {
+			CHECK(!err); called++;
+		}];
+		[volume listXattrsOfItem:file replyHandler:^(NSArray<FSFileName *> *attrs, NSError *err) {
+			CHECK(!err && attrs.count == 1 && [attrs[0].data isEqual:name.data]);
+			called++;
+		}];
+		[volume getXattrNamed:name ofItem:file replyHandler:^(NSData *x, NSError *err) {
+			CHECK(!err && [x isEqualToData:value]); called++;
+		}];
+		[volume setXattrNamed:name toData:nil onItem:file
+		    policy:FSSetXattrPolicyDelete replyHandler:^(NSError *err) {
+			CHECK(!err); called++;
+		}];
+	}
+	NSArray<NSString *> *reserved = @[@"com.apple.macl", @"com.apple.provenance",
+	    @"com.apple.decmpfs", @"com.apple.ResourceFork", @"com.apple.system.Security"];
+	for (NSString *key in reserved) {
+		FSFileName *name = [FSFileName nameWithCString:key.UTF8String];
+		CHECK(![advertised containsObject:name.data]);
+		[volume setXattrNamed:name toData:value onItem:file
+		    policy:FSSetXattrPolicyAlwaysSet replyHandler:^(NSError *err) {
+			CHECK(err.code == ENOTSUP); called++;
+		}];
+	}
+	CHECK(called == 9 + 4 * keys.count + reserved.count);
 }
 
 static void
 test_file_attributes(ZFSVolume *volume, FSItem *file, uint64_t size)
 {
 	const FSItemAttribute changes = FSItemAttributeMode |
-	    FSItemAttributeAccessTime | FSItemAttributeModifyTime;
+	    FSItemAttributeAccessTime | FSItemAttributeModifyTime |
+	    FSItemAttributeBirthTime | FSItemAttributeFlags;
 	const struct timespec atime = { .tv_sec = 1700000000, .tv_nsec = 123456789 };
 	const struct timespec mtime = { .tv_sec = 1700000001, .tv_nsec = 987654321 };
+	const struct timespec btime = { .tv_sec = 1600000000, .tv_nsec = 765432109 };
 	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
 	get.wantedAttributes = changes | FSItemAttributeSize;
 	__block unsigned called = 0;
@@ -84,6 +129,8 @@ test_file_attributes(ZFSVolume *volume, FSItem *file, uint64_t size)
 	set.mode = 0644;
 	set.accessTime = atime;
 	set.modifyTime = mtime;
+	set.birthTime = btime;
+	set.flags = UF_HIDDEN | UF_NODUMP;
 	[volume setAttributes:set onItem:file
 	    replyHandler:^(FSItemAttributes *attrs, NSError *e) {
 		CHECK(!e && attrs);
@@ -96,9 +143,18 @@ test_file_attributes(ZFSVolume *volume, FSItem *file, uint64_t size)
 		    attrs.accessTime.tv_nsec == atime.tv_nsec);
 		CHECK(attrs.modifyTime.tv_sec == mtime.tv_sec &&
 		    attrs.modifyTime.tv_nsec == mtime.tv_nsec);
+		CHECK(attrs.birthTime.tv_sec == btime.tv_sec &&
+		    attrs.birthTime.tv_nsec == btime.tv_nsec);
+		CHECK(attrs.flags == (UF_HIDDEN | UF_NODUMP));
 		called++;
 	}];
 	CHECK(called == 3 && set.consumedAttributes == changes);
+}
+
+static BOOL
+same_timestamp(struct timespec a, struct timespec b)
+{
+	return (a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec);
 }
 
 /* Finder looks up a decomposed path after creating its parent in NFC. */
@@ -118,15 +174,30 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
 		CHECK(!f && e.code == ENOENT); called++;
 	}];
+	const struct timespec folderBirth = { .tv_sec = 1600000000, .tv_nsec = 123456789 };
+	FSItemSetAttributesRequest *create = [FSItemSetAttributesRequest new];
+	create.birthTime = folderBirth;
+	create.flags = UF_COMPRESSED | UF_NODUMP;
 	[volume createItemNamed:folder type:FSItemTypeDirectory inDirectory:root
-	    attributes:[FSItemSetAttributesRequest new]
+	    attributes:create
 	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
 		CHECK(!e && f && [n.data isEqual:folder.data]); dir = f; called++;
 	}];
+	CHECK(create.consumedAttributes == FSItemAttributeBirthTime);
 	[volume lookupItemNamed:alias inDirectory:root
 	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
 		CHECK(!e && f == dir && [n.data isEqual:folder.data]); called++;
 	}];
+	FSItemSetAttributesRequest *set = [FSItemSetAttributesRequest new];
+	set.size = 0;
+	set.flags = UF_HIDDEN;
+	[volume setAttributes:set onItem:dir replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		CHECK(!error && attrs.type == FSItemTypeDirectory && attrs.flags == UF_HIDDEN);
+		CHECK(attrs.birthTime.tv_sec == folderBirth.tv_sec &&
+		    attrs.birthTime.tv_nsec == folderBirth.tv_nsec);
+		called++;
+	}];
+	CHECK(set.consumedAttributes == FSItemAttributeFlags);
 	[volume createItemNamed:file type:FSItemTypeFile inDirectory:dir
 	    attributes:[FSItemSetAttributesRequest new]
 	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
@@ -149,7 +220,7 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 	    replyHandler:^(NSError *e) { CHECK(!e); called++; }];
 	[volume removeItem:dir named:alias fromDirectory:root
 	    replyHandler:^(NSError *e) { CHECK(!e); called++; }];
-	CHECK(called == 9);
+	CHECK(called == 10);
 	printf("Finder Unicode path and %zu payload bytes verified\n",
 	    (size_t)payload.length);
 }
@@ -179,12 +250,6 @@ rename_with_context(ZFSVolume *volume, FSItem *root, FSItem *item,
 	CHECK(called);
 }
 
-static BOOL
-same_timestamp(struct timespec a, struct timespec b)
-{
-	return (a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec);
-}
-
 static void
 test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
     FSItem *target)
@@ -192,12 +257,15 @@ test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
 	id<FSVolumeHandler> handler = volume;
 	FSContext *context = (FSContext *)[TestContext new];
 	const FSItemAttribute times = FSItemAttributeAccessTime |
-	    FSItemAttributeModifyTime;
+	    FSItemAttributeModifyTime | FSItemAttributeBirthTime;
 	const struct timespec atime = { .tv_sec = 1710000000, .tv_nsec = 234567890 };
 	const struct timespec mtime = { .tv_sec = 1710000001, .tv_nsec = 876543210 };
+	const struct timespec btime = { .tv_sec = 1610000000, .tv_nsec = 234567891 };
+	const struct timespec initialBirth = { .tv_sec = 1610000001, .tv_nsec = 123456789 };
 	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
 	get.wantedAttributes = FSItemAttributeType | FSItemAttributeFileID |
-	    FSItemAttributeMode | FSItemAttributeSize | FSItemAttributeChangeTime | times;
+	    FSItemAttributeMode | FSItemAttributeSize | FSItemAttributeChangeTime |
+	    FSItemAttributeFlags | times;
 
 	/* Handler results expose initializers only. Inspect the values through
 	 * the core callbacks on the same service connection. */
@@ -246,12 +314,18 @@ test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
 		FSFileName *name = [FSFileName nameWithCString:
 		    contents == dangling ? "metadata-dangling" : "metadata-link"];
 		__block unsigned called = 0;
+		FSItemSetAttributesRequest *create = [FSItemSetAttributesRequest new];
+		create.mode = 0755;
+		create.birthTime = initialBirth;
+		create.flags = UF_HIDDEN;
 		[handler createSymbolicLinkNamed:name inDirectory:root
-		    attributes:[FSItemSetAttributesRequest new] linkContents:contents
+		    attributes:create linkContents:contents
 		    context:context replyHandler:^(FSCreateSymlinkResult *result, NSError *error) {
 			CHECK(!error && result);
 			called++;
 		}];
+		CHECK(create.consumedAttributes ==
+		    (FSItemAttributeMode | FSItemAttributeBirthTime | FSItemAttributeFlags));
 		__block FSItem *link = nil;
 		[volume lookupItemNamed:name inDirectory:root
 		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
@@ -261,23 +335,24 @@ test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
 		}];
 		CHECK(called == 2 && link);
 		FSItemAttributes *before = attributes(link);
-		CHECK(before.type == FSItemTypeSymlink && before.mode == 0777 &&
+		CHECK(before.type == FSItemTypeSymlink && before.mode == 0755 &&
 		    before.size == contents.data.length && before.fileID != targetBefore.fileID);
-
-		FSItemSetAttributesRequest *mode = [FSItemSetAttributesRequest new];
-		mode.mode = 0751;
-		setAttributes(link, mode, 0, FSItemAttributeMode);
+		CHECK(before.flags == UF_HIDDEN && same_timestamp(before.birthTime, initialBirth));
 		FSItemSetAttributesRequest *timestamps = [FSItemSetAttributesRequest new];
+		timestamps.mode = 0751;
 		timestamps.accessTime = atime;
 		timestamps.modifyTime = mtime;
-		setAttributes(link, timestamps, 0, times);
+		timestamps.birthTime = btime;
+		timestamps.flags = UF_NODUMP;
+		timestamps.size = 0;
+		setAttributes(link, timestamps, 0, times | FSItemAttributeMode | FSItemAttributeFlags);
 
-		/* FSKit can supply a size for nonregular items. It stays unconsumed.
-		 * A mixed request is rejected before any metadata is changed. */
+		/* FSKit can supply an unconsumed size for nonregular items. */
 		FSItemSetAttributesRequest *size = [FSItemSetAttributesRequest new];
 		size.size = 0;
 		setAttributes(link, size, 0, 0);
 		size.mode = 0700;
+		size.flags = UF_IMMUTABLE;
 		setAttributes(link, size, ENOTSUP, 0);
 
 		[handler getAttributes:get ofItem:link context:context
@@ -288,6 +363,7 @@ test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
 		FSItemAttributes *after = attributes(link);
 		CHECK(after.fileID == before.fileID && after.type == FSItemTypeSymlink &&
 		    after.mode == 0751 && after.size == contents.data.length &&
+		    after.flags == UF_NODUMP && same_timestamp(after.birthTime, btime) &&
 		    same_timestamp(after.accessTime, atime) &&
 		    same_timestamp(after.modifyTime, mtime));
 		[handler readSymbolicLink:link context:context
@@ -310,11 +386,12 @@ test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
 	FSItemAttributes *targetAfter = attributes(target);
 	CHECK(targetAfter.fileID == targetBefore.fileID &&
 	    targetAfter.type == targetBefore.type && targetAfter.mode == targetBefore.mode &&
-	    targetAfter.size == targetBefore.size &&
+	    targetAfter.size == targetBefore.size && targetAfter.flags == targetBefore.flags &&
+	    same_timestamp(targetAfter.birthTime, targetBefore.birthTime) &&
 	    same_timestamp(targetAfter.accessTime, targetBefore.accessTime) &&
 	    same_timestamp(targetAfter.modifyTime, targetBefore.modifyTime) &&
 	    same_timestamp(targetAfter.changeTime, targetBefore.changeTime));
-	printf("FSKit handler set mode and timestamps on both symbolic links\n");
+	printf("FSKit handler preserved mode, timestamps, and flags on both symbolic links\n");
 }
 #endif
 
@@ -335,7 +412,8 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	FSItemAttributes *(^attributes)(FSItem *) = ^FSItemAttributes *(FSItem *item) {
 		FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
 		get.wantedAttributes = FSItemAttributeFileID | FSItemAttributeSize |
-		    FSItemAttributeLinkCount | FSItemAttributeMode | FSItemAttributeModifyTime;
+		    FSItemAttributeLinkCount | FSItemAttributeMode | FSItemAttributeModifyTime |
+		    FSItemAttributeBirthTime | FSItemAttributeFlags;
 		__block FSItemAttributes *result = nil;
 		[volume getAttributes:get ofItem:item
 		    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
@@ -386,11 +464,14 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	FSItemSetAttributesRequest *set = [FSItemSetAttributesRequest new];
 	set.mode = sourceAttrs.mode;
 	set.modifyTime = sourceAttrs.modifyTime;
+	set.birthTime = sourceAttrs.birthTime;
+	set.flags = sourceAttrs.flags;
 	[volume setAttributes:set onItem:temporary
 	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		CHECK(!error && attrs);
 	}];
-	CHECK(set.consumedAttributes == (FSItemAttributeMode | FSItemAttributeModifyTime));
+	CHECK(set.consumedAttributes == (FSItemAttributeMode | FSItemAttributeModifyTime |
+	    FSItemAttributeBirthTime | FSItemAttributeFlags));
 #if ZFS_FSKIT_HANDLERS
 	rename_with_context(volume, root, temporary, temporaryName, destinationName,
 	    oldDestination);
@@ -416,8 +497,9 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	FSItemAttributes *replacement = attributes(temporary);
 	CHECK(replacement.fileID != original.fileID && replacement.linkCount == 1 &&
 	    replacement.mode == sourceAttrs.mode && replacement.size == payload.length &&
-	    replacement.modifyTime.tv_sec == sourceAttrs.modifyTime.tv_sec &&
-	    replacement.modifyTime.tv_nsec == sourceAttrs.modifyTime.tv_nsec);
+	    replacement.flags == sourceAttrs.flags &&
+	    same_timestamp(replacement.birthTime, sourceAttrs.birthTime) &&
+	    same_timestamp(replacement.modifyTime, sourceAttrs.modifyTime));
 	CHECK([read(temporary, payload.length) isEqualToData:payload]);
 	[volume reclaimItem:oldDestination replyHandler:^(NSError *error) { CHECK(!error); }];
 	CHECK([read(temporary, payload.length) isEqualToData:payload]);

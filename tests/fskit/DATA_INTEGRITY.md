@@ -21,6 +21,36 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Changes in build 2433
+
+The service writes supplied access, modification and birth times, ordinary
+mode bits and the supported BSD flags in the initial ZFS transaction.
+Creating a child still updates its parent using the current time. A later
+metadata request replaces only the selected fields. Setting flags to zero
+clears `UF_HIDDEN` and `UF_NODUMP` while preserving unrelated ZFS flags.
+The client rejects mismatched object identities and metadata replies.
+The local protocol changed. Update both peers and the tools together.
+
+The volume leaves APFS compression and document tracking to the source
+filesystem. Neither flag is reported as consumed. A matching size on a
+regular file can accompany a metadata update without truncation. Directory
+and symlink sizes are ignored. A real resize combined with a metadata
+change still fails before either operation.
+
+### Interpreting a comparison
+
+- Compare the source and destination modes, especially for temporary
+  files created with mode `0600` and then renamed. The final mode and
+  modification time must be supplied by the copier after writing the data.
+- Check hard links by grouping names by device and inode within each
+  volume. A file-by-file checksum cannot detect a split group.
+- Distinguish application metadata from OS-managed provenance, access
+  controls and storage details. The extension does not synthesize
+  `com.apple.provenance`, `com.apple.macl` or `com.apple.decmpfs`.
+  Compare resource forks separately and preserve AppleDouble companions.
+- An upgrade cannot recover missing fields from file contents. Keep the
+  original tree and verify a restore before relying on the copy.
+
 ## Changes in build 2432
 
 The metadata transaction accepts symbolic links stored as ZFS System

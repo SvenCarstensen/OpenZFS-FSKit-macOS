@@ -211,7 +211,10 @@ metadata_cycle(zfs_fskit_remote_t *r, uint64_t parent)
 		file_name(name, i);
 		zfs_item_attrs_t attr;
 		uint64_t obj;
-#ifdef FSR_UNLINK_BY_HANDLE
+#ifdef ZFS_FSKIT_META_BTIME
+		CHECK(zfs_fskit_remote_create_attrs(r, parent, name, S_IFREG | 0600,
+		    getuid(), getgid(), NULL, &obj, &attr));
+#elif defined(FSR_UNLINK_BY_HANDLE)
 		CHECK(zfs_fskit_remote_create_attrs(r, parent, name, S_IFREG | 0600,
 		    getuid(), getgid(), &obj, &attr));
 #else

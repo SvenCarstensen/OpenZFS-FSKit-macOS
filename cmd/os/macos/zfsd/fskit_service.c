@@ -154,6 +154,8 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 	case FSR_SYMLINK: {
 		if (!directory)
 			return (ENOTDIR);
+		zfs_fskit_metadata_t initial;
+		memcpy(&initial, data, sizeof (initial));
 		struct handle *created = malloc(sizeof (*created));
 		if (!created)
 			return (ENOMEM);
@@ -162,10 +164,11 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		if (q->op == FSR_SYMLINK) {
 			mode = S_IFLNK;
 			err = zfs_fskit_symlink_attrs(pool, q->obj, q->name,
-			    data, geteuid(), getegid(), v, &p->attr);
+			    (const char *)data + sizeof (initial), geteuid(),
+			    getegid(), &initial, v, &p->attr);
 		} else {
 			err = zfs_fskit_create_attrs(pool, q->obj, q->name,
-			    mode, geteuid(), getegid(), v, &p->attr);
+			    mode, geteuid(), getegid(), &initial, v, &p->attr);
 		}
 		if (err) {
 			free(created);
@@ -501,6 +504,8 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	if (err)
 		return (err);
 	bool stream = q.op == FSR_WRITE_STREAM;
+	const size_t header = sizeof (zfs_fskit_metadata_t);
+	bool metadata = q.op == FSR_CREATE || q.op == FSR_SET_METADATA;
 	size_t limit = q.op == FSR_WRITE ? FSR_MAX_WRITE : FSR_MAX_IO;
 	if (stream)
 		limit = FSR_MAX_WRITE_STREAM;
@@ -510,15 +515,16 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	    q.op != FSR_SYMLINK && q.op != FSR_READLINK &&
 	    q.op != FSR_READDIR_BATCH && q.op != FSR_GETXATTR &&
 	    q.op != FSR_LISTXATTR && q.op != FSR_SETXATTR &&
-	    q.op != FSR_SET_METADATA) ||
-	    (q.op == FSR_SET_METADATA && q.length != sizeof (zfs_fskit_metadata_t)) ||
+	    !metadata) ||
+	    (metadata && q.length != header) ||
 	    ((q.op == FSR_GETXATTR || q.op == FSR_LISTXATTR ||
 	    q.op == FSR_SETXATTR) && q.length > ZFS_FSKIT_XATTR_MAX) ||
 	    (q.op == FSR_READDIR_BATCH && (!q.length ||
 	    q.length % sizeof (zfs_readdir_entry_t) ||
 	    (q.flags & ~FSR_READDIR_ATTRS))) ||
-	    ((q.op == FSR_SYMLINK || q.op == FSR_READLINK) &&
-	    (!q.length || q.length > FSR_MAX_LINK)) ||
+	    (q.op == FSR_READLINK && (!q.length || q.length > FSR_MAX_LINK)) ||
+	    (q.op == FSR_SYMLINK && (q.length <= header ||
+	    q.length > header + FSR_MAX_LINK)) ||
 	    !memchr(q.name, 0, sizeof (q.name)) ||
 	    !memchr(q.other, 0, sizeof (q.other)))
 		return (EPROTO);
@@ -528,8 +534,8 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 		io_drain(w);
 	struct io_job *job = io ? io_slot(w, q.obj) : &w->jobs[0];
 	void *data = job->data;
-	if ((q.op == FSR_WRITE || q.op == FSR_SYMLINK || q.op == FSR_SETXATTR ||
-	    q.op == FSR_SET_METADATA) &&
+	if ((metadata || q.op == FSR_WRITE || q.op == FSR_SYMLINK ||
+	    q.op == FSR_SETXATTR) &&
 	    (err = fsr_recv(fd, data, q.length)))
 		return (err);
 	if (io) {
@@ -547,7 +553,8 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 		    QOS_CLASS_USER_INITIATED, 0), job, io_run);
 		return (stream ? receive_write_stream(job) : 0);
 	}
-	if (q.op == FSR_SYMLINK && strnlen(data, q.length) != q.length - 1)
+	if (q.op == FSR_SYMLINK && strnlen((const char *)data + header,
+	    q.length - header) != q.length - header - 1)
 		return (EPROTO);
 	bool dot = q.op == FSR_LOOKUP &&
 	    (!strcmp(q.name, "..") || !strcmp(q.name, "."));

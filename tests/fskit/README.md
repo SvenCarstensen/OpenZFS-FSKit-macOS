@@ -10,6 +10,15 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+Build 2433 exercises creation and subsequent changes of timestamps and
+BSD flags on files, directories and symlinks. The [storage tests](test_mutations.c)
+check persistence, ACL protection and rejection of invalid input before
+publication. The [volume tests](test_volume.m) check macOS attribute
+consumption, extended attribute discovery and rename over an existing file.
+The transport tests reject malformed requests and inconsistent successful
+replies. The [remote tests](test_remote.c) verify the stored metadata after
+device replacement, recovery and read-only reimport.
+
 Build 2432 adds link-specific metadata tests. The engine fixture checks
 permission and timestamp changes on short and long links across export and
 reimport. The macOS 27 callback test verifies which attributes the handler
@@ -95,8 +104,9 @@ two byte-distinct entries as they may occur on an imported dataset. It
 checks exact matches, rejects ambiguous aliases and exercises replacement.
 The optional [signed mount test](test_signed_mount.py) exercises the same
 name forms via POSIX directory descriptors after mount verification. It
-also verifies executable bits and modification time after reopening the
-test file and again after read-only remount.
+also verifies mode, creation and modification times, BSD flags, FinderInfo,
+hard-link identity and symlink metadata after reopening the files and
+again after read-only remount.
 
 The build 2426 [metadata fixture](test_parallel_metadata.inc) tests local
 open/close during a blocked write, concurrent xattr reads, same-object

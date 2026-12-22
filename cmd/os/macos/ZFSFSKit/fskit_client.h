@@ -39,13 +39,13 @@ int zfs_fskit_remote_read(zfs_fskit_remote_t *, uint64_t, off_t, size_t,
 int zfs_fskit_remote_create(zfs_fskit_remote_t *, uint64_t, const char *,
     uint32_t, uint32_t, uint32_t, uint64_t *);
 int zfs_fskit_remote_create_attrs(zfs_fskit_remote_t *, uint64_t, const char *,
-    uint32_t, uint32_t, uint32_t, uint64_t *,
-    zfs_item_attrs_t *);
+    uint32_t, uint32_t, uint32_t, const zfs_fskit_metadata_t *_Nullable,
+    uint64_t *, zfs_item_attrs_t *);
 int zfs_fskit_remote_symlink(zfs_fskit_remote_t *, uint64_t, const char *,
     const char *, uint32_t, uint32_t, uint64_t *);
 int zfs_fskit_remote_symlink_attrs(zfs_fskit_remote_t *, uint64_t, const char *,
-    const char *, uint32_t, uint32_t, uint64_t *,
-    zfs_item_attrs_t *);
+    const char *, uint32_t, uint32_t, const zfs_fskit_metadata_t *_Nullable,
+    uint64_t *, zfs_item_attrs_t *);
 int zfs_fskit_remote_readlink(zfs_fskit_remote_t *, uint64_t, char *, size_t);
 int zfs_fskit_remote_link(zfs_fskit_remote_t *, uint64_t, uint64_t, const char *);
 int zfs_fskit_remote_write(zfs_fskit_remote_t *, uint64_t, off_t, size_t,

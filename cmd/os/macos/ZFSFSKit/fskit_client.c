@@ -20,6 +20,28 @@ struct zfs_fskit_remote {
 	uint64_t sent, received;
 };
 
+/* Only serialize requested fields, including when a caller leaves the
+ * other members or trailing padding uninitialized. */
+static void
+metadata_payload(zfs_fskit_metadata_t *payload,
+    const zfs_fskit_metadata_t *change)
+{
+	memset(payload, 0, sizeof (*payload));
+	if (change == NULL)
+		return;
+	payload->fields = change->fields;
+	if (change->fields & ZFS_FSKIT_META_MODE)
+		payload->mode = change->mode;
+	if (change->fields & ZFS_FSKIT_META_ATIME)
+		payload->atime = change->atime;
+	if (change->fields & ZFS_FSKIT_META_MTIME)
+		payload->mtime = change->mtime;
+	if (change->fields & ZFS_FSKIT_META_BTIME)
+		payload->btime = change->btime;
+	if (change->fields & ZFS_FSKIT_META_FLAGS)
+		payload->flags = change->flags;
+}
+
 /* A mismatched reply cannot confirm a change or supply cached attributes. */
 static bool
 metadata_matches(uint64_t obj, const zfs_fskit_metadata_t *change,
@@ -28,6 +50,11 @@ metadata_matches(uint64_t obj, const zfs_fskit_metadata_t *change,
 	return (attr->obj_id == obj &&
 	    (!(change->fields & ZFS_FSKIT_META_MODE) ||
 	    (attr->mode & ALLPERMS) == change->mode) &&
+	    (!(change->fields & ZFS_FSKIT_META_FLAGS) ||
+	    (attr->flags & ZFS_FSKIT_WRITABLE_FLAGS) == change->flags) &&
+	    (!(change->fields & ZFS_FSKIT_META_BTIME) ||
+	    (attr->btime.tv_sec == change->btime.tv_sec &&
+	    attr->btime.tv_nsec == change->btime.tv_nsec)) &&
 	    (!(change->fields & ZFS_FSKIT_META_MTIME) ||
 	    (attr->mtime.tv_sec == change->mtime.tv_sec &&
 	    attr->mtime.tv_nsec == change->mtime.tv_nsec)) &&
@@ -71,6 +98,14 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	if (!err && !p->error && q->op == FSR_SET_METADATA &&
 	    !metadata_matches(q->obj, src, &p->attr))
 		err = EPROTO;
+	if (!err && !p->error && (q->op == FSR_CREATE || q->op == FSR_SYMLINK)) {
+		uint32_t kind = q->op == FSR_SYMLINK ? S_IFLNK : (q->flags & S_IFMT);
+		if (!p->value[0] || p->attr.parent_id != q->obj ||
+		    (p->attr.mode & S_IFMT) != kind ||
+		    (q->op == FSR_CREATE && ((p->attr.mode ^ q->flags) & 0777)) ||
+		    !metadata_matches(p->value[0], src, &p->attr))
+			err = EPROTO;
+	}
 	if (!err && !p->error && q->op == FSR_GETATTR &&
 	    p->attr.obj_id != q->obj)
 		err = EPROTO;
@@ -330,25 +365,26 @@ zfs_fskit_remote_create(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
 {
 	zfs_item_attrs_t attrs;
 	return (zfs_fskit_remote_create_attrs(r, dir, name, mode, uid, gid,
-	    obj, &attrs));
+	    NULL, obj, &attrs));
 }
 
 int
 zfs_fskit_remote_create_attrs(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
-    uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj,
-    zfs_item_attrs_t *attrs)
+    uint32_t mode, uint32_t uid, uint32_t gid, const zfs_fskit_metadata_t *initial,
+    uint64_t *obj, zfs_item_attrs_t *attrs)
 {
 	/* Ownership always derives from the service's local credentials. */
 	(void) uid;
 	(void) gid;
 	fsr_reply_t p;
-	fsr_request_t q = { .op = FSR_CREATE, .obj = dir, .flags = mode };
-	int err = request(r, q, name, NULL, &p);
+	zfs_fskit_metadata_t payload;
+	metadata_payload(&payload, initial);
+	fsr_request_t q = { .op = FSR_CREATE, .obj = dir, .flags = mode,
+	    .length = sizeof (payload) };
+	if (strlcpy(q.name, name, sizeof (q.name)) >= sizeof (q.name))
+		return (ENAMETOOLONG);
+	int err = exchange(r, &q, &p, &payload, NULL);
 	if (!err) {
-		if (!p.value[0] || p.attr.obj_id != p.value[0] ||
-		    p.attr.parent_id != dir ||
-		    (p.attr.mode & S_IFMT) != (mode & S_IFMT))
-			return (EPROTO);
 		*obj = p.value[0];
 		*attrs = p.attr;
 	}
@@ -361,29 +397,32 @@ zfs_fskit_remote_symlink(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
 {
 	zfs_item_attrs_t attrs;
 	return (zfs_fskit_remote_symlink_attrs(r, dir, name, target, uid, gid,
-	    obj, &attrs));
+	    NULL, obj, &attrs));
 }
 
 int
 zfs_fskit_remote_symlink_attrs(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
-    const char *target, uint32_t uid, uint32_t gid, uint64_t *obj,
-    zfs_item_attrs_t *attrs)
+    const char *target, uint32_t uid, uint32_t gid, const zfs_fskit_metadata_t *initial,
+    uint64_t *obj, zfs_item_attrs_t *attrs)
 {
 	(void) uid;
 	(void) gid;
 	size_t len = strnlen(target, FSR_MAX_LINK);
 	if (len == FSR_MAX_LINK)
 		return (ENAMETOOLONG);
-	fsr_request_t q = { .op = FSR_SYMLINK, .obj = dir, .length = len + 1 };
+	struct {
+		zfs_fskit_metadata_t initial;
+		char target[FSR_MAX_LINK];
+	} payload;
+	metadata_payload(&payload.initial, initial);
+	memcpy(payload.target, target, len + 1);
+	fsr_request_t q = { .op = FSR_SYMLINK, .obj = dir,
+	    .length = sizeof (payload.initial) + len + 1 };
 	if (strlcpy(q.name, name, sizeof (q.name)) >= sizeof (q.name))
 		return (ENAMETOOLONG);
 	fsr_reply_t p;
-	int err = exchange(r, &q, &p, target, NULL);
+	int err = exchange(r, &q, &p, &payload, NULL);
 	if (!err) {
-		if (!p.value[0] || p.attr.obj_id != p.value[0] ||
-		    p.attr.parent_id != dir ||
-		    !S_ISLNK(p.attr.mode))
-			return (EPROTO);
 		*obj = p.value[0];
 		*attrs = p.attr;
 	}
@@ -471,13 +510,8 @@ zfs_fskit_remote_set_metadata(zfs_fskit_remote_t *r, uint64_t obj,
 	fsr_request_t q = { .op = FSR_SET_METADATA, .obj = obj,
 	    .length = sizeof (*change) };
 	fsr_reply_t p;
-	zfs_fskit_metadata_t payload = { .fields = change->fields };
-	if (change->fields & ZFS_FSKIT_META_MODE)
-		payload.mode = change->mode;
-	if (change->fields & ZFS_FSKIT_META_ATIME)
-		payload.atime = change->atime;
-	if (change->fields & ZFS_FSKIT_META_MTIME)
-		payload.mtime = change->mtime;
+	zfs_fskit_metadata_t payload;
+	metadata_payload(&payload, change);
 	int err = exchange(r, &q, &p, &payload, NULL);
 	if (!err)
 		*attrs = p.attr;

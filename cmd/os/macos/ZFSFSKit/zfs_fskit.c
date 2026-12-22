@@ -830,6 +830,17 @@ bsd_flags(uint64_t flags)
 	return (result);
 }
 
+static uint64_t
+replace_bsd_flags(uint64_t flags, uint32_t writable)
+{
+	flags &= ~(ZFS_HIDDEN | ZFS_NODUMP);
+	if (writable & UF_HIDDEN)
+		flags |= ZFS_HIDDEN;
+	if (writable & UF_NODUMP)
+		flags |= ZFS_NODUMP;
+	return (flags);
+}
+
 int
 zfs_fskit_statfs(const char *pool, uint64_t *available_bytes,
     uint64_t *used_bytes, uint64_t *available_objects, uint64_t *used_objects)
@@ -1866,24 +1877,36 @@ check_sa_growth(sa_handle_t *hdl, size_t old_size, size_t size)
 	return (used + growth + 16 <= SPA_OLD_MAXBLOCKSIZE ? 0 : EFBIG);
 }
 
+static bool
+valid_metadata(const zfs_fskit_metadata_t *change, uint32_t extra_fields)
+{
+	uint32_t fields = change->fields;
+	uint32_t allowed = extra_fields | ZFS_FSKIT_META_ATIME |
+	    ZFS_FSKIT_META_MTIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS;
+	return (!(fields & ~allowed) &&
+	    (!(fields & ZFS_FSKIT_META_MODE) || !(change->mode & ~0777U)) &&
+	    (!(fields & ZFS_FSKIT_META_ATIME) ||
+	    (change->atime.tv_nsec >= 0 && change->atime.tv_nsec < NANOSEC)) &&
+	    (!(fields & ZFS_FSKIT_META_MTIME) ||
+	    (change->mtime.tv_nsec >= 0 && change->mtime.tv_nsec < NANOSEC)) &&
+	    (!(fields & ZFS_FSKIT_META_BTIME) ||
+	    (change->btime.tv_nsec >= 0 && change->btime.tv_nsec < NANOSEC)) &&
+	    (!(fields & ZFS_FSKIT_META_FLAGS) ||
+	    !(change->flags & ~ZFS_FSKIT_WRITABLE_FLAGS)));
+}
+
 int
 zfs_fskit_set_metadata(const char *pool, uint64_t obj,
     const zfs_fskit_metadata_t *change, zfs_item_attrs_t *attrs)
 {
 	uint32_t fields = change->fields;
-	if (fields == 0 || (fields & ~(ZFS_FSKIT_META_MODE |
-	    ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_MTIME)))
+	if (fields == 0 || !valid_metadata(change, ZFS_FSKIT_META_MODE))
 		return (EINVAL);
 	bool set_mode = (fields & ZFS_FSKIT_META_MODE) != 0;
 	bool set_atime = (fields & ZFS_FSKIT_META_ATIME) != 0;
 	bool set_mtime = (fields & ZFS_FSKIT_META_MTIME) != 0;
-	if ((set_mode && (change->mode & ~0777U)) ||
-	    (set_atime && (change->atime.tv_nsec < 0 ||
-	    change->atime.tv_nsec >= NANOSEC)) ||
-	    (set_mtime && (change->mtime.tv_nsec < 0 ||
-	    change->mtime.tv_nsec >= NANOSEC)))
-		return (EINVAL);
-
+	bool set_btime = (fields & ZFS_FSKIT_META_BTIME) != 0;
+	bool set_flags = (fields & ZFS_FSKIT_META_FLAGS) != 0;
 	writable_dataset_t *ds;
 	int error = begin_mutation(pool, &ds);
 	if (error != 0)
@@ -1919,9 +1942,10 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 	if (error != 0)
 		goto out;
 
-	sa_bulk_attr_t bulk[7];
+	sa_bulk_attr_t bulk[8];
 	int count = 0;
-	uint64_t mode, acl_count, flags, atime[2], mtime[2], ctime[2];
+	uint64_t mode, acl_count, atime[2], mtime[2], btime[2], ctime[2];
+	uint64_t flags = item.flags;
 	zfs_ace_hdr_t acl[TRIVIAL_ACE_COUNT];
 	bool acl_resize = false;
 	if (set_mode) {
@@ -1939,12 +1963,18 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 		    &acl_count, sizeof (acl_count));
 		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_MODE], NULL,
 		    &mode, sizeof (mode));
-		flags = item.flags & ~ZFS_NO_EXECS_DENIED;
+		flags &= ~ZFS_NO_EXECS_DENIED;
 		if ((mode & 0111) == 0111)
 			flags |= ZFS_NO_EXECS_DENIED;
+		result.mode = (uint32_t)mode;
+	}
+	if (set_flags) {
+		flags = replace_bsd_flags(flags, change->flags);
+		result.flags = bsd_flags(flags);
+	}
+	if (set_mode || set_flags) {
 		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_FLAGS], NULL,
 		    &flags, sizeof (flags));
-		result.mode = (uint32_t)mode;
 	}
 	if (set_atime) {
 		atime[0] = (uint64_t)change->atime.tv_sec;
@@ -1959,6 +1989,13 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_MTIME], NULL,
 		    mtime, sizeof (mtime));
 		result.mtime = change->mtime;
+	}
+	if (set_btime) {
+		btime[0] = (uint64_t)change->btime.tv_sec;
+		btime[1] = (uint64_t)change->btime.tv_nsec;
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CRTIME], NULL,
+		    btime, sizeof (btime));
+		result.btime = change->btime;
 	}
 	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CTIME], NULL,
 	    ctime, sizeof (ctime));
@@ -1985,17 +2022,21 @@ out:
 }
 
 static int
-initialize_created_item(writable_dataset_t *ds, uint64_t obj,
-    uint64_t parent, uint64_t mode, uint64_t uid, uint64_t gid,
-    uint64_t flags, uint64_t projid, const char *target, size_t target_size,
-    uint64_t timestamp[2], dmu_tx_t *tx)
+initialize_created_item(writable_dataset_t *ds, const zfs_item_attrs_t *attrs,
+    uint64_t flags, uint64_t projid, const char *target, dmu_tx_t *tx)
 {
 	sa_handle_t *hdl = NULL;
-	int error = sa_handle_get(ds->os, obj, NULL, SA_HDL_PRIVATE, &hdl);
+	int error = sa_handle_get(ds->os, attrs->obj_id, NULL, SA_HDL_PRIVATE,
+	    &hdl);
 	if (error == 0) {
 		uint64_t gen = dmu_tx_get_txg(tx);
-		uint64_t size = S_ISDIR(mode) ? 2 : target_size;
-		uint64_t links = S_ISDIR(mode) ? 2 : 1;
+		uint64_t mode = attrs->mode, size = attrs->size;
+		uint64_t uid = attrs->uid, gid = attrs->gid;
+		uint64_t links = attrs->nlink, parent = attrs->parent_id;
+		uint64_t atime[2] = { attrs->atime.tv_sec, attrs->atime.tv_nsec };
+		uint64_t mtime[2] = { attrs->mtime.tv_sec, attrs->mtime.tv_nsec };
+		uint64_t ctime[2] = { attrs->ctime.tv_sec, attrs->ctime.tv_nsec };
+		uint64_t btime[2] = { attrs->btime.tv_sec, attrs->btime.tv_nsec };
 		zfs_ace_hdr_t aces[TRIVIAL_ACE_COUNT];
 		uint64_t ace_count = trivial_acl(mode, aces);
 		sa_bulk_attr_t bulk[16];
@@ -2009,10 +2050,10 @@ initialize_created_item(writable_dataset_t *ds, uint64_t obj,
 		NEW_ATTR(ZPL_GID, &gid, 8);
 		NEW_ATTR(ZPL_PARENT, &parent, 8);
 		NEW_ATTR(ZPL_FLAGS, &flags, 8);
-		NEW_ATTR(ZPL_ATIME, timestamp, 16);
-		NEW_ATTR(ZPL_MTIME, timestamp, 16);
-		NEW_ATTR(ZPL_CTIME, timestamp, 16);
-		NEW_ATTR(ZPL_CRTIME, timestamp, 16);
+		NEW_ATTR(ZPL_ATIME, atime, sizeof (atime));
+		NEW_ATTR(ZPL_MTIME, mtime, sizeof (mtime));
+		NEW_ATTR(ZPL_CTIME, ctime, sizeof (ctime));
+		NEW_ATTR(ZPL_CRTIME, btime, sizeof (btime));
 		NEW_ATTR(ZPL_LINKS, &links, 8);
 		if (flags & ZFS_PROJID)
 			NEW_ATTR(ZPL_PROJID, &projid, 8);
@@ -2021,7 +2062,7 @@ initialize_created_item(writable_dataset_t *ds, uint64_t obj,
 		if (target != NULL) {
 			/* The SA stores bytes only, without the trailing NUL. */
 			NEW_ATTR(ZPL_SYMLINK, (void *)(uintptr_t)target,
-			    target_size);
+			    attrs->size);
 		}
 #undef NEW_ATTR
 		error = sa_replace_all_by_template(hdl, bulk, count, tx);
@@ -2034,9 +2075,18 @@ initialize_created_item(writable_dataset_t *ds, uint64_t obj,
 static int
 create_item(const char *pool, uint64_t parent, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, const char *target,
-    size_t target_size, uint64_t *obj_out, zfs_item_attrs_t *snapshot)
+    size_t target_size, const zfs_fskit_metadata_t *initial, uint64_t *obj_out,
+    zfs_item_attrs_t *snapshot)
 {
 	*obj_out = 0;
+	const zfs_fskit_metadata_t defaults = {0};
+	if (initial == NULL)
+		initial = &defaults;
+	if (!valid_metadata(initial, S_ISLNK(mode) ? ZFS_FSKIT_META_MODE : 0))
+		return (EINVAL);
+	uint32_t fields = initial->fields;
+	if (fields & ZFS_FSKIT_META_MODE)
+		mode = S_IFLNK | initial->mode;
 	bool is_dir = S_ISDIR(mode);
 	int error = validate_component(name);
 	if (error != 0)
@@ -2063,6 +2113,8 @@ create_item(const char *pool, uint64_t parent, const char *name,
 	}
 
 	uint64_t flags = ZFS_ARCHIVE | ZFS_AV_MODIFIED | ZFS_ACL_TRIVIAL;
+	if (fields & ZFS_FSKIT_META_FLAGS)
+		flags = replace_bsd_flags(flags, initial->flags);
 	uint64_t projid = ZFS_DEFAULT_PROJID;
 	if (is_dir || S_ISREG(mode)) {
 		if (dmu_objset_projectquota_enabled(ds->os))
@@ -2118,8 +2170,19 @@ create_item(const char *pool, uint64_t parent, const char *name,
 	}
 	uint64_t timestamp[2];
 	mutation_time(timestamp);
-	error = initialize_created_item(ds, obj, parent, mode, uid, gid,
-	    flags, projid, target, target_size, timestamp, tx);
+	struct timespec now = { .tv_sec = (time_t)timestamp[0],
+	    .tv_nsec = (long)timestamp[1] };
+	zfs_item_attrs_t created = {
+		.obj_id = obj, .parent_id = parent, .mode = mode,
+		.uid = uid, .gid = gid, .flags = bsd_flags(flags),
+		.size = is_dir ? 2 : target_size,
+		.nlink = is_dir ? 2 : 1,
+		.atime = (fields & ZFS_FSKIT_META_ATIME) ? initial->atime : now,
+		.mtime = (fields & ZFS_FSKIT_META_MTIME) ? initial->mtime : now,
+		.btime = (fields & ZFS_FSKIT_META_BTIME) ? initial->btime : now,
+		.ctime = now,
+	};
+	error = initialize_created_item(ds, &created, flags, projid, target, tx);
 	if (error == 0) {
 		uint64_t dirent = ((uint64_t)IFTODT(mode) << 60) | obj;
 		error = zap_add(ds->os, parent, name, 8, 1, &dirent, tx);
@@ -2133,17 +2196,8 @@ create_item(const char *pool, uint64_t parent, const char *name,
 		*obj_out = obj;
 		/* These are the exact SA values used above, including the final
 		 * inherited GID/mode. Publish only after successful commit. */
-		if (snapshot != NULL) {
-			struct timespec now = { .tv_sec = (time_t)timestamp[0],
-			    .tv_nsec = (long)timestamp[1] };
-			*snapshot = (zfs_item_attrs_t){
-				.obj_id = obj, .parent_id = parent, .mode = mode,
-				.uid = uid, .gid = gid, .flags = bsd_flags(flags),
-				.size = is_dir ? 2 : target_size,
-				.nlink = is_dir ? 2 : 1,
-				.atime = now, .mtime = now, .ctime = now, .btime = now,
-			};
-		}
+		if (snapshot != NULL)
+			*snapshot = created;
 	}
 out:
 	mutation_item_close(&dir);
@@ -2156,12 +2210,13 @@ zfs_fskit_create(const char *pool, uint64_t parent, const char *name,
     uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj_out)
 {
 	return (zfs_fskit_create_attrs(pool, parent, name, mode, uid, gid,
-	    obj_out, NULL));
+	    NULL, obj_out, NULL));
 }
 
 int
 zfs_fskit_create_attrs(const char *pool, uint64_t parent, const char *name,
-    uint32_t mode, uint32_t uid, uint32_t gid, uint64_t *obj_out,
+    uint32_t mode, uint32_t uid, uint32_t gid,
+    const zfs_fskit_metadata_t *initial, uint64_t *obj_out,
     zfs_item_attrs_t *snapshot)
 {
 	if (mode & ~(S_IFMT | ALLPERMS) ||
@@ -2170,7 +2225,7 @@ zfs_fskit_create_attrs(const char *pool, uint64_t parent, const char *name,
 		return (EINVAL);
 	}
 	return (create_item(pool, parent, name, mode, uid, gid, NULL, 0,
-	    obj_out, snapshot));
+	    initial, obj_out, snapshot));
 }
 
 int
@@ -2178,12 +2233,13 @@ zfs_fskit_symlink(const char *pool, uint64_t parent, const char *name,
     const char *target, uint32_t uid, uint32_t gid, uint64_t *obj_out)
 {
 	return (zfs_fskit_symlink_attrs(pool, parent, name, target, uid, gid,
-	    obj_out, NULL));
+	    NULL, obj_out, NULL));
 }
 
 int
 zfs_fskit_symlink_attrs(const char *pool, uint64_t parent, const char *name,
-    const char *target, uint32_t uid, uint32_t gid, uint64_t *obj_out,
+    const char *target, uint32_t uid, uint32_t gid,
+    const zfs_fskit_metadata_t *initial, uint64_t *obj_out,
     zfs_item_attrs_t *snapshot)
 {
 	size_t length = strnlen(target, MAXPATHLEN);
@@ -2192,7 +2248,7 @@ zfs_fskit_symlink_attrs(const char *pool, uint64_t parent, const char *name,
 		return (length == 0 ? EINVAL : ENAMETOOLONG);
 	}
 	return (create_item(pool, parent, name, S_IFLNK | 0777, uid, gid,
-	    target, length, obj_out, snapshot));
+	    target, length, initial, obj_out, snapshot));
 }
 
 int

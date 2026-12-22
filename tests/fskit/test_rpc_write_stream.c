@@ -190,6 +190,49 @@ check_reply(int fd, uint32_t error, size_t actual)
 }
 
 static void
+test_metadata_framing(void)
+{
+	const size_t header = sizeof (zfs_fskit_metadata_t);
+	const struct {
+		uint32_t op, length;
+		const char *target;
+	} invalid[] = {
+		{ FSR_SET_METADATA, header - 1, NULL },
+		{ FSR_CREATE, 0, NULL },
+		{ FSR_CREATE, header + 1, NULL },
+		{ FSR_SYMLINK, header, NULL },
+		{ FSR_SYMLINK, header + FSR_MAX_LINK + 1, NULL },
+		{ FSR_SYMLINK, header + 3, "a\0b" },
+		{ FSR_SYMLINK, header + 3, "abc" },
+	};
+	unsigned char data[sizeof (zfs_fskit_metadata_t) + FSR_MAX_LINK];
+	struct io_window window = { .lock = PTHREAD_MUTEX_INITIALIZER,
+	    .changed = PTHREAD_COND_INITIALIZER };
+	window.jobs[0].data = data;
+	avl_tree_t handles;
+	avl_create(&handles, compare_handles, sizeof (struct handle),
+	    offsetof(struct handle, node));
+	for (size_t i = 0; i < sizeof (invalid) / sizeof (invalid[0]); i++) {
+		int pair[2];
+		CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+		fsr_request_t q = { .version = FSR_VERSION, .op = invalid[i].op,
+		    .length = invalid[i].length, .obj = OBJECT, .name = "item" };
+		CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
+		if (invalid[i].target) {
+			zfs_fskit_metadata_t initial = {0};
+			CHECK(fsr_send(pair[0], &initial, header) == 0);
+			CHECK(fsr_send(pair[0], invalid[i].target, q.length - header) == 0);
+		}
+		CHECK(shutdown(pair[0], SHUT_WR) == 0);
+		CHECK(process(pair[1], "mock", &handles, &window) == EPROTO);
+		CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
+	}
+	avl_destroy(&handles);
+	CHECK(pthread_cond_destroy(&window.changed) == 0);
+	CHECK(pthread_mutex_destroy(&window.lock) == 0);
+}
+
+static void
 test_write_stream(enum test_mode mode)
 {
 	const size_t length = 2 * FSR_MAX_WRITE + TAIL;
@@ -359,6 +402,7 @@ main(void)
 	getattr_error = ESTALE;
 	reclaim_error = 0;
 	alarm(15);
+	test_metadata_framing();
 	test_write_stream(COMPLETE);
 	test_write_stream(SHORT);
 	test_write_stream(ERROR);

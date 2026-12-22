@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <time.h>
 #include <sys/types.h>	/* off_t */
+#include <sys/stat.h>	/* UF_* flags */
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,10 +45,15 @@ typedef struct zfs_item_attrs {
 #define	ZFS_FSKIT_META_MODE	(1u << 0)
 #define	ZFS_FSKIT_META_ATIME	(1u << 1)
 #define	ZFS_FSKIT_META_MTIME	(1u << 2)
+#define	ZFS_FSKIT_META_BTIME	(1u << 3)
+#define	ZFS_FSKIT_META_FLAGS	(1u << 4)
+#define	ZFS_FSKIT_WRITABLE_FLAGS	(UF_HIDDEN | UF_NODUMP)
 
 typedef struct zfs_fskit_metadata {
 	uint32_t fields, mode;
 	struct timespec atime, mtime;
+	struct timespec btime;
+	uint32_t flags;	/* replacement for ZFS_FSKIT_WRITABLE_FLAGS */
 } zfs_fskit_metadata_t;
 
 int zfs_fskit_set_metadata(const char *_Nonnull pool, uint64_t obj,
@@ -295,15 +301,19 @@ int zfs_fskit_statfs(const char *_Nonnull pool,
 int zfs_fskit_create(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, uint32_t mode, uint32_t uid, uint32_t gid,
     uint64_t *_Nonnull obj);
+/* Apply optional initial times and flags in the creation transaction. */
 int zfs_fskit_create_attrs(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, uint32_t mode, uint32_t uid, uint32_t gid,
-    uint64_t *_Nonnull obj, zfs_item_attrs_t *_Nullable attrs);
+    const zfs_fskit_metadata_t *_Nullable initial, uint64_t *_Nonnull obj,
+    zfs_item_attrs_t *_Nullable attrs);
 int zfs_fskit_symlink(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, const char *_Nonnull target, uint32_t uid,
     uint32_t gid, uint64_t *_Nonnull obj);
+/* Initial metadata may also supply the symlink's permission bits. */
 int zfs_fskit_symlink_attrs(const char *_Nonnull pool, uint64_t parent,
     const char *_Nonnull name, const char *_Nonnull target, uint32_t uid,
-    uint32_t gid, uint64_t *_Nonnull obj, zfs_item_attrs_t *_Nullable attrs);
+    uint32_t gid, const zfs_fskit_metadata_t *_Nullable initial,
+    uint64_t *_Nonnull obj, zfs_item_attrs_t *_Nullable attrs);
 /* target includes a trailing NUL. Returns ERANGE if capacity is too small. */
 int zfs_fskit_readlink(const char *_Nonnull pool, uint64_t obj,
     char *_Nonnull target, size_t capacity);

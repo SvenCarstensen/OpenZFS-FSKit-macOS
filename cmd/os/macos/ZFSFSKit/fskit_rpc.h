@@ -7,7 +7,10 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a46000au
+#define FSR_VERSION 0x5a46000bu
+/* CREATE and SET_METADATA carry one zfs_fskit_metadata_t. SYMLINK appends
+ * the NUL-terminated target to the same header. No extra round trip may
+ * be needed to finish setting attributes on a newly published name. */
 #define FSR_MAX_LINK 1024u
 #define FSR_MAX_IO (1024u * 1024u)
 /* Larger contiguous writes only. Other request limits remain unchanged. */

@@ -285,6 +285,20 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
+Build 2433 accepts creation times with nanosecond precision and the
+`UF_HIDDEN` and `UF_NODUMP` flags for files, directories and symbolic
+links. The service stores requested times and flags in the same transaction
+that creates the item. Later updates can change these fields together with
+ordinary permissions. The URL volume now advertises hidden-file support.
+Update the extension, service and command-line tools together after a clean
+export. Existing files retain their stored metadata.
+
+Copy programs determine which metadata reaches the volume. In an APFS
+control on macOS 27.2.1, the system `rsync -a` rounded modification times
+to seconds and omitted the original creation times, FinderInfo and BSD
+flags. Adding `-H` preserved hard-link identity. Check the metadata that
+matters for your files on a small test copy before a large transfer.
+
 Build 2432 lets rsync set ordinary permission bits and access and
 modification times on supported symbolic links, including dangling links.
 The service updates the link by object ID without resolving its target.
@@ -366,8 +380,9 @@ dataset record size on writes or extensions. The change does not rewrite
 existing files or modify dataset properties.
 
 With `xattr=sa`, the mounted URL volume stores FinderInfo, tags, comments,
-download origins, text encoding, last-used dates and quarantine data in
-ZFS system attributes. The packed attribute set must fit the ZFS SA limit.
+download origins and dates, text encoding and language, keywords, screenshot
+metadata, last-used dates and quarantine data in ZFS system attributes.
+The packed attribute set must fit the ZFS SA limit.
 Legacy directory attributes can be read but cannot be changed through this
 path. The extension advertises only the supported names to FSKit. Resource
 forks and other names are outside its native support. There is no automatic

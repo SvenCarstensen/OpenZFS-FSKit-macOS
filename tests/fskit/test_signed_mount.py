@@ -11,6 +11,7 @@ import plistlib
 import re
 import secrets
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,9 +24,19 @@ ROOT = Path(__file__).resolve().parents[2]
 ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}
 TIMEOUT = 45
 IMAGE_SIZE = 128 * 1024 * 1024
+PAYLOAD_NAME = "signed-mount-payload.bin"
+PAYLOAD_HARDLINK = "signed-mount-payload-hardlink.bin"
 PAYLOAD_MODE = 0o755
+PAYLOAD_FLAGS = stat.UF_HIDDEN | stat.UF_NODUMP
+PAYLOAD_BTIME = (1_500_000_000, 987_654_321)
 # Use microsecond precision for POSIX callers using futimes on macOS.
 PAYLOAD_MTIME_NS = 1_600_000_000_123_456_000
+FINDER_INFO_NAME = b"com.apple.FinderInfo"
+# The big-endian Finder flags include kIsInvisible, matching UF_HIDDEN.
+FINDER_INFO = b"TEXTttxt\x40\x00" + bytes(22)
+ATTR_BIT_MAP_COUNT = 5
+ATTR_CMN_CRTIME = 0x00000200
+O_SYMLINK = 0x00200000
 MNT_RDONLY = 0x00000001
 MNT_ROOTFS = 0x00004000
 MNT_NOBLOCK = 0x00020000
@@ -128,6 +139,69 @@ class MountTable:
             raise TestError("The test mount is still present after unmount.")
 
 
+class AttrList(ctypes.Structure):
+    # Darwin sys/attr.h.
+    _fields_ = [
+        ("bitmap_count", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+        ("common", ctypes.c_uint32), ("volume", ctypes.c_uint32),
+        ("directory", ctypes.c_uint32), ("file", ctypes.c_uint32),
+        ("fork", ctypes.c_uint32),
+    ]
+
+
+class DarwinMetadata:
+    # getattrlist packs its byte count and the 64-bit timespec on 4-byte boundaries.
+    birth_time_read = struct.Struct("=Iqq")
+    birth_time_write = struct.Struct("=qq")
+
+    def __init__(self):
+        self.libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        attr_args = [ctypes.c_int, ctypes.POINTER(AttrList), ctypes.c_void_p,
+                     ctypes.c_size_t, ctypes.c_uint]
+        xattr_args = [ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p,
+                      ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+        self.libc.fgetattrlist.argtypes = self.libc.fsetattrlist.argtypes = attr_args
+        self.libc.fchflags.argtypes = [ctypes.c_int, ctypes.c_uint32]
+        self.libc.fgetxattr.argtypes = self.libc.fsetxattr.argtypes = xattr_args
+        self.libc.fgetxattr.restype = ctypes.c_ssize_t
+
+    @staticmethod
+    def check(result, operation):
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"{operation} failed. {os.strerror(error)}")
+        return result
+
+    def set_birth_time(self, fd, birth_time):
+        attrs = AttrList(bitmap_count=ATTR_BIT_MAP_COUNT, common=ATTR_CMN_CRTIME)
+        value = self.birth_time_write.pack(*birth_time)
+        self.check(self.libc.fsetattrlist(fd, ctypes.byref(attrs), value, len(value), 0),
+                   "Setting the creation time")
+
+    def birth_time(self, fd):
+        attrs = AttrList(bitmap_count=ATTR_BIT_MAP_COUNT, common=ATTR_CMN_CRTIME)
+        buf = ctypes.create_string_buffer(self.birth_time_read.size)
+        self.check(self.libc.fgetattrlist(fd, ctypes.byref(attrs), buf, len(buf), 0),
+                   "Reading the creation time")
+        size, seconds, nanoseconds = self.birth_time_read.unpack(buf.raw)
+        if size != len(buf):
+            raise TestError(f"Expected a {len(buf)}-byte creation time record, got {size} bytes.")
+        return seconds, nanoseconds
+
+    def set_flags(self, fd, flags):
+        self.check(self.libc.fchflags(fd, flags), "Setting BSD flags")
+
+    def set_finder_info(self, fd):
+        self.check(self.libc.fsetxattr(fd, FINDER_INFO_NAME, FINDER_INFO, len(FINDER_INFO), 0, 0),
+                   "Setting FinderInfo")
+
+    def finder_info(self, fd):
+        buf = ctypes.create_string_buffer(len(FINDER_INFO))
+        size = self.check(self.libc.fgetxattr(fd, FINDER_INFO_NAME, buf, len(buf), 0, 0),
+                          "Reading FinderInfo")
+        return buf.raw[:size]
+
+
 def command(*args):
     result = subprocess.run(args, env=ENV, capture_output=True, timeout=TIMEOUT)
     if result.returncode:
@@ -191,34 +265,95 @@ def unicode_name_forms(name):
                  for form in ("NFC", "NFD"))
 
 
-def verify_payload_metadata(fd):
+def verify_bsd_flags(info, expected, name):
+    flags = info.st_flags & PAYLOAD_FLAGS
+    if flags != expected:
+        raise TestError(f"{name!r} has BSD flags {flags:#x}, expected {expected:#x}.")
+
+
+def prepare_payload(directory, payload, metadata):
+    create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(PAYLOAD_NAME, create_flags, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(payload)
+        stream.flush()
+        os.link(PAYLOAD_NAME, PAYLOAD_HARDLINK, src_dir_fd=directory, dst_dir_fd=directory,
+                follow_symlinks=False)
+        os.fchmod(fd, PAYLOAD_MODE)
+        metadata.set_birth_time(fd, PAYLOAD_BTIME)
+        os.utime(fd, ns=(PAYLOAD_MTIME_NS, PAYLOAD_MTIME_NS))
+        metadata.set_flags(fd, PAYLOAD_FLAGS)
+        verify_bsd_flags(os.fstat(fd), PAYLOAD_FLAGS, PAYLOAD_NAME)
+        metadata.set_finder_info(fd)
+        os.fsync(fd)
+
+
+def verify_payload_metadata(fd, name, metadata):
     info = os.fstat(fd)
-    if stat.S_IMODE(info.st_mode) != PAYLOAD_MODE:
-        raise TestError("The test file lost its executable permissions.")
+    if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != PAYLOAD_MODE:
+        raise TestError(f"{name!r} has mode {info.st_mode:#o}, expected a regular file with "
+                        f"permissions {PAYLOAD_MODE:#o}.")
+    birth_time = metadata.birth_time(fd)
+    if birth_time != PAYLOAD_BTIME:
+        raise TestError(f"{name!r} has creation time {birth_time}, expected {PAYLOAD_BTIME}.")
     if info.st_mtime_ns != PAYLOAD_MTIME_NS:
-        raise TestError("The test file has a different modification time.")
+        raise TestError(f"{name!r} has modification time {info.st_mtime_ns} ns, "
+                        f"expected {PAYLOAD_MTIME_NS} ns.")
+    verify_bsd_flags(info, PAYLOAD_FLAGS, name)
+    if metadata.finder_info(fd) != FINDER_INFO:
+        raise TestError(f"{name!r} returned different FinderInfo bytes.")
+    if info.st_nlink != 2:
+        raise TestError(f"{name!r} has link count {info.st_nlink}, expected 2.")
+    return info
 
 
-def verify_symlink_metadata(directory, target, read_only):
+def verify_symlink_metadata(directory, target, read_only, metadata):
     """Exercise the mounted no-follow operations used by copy programs."""
+    created = (1_566_000_000, 321_654_987)
     modified = 1_666_000_000_123_456_000
     accessed = modified - 1_000_000_000
     before = os.stat(target, dir_fd=directory, follow_symlinks=False)
     for name, text in (("payload-link", target), ("dangling-link", "missing-target")):
         if not read_only:
             os.symlink(text, name, dir_fd=directory)
-            os.chmod(name, 0o751, dir_fd=directory, follow_symlinks=False)
-            os.utime(name, ns=(accessed, modified), dir_fd=directory, follow_symlinks=False)
-        link = os.stat(name, dir_fd=directory, follow_symlinks=False)
-        if (not stat.S_ISLNK(link.st_mode) or stat.S_IMODE(link.st_mode) != 0o751
-                or link.st_mtime_ns != modified
-                or (not read_only and link.st_atime_ns != accessed)
-                or os.readlink(name, dir_fd=directory) != text):
-            raise TestError(f"Incorrect metadata or contents on the link {name!r}.")
+        fd = os.open(name, os.O_RDONLY | O_SYMLINK, dir_fd=directory)
+        try:
+            if not stat.S_ISLNK(os.fstat(fd).st_mode):
+                raise TestError(f"Opening {name!r} with O_SYMLINK did not return a symbolic link.")
+            if not read_only:
+                os.chmod(name, 0o751, dir_fd=directory, follow_symlinks=False)
+                metadata.set_birth_time(fd, created)
+                os.utime(name, ns=(accessed, modified), dir_fd=directory, follow_symlinks=False)
+                metadata.set_flags(fd, stat.UF_NODUMP)
+            link = os.fstat(fd)
+            birth_time = metadata.birth_time(fd)
+            if birth_time != created:
+                raise TestError(f"The link {name!r} has creation time {birth_time}, expected {created}.")
+        finally:
+            os.close(fd)
+        if (stat.S_IMODE(link.st_mode) != 0o751 or link.st_mtime_ns != modified
+                or (not read_only and link.st_atime_ns != accessed)):
+            raise TestError(f"The link {name!r} returned different permissions or timestamps.")
+        verify_bsd_flags(link, stat.UF_NODUMP, name)
+        if os.readlink(name, dir_fd=directory) != text:
+            raise TestError(f"The link {name!r} returned a different target.")
     after = os.stat(target, dir_fd=directory, follow_symlinks=False)
     if (not os.path.samestat(before, after) or before.st_mode != after.st_mode
-            or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+            or before.st_flags != after.st_flags or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_ctime_ns != after.st_ctime_ns):
         raise TestError("A symbolic link operation modified the target file.")
+
+
+def verify_hardlinked_payload(directory, payload, metadata):
+    stats = []
+    for name in (PAYLOAD_NAME, PAYLOAD_HARDLINK):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            stats.append(verify_payload_metadata(fd, name, metadata))
+            if stream.read(len(payload) + 1) != payload:
+                raise TestError(f"{name!r} returned different payload bytes.")
+    if not os.path.samestat(*stats):
+        raise TestError("The payload and its hard link refer to different files.")
 
 
 def verify_unicode_file(directory, names, original, payload):
@@ -286,6 +421,7 @@ class Fixture:
         self.host = host
         self.helper = helper
         self.mounts = mounts
+        self.metadata = DarwinMetadata()
         self.service = None
         self.safe_to_remove = True
 
@@ -350,22 +486,13 @@ class Fixture:
         fd = os.open(mount.target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             self.mounts.check_descriptor(fd, mount, self.pool)
-            name = "signed-mount-payload.bin"
-            create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             if not read_only:
-                with os.fdopen(os.open(name, create_flags, 0o600, dir_fd=fd), "wb") as stream:
-                    stream.write(payload)
-                    stream.flush()
-                    os.fchmod(stream.fileno(), PAYLOAD_MODE)
-                    os.utime(stream.fileno(), ns=(PAYLOAD_MTIME_NS, PAYLOAD_MTIME_NS))
-                    os.fsync(stream.fileno())
+                prepare_payload(fd, payload, self.metadata)
                 verify_unicode_names(fd, payload)
-            verify_symlink_metadata(fd, name, read_only)
-            with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
-                verify_payload_metadata(stream.fileno())
-                if stream.read(len(payload) + 1) != payload:
-                    raise TestError("The mounted pool returned different payload bytes.")
+            verify_symlink_metadata(fd, PAYLOAD_NAME, read_only, self.metadata)
+            verify_hardlinked_payload(fd, payload, self.metadata)
             if read_only:
+                create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 try:
                     probe = os.open("signed-mount-readonly-probe.bin", create_flags, 0o600, dir_fd=fd)
                 except OSError as error:
@@ -416,7 +543,7 @@ def main():
                 print(f"Helper PID {fixture.service.pid} remains running. Unmount the test volume "
                       "before stopping it or removing the fixture.", file=sys.stderr)
         return 1
-    print("Signed FSKit mount, payload write, Unicode names and read-only reimport passed.")
+    print("Signed FSKit mount, payload and link metadata, Unicode names and read-only reimport passed.")
     return 0
 
 

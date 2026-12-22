@@ -259,13 +259,15 @@ test_metadata_replies(void)
 {
 	zfs_fskit_metadata_t change = {
 	    .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_MTIME |
-	    ZFS_FSKIT_META_ATIME, .mode = 0644,
+	    ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS,
+	    .mode = 0644, .flags = UF_HIDDEN, .btime = { 79, 987654321 },
 	    .mtime = { 101, 321 }, .atime = { 99, 123 } };
-	for (int trial = 0; trial < 6; trial++) {
+	for (int trial = 0; trial < 9; trial++) {
 		struct fixture f = fixture_open();
 		zfs_item_attrs_t result = {0};
 		fsr_reply_t p = { .version = FSR_VERSION, .attr = {
 		    .obj_id = 42, .mode = S_IFREG | change.mode,
+		    .btime = change.btime, .flags = change.flags,
 		    .mtime = change.mtime, .atime = change.atime } };
 		switch (trial) {
 		case 1: p.error = EIO; break;
@@ -273,6 +275,9 @@ test_metadata_replies(void)
 		case 3: p.attr.mode |= S_ISUID; break;
 		case 4: p.attr.mtime.tv_nsec++; break;
 		case 5: p.attr.atime.tv_nsec++; break;
+		case 6: p.attr.btime.tv_sec++; break;
+		case 7: p.attr.btime.tv_nsec++; break;
+		case 8: p.attr.flags ^= UF_NODUMP; break;
 		}
 		CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
 		int err = zfs_fskit_remote_set_metadata(f.remote, 42,
@@ -285,7 +290,67 @@ test_metadata_replies(void)
 			CHECK(receive_request(f.peer, FSR_SET_METADATA, 0,
 			    sizeof (change)).obj == 42);
 			CHECK(fsr_recv(f.peer, &received, sizeof (received)) == 0);
-			CHECK(!memcmp(&change, &received, sizeof (change)));
+			CHECK(received.fields == change.fields && received.mode == change.mode &&
+			    received.flags == change.flags &&
+			    received.atime.tv_sec == change.atime.tv_sec &&
+			    received.atime.tv_nsec == change.atime.tv_nsec &&
+			    received.mtime.tv_sec == change.mtime.tv_sec &&
+			    received.mtime.tv_nsec == change.mtime.tv_nsec &&
+			    received.btime.tv_sec == change.btime.tv_sec &&
+			    received.btime.tv_nsec == change.btime.tv_nsec);
+		}
+		zfs_fskit_remote_close(f.remote);
+		CHECK(close(f.peer) == 0);
+	}
+}
+
+static void
+test_creation_replies(bool symlink)
+{
+	zfs_fskit_metadata_t initial;
+	memset(&initial, 0x7f, sizeof (initial));
+	initial.fields = ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS;
+	initial.btime = (struct timespec){ 99, 123 };
+	initial.flags = UF_HIDDEN;
+	const char target[] = "../data";
+	for (int trial = 0; trial < 5; trial++) {
+		struct fixture f = fixture_open();
+		zfs_item_attrs_t result = {0};
+		uint64_t object = 0;
+		fsr_reply_t p = { .version = FSR_VERSION, .value = { 42 },
+		    .attr = { .obj_id = 42, .parent_id = 21,
+		    .mode = symlink ? S_IFLNK | 0777 : S_IFREG | 0644,
+		    .btime = initial.btime, .flags = initial.flags } };
+		switch (trial) {
+		case 1: p.attr.btime.tv_nsec++; break;
+		case 2: p.attr.flags = 0; break;
+		case 3: p.attr.parent_id++; break;
+		case 4: p.attr.obj_id++; break;
+		}
+		CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
+		int err = symlink ?
+		    zfs_fskit_remote_symlink_attrs(f.remote, 21, "link",
+		    target, getuid(), getgid(), &initial, &object, &result) :
+		    zfs_fskit_remote_create_attrs(f.remote, 21, "file",
+		    S_IFREG | 0644, getuid(), getgid(), &initial, &object, &result);
+		CHECK(err == (trial ? EPROTO : 0));
+		CHECK(object == (trial ? 0 : 42) && result.obj_id == object);
+		CHECK(zfs_fskit_remote_failed(f.remote) == (trial != 0));
+		if (!trial) {
+			zfs_fskit_metadata_t received;
+			CHECK(receive_request(f.peer, symlink ? FSR_SYMLINK : FSR_CREATE,
+			    0, sizeof (initial) + (symlink ? sizeof (target) : 0)).obj == 21);
+			CHECK(fsr_recv(f.peer, &received, sizeof (received)) == 0);
+			CHECK(received.fields == initial.fields && received.mode == 0 &&
+			    received.flags == initial.flags && received.btime.tv_sec == 99 &&
+			    received.btime.tv_nsec == 123 && !received.atime.tv_sec &&
+			    !received.atime.tv_nsec && !received.mtime.tv_sec &&
+			    !received.mtime.tv_nsec);
+			if (symlink) {
+				char text[sizeof (target)];
+				CHECK(fsr_recv(f.peer, text, sizeof (text)) == 0);
+				CHECK(!memcmp(text, target, sizeof (text)));
+			}
 		}
 		zfs_fskit_remote_close(f.remote);
 		CHECK(close(f.peer) == 0);
@@ -397,6 +462,8 @@ main(void)
 	test_name_replies();
 	test_handle_replies();
 	test_metadata_replies();
+	test_creation_replies(false);
+	test_creation_replies(true);
 	alarm(0);
 	return (EXIT_SUCCESS);
 }
