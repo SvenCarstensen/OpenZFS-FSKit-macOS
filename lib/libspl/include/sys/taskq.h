@@ -58,7 +58,13 @@ typedef struct taskq {
 	char		tq_name[TASKQ_NAMELEN + 1];
 	kmutex_t	tq_lock;
 	krwlock_t	tq_threadlock;
+#ifdef __APPLE__
+	struct dispatch_semaphore_s *tq_dispatch_sem;
+	int		tq_dispatch_waiters;
+	int		tq_dispatch_pending;
+#else
 	kcondvar_t	tq_dispatch_cv;
+#endif
 	kcondvar_t	tq_wait_cv;
 	kthread_t	**tq_threadlist;
 	int		tq_flags;

@@ -18,6 +18,20 @@ now tracks authorized IDs in a per-connection AVL tree. The test verifies lookup
 reclaim, replacement, cleanup of unlinked items and rejection of stale handles
 after reconnecting. It runs without a Finder mount.
 
+## Task queue wakeups
+
+The regular suite runs `./fskit-taskq-test`. It checks idle wakeups,
+concurrent producers, ordinary and preallocated jobs, and a shutdown with
+queued work. Each job must run exactly once.
+
+For a longer check, run `./fskit-taskq-test --stress`. It submits 16,778,240
+jobs one at a time and waits for the workers to go idle between jobs. A
+separate semaphore reports completion so that the test exercises the worker
+wake path independently of the queue's completion condition. The last four
+jobs must all start before any of them can finish. This test exercises the
+user-space queue without a mounted volume. It cannot verify pool contents
+or reproduce every scheduling decision made during a Finder copy.
+
 ## Copy performance
 
 Run the following from the build directory after building the unprivileged

@@ -52,6 +52,7 @@ if [ "$mode" != handles ]; then
         -o "$work/rpc-errors"
     "$work/rpc-errors"
     ./fskit-rpc-write-stream-test
+    ./fskit-taskq-test
     if [ "$mode" != copy ]; then
         ./fskit-activator-test "$work"
         python3 "$suite/test_ssds.py"

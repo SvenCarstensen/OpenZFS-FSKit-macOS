@@ -15,7 +15,7 @@ if BUILD_FSKIT
 noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test \
-	fskit-rpc-write-stream-test
+	fskit-rpc-write-stream-test fskit-taskq-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h \
 	%D%/DirectoryRemainder.h
@@ -85,6 +85,9 @@ fskit_rpc_write_stream_test_CFLAGS = $(zfs_fskit_pool_CFLAGS)
 fskit_rpc_write_stream_test_OBJCFLAGS = -fobjc-arc
 fskit_rpc_write_stream_test_LDADD = $(ZFSFSKit_LDADD)
 fskit_rpc_write_stream_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
+
+fskit_taskq_test_SOURCES = tests/fskit/test_taskq.c
+fskit_taskq_test_LDADD = libspl.la
 
 fskit_pool_test_SOURCES = $(fskit_pool) tests/fskit/test_pool.c
 fskit_pool_test_CPPFLAGS = $(fskit_flags)

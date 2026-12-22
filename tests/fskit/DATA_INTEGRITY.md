@@ -21,6 +21,21 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Changes in build 2430
+
+During a long read workload in build 2429 the service aborted on a failed
+`pthread_cond_wait` in the idle task queue worker. The crash report identifies
+the wait site but does not contain the return code. Build 2430 uses a Dispatch
+semaphore for this wait on macOS. The queue lock protects both the number of
+sleepers and the number of notifications still in flight. Shutdown wakes
+the remaining sleepers and keeps the semaphore alive until all workers have
+left the queue. Both ordinary and preallocated tasks use the same wake path.
+
+A service exit can interrupt enumeration as well as file reads. Treat any
+comparison across a disconnect as incomplete. Verify the pool identity and
+health before reconnecting, enumerate the destination again, and retry every
+failed or unstable read. A successful reconnect alone cannot verify a copy.
+
 ## Changes in build 2429
 
 When a file is replaced, FSKit can still have attribute requests in flight

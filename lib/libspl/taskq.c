@@ -36,6 +36,9 @@
 #include <sys/taskq.h>
 #include <sys/kmem.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 static pthread_key_t taskq_tsd;
 static pthread_once_t taskq_tsd_once = PTHREAD_ONCE_INIT;
@@ -56,6 +59,31 @@ taskq_t
 }
 
 #define	TASKQ_ACTIVE	0x00010000
+
+static void
+taskq_wake(taskq_t *tq, boolean_t all)
+{
+	ASSERT(MUTEX_HELD(&tq->tq_lock));
+#ifdef __APPLE__
+	/*
+	 * Use a semaphore for dispatch notifications to avoid frequent waits
+	 * on a shared pthread condition on Darwin. Each notification remains
+	 * reserved until a worker reacquires tq_lock after waking.
+	 */
+	int count = tq->tq_dispatch_waiters - tq->tq_dispatch_pending;
+	ASSERT3S(count, >=, 0);
+	if (!all)
+		count = MIN(count, 1);
+	tq->tq_dispatch_pending += count;
+	for (int i = 0; i < count; i++)
+		(void) dispatch_semaphore_signal(tq->tq_dispatch_sem);
+#else
+	if (all)
+		cv_broadcast(&tq->tq_dispatch_cv);
+	else
+		cv_signal(&tq->tq_dispatch_cv);
+#endif
+}
 
 static taskq_ent_t *
 task_alloc(taskq_t *tq, int tqflags)
@@ -142,7 +170,7 @@ taskq_dispatch(taskq_t *tq, task_func_t func, void *arg, uint_t tqflags)
 	t->tqent_func = func;
 	t->tqent_arg = arg;
 	t->tqent_flags = 0;
-	cv_signal(&tq->tq_dispatch_cv);
+	taskq_wake(tq, B_FALSE);
 	mutex_exit(&tq->tq_lock);
 	return (1);
 }
@@ -198,7 +226,7 @@ taskq_dispatch_ent(taskq_t *tq, task_func_t func, void *arg, uint_t flags,
 	t->tqent_prev->tqent_next = t;
 	t->tqent_func = func;
 	t->tqent_arg = arg;
-	cv_signal(&tq->tq_dispatch_cv);
+	taskq_wake(tq, B_FALSE);
 	mutex_exit(&tq->tq_lock);
 }
 
@@ -246,7 +274,19 @@ taskq_thread(void *arg)
 		if ((t = tq->tq_task.tqent_next) == &tq->tq_task) {
 			if (--tq->tq_active == 0)
 				cv_broadcast(&tq->tq_wait_cv);
+#ifdef __APPLE__
+			/* Register before unlocking to catch early signals. */
+			tq->tq_dispatch_waiters++;
+			mutex_exit(&tq->tq_lock);
+			VERIFY0(dispatch_semaphore_wait(tq->tq_dispatch_sem,
+			    DISPATCH_TIME_FOREVER));
+			mutex_enter(&tq->tq_lock);
+			ASSERT3S(tq->tq_dispatch_pending, >, 0);
+			tq->tq_dispatch_pending--;
+			tq->tq_dispatch_waiters--;
+#else
 			cv_wait(&tq->tq_dispatch_cv, &tq->tq_lock);
+#endif
 			tq->tq_active++;
 			continue;
 		}
@@ -294,7 +334,12 @@ taskq_create(const char *name, int nthreads, pri_t pri,
 
 	rw_init(&tq->tq_threadlock, NULL, RW_DEFAULT, NULL);
 	mutex_init(&tq->tq_lock, NULL, MUTEX_DEFAULT, NULL);
+#ifdef __APPLE__
+	tq->tq_dispatch_sem = dispatch_semaphore_create(0);
+	VERIFY3P(tq->tq_dispatch_sem, !=, NULL);
+#else
 	cv_init(&tq->tq_dispatch_cv, NULL, CV_DEFAULT, NULL);
+#endif
 	cv_init(&tq->tq_wait_cv, NULL, CV_DEFAULT, NULL);
 	cv_init(&tq->tq_maxalloc_cv, NULL, CV_DEFAULT, NULL);
 	(void) strlcpy(tq->tq_name, name, sizeof (tq->tq_name));
@@ -332,7 +377,7 @@ taskq_destroy(taskq_t *tq)
 	mutex_enter(&tq->tq_lock);
 
 	tq->tq_flags &= ~TASKQ_ACTIVE;
-	cv_broadcast(&tq->tq_dispatch_cv);
+	taskq_wake(tq, B_TRUE);
 
 	while (tq->tq_nthreads != 0)
 		cv_wait(&tq->tq_wait_cv, &tq->tq_lock);
@@ -351,7 +396,13 @@ taskq_destroy(taskq_t *tq)
 
 	rw_destroy(&tq->tq_threadlock);
 	mutex_destroy(&tq->tq_lock);
+#ifdef __APPLE__
+	ASSERT0(tq->tq_dispatch_waiters);
+	ASSERT0(tq->tq_dispatch_pending);
+	dispatch_release(tq->tq_dispatch_sem);
+#else
 	cv_destroy(&tq->tq_dispatch_cv);
+#endif
 	cv_destroy(&tq->tq_wait_cv);
 	cv_destroy(&tq->tq_maxalloc_cv);
 

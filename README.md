@@ -284,6 +284,13 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
+Build 2430 changes how macOS wakes workers during sustained I/O. A pool
+service stopped during a large file verification while a worker waited
+for its next task. Each user-space task queue now uses a Dispatch
+semaphore to wake idle workers. The service drains queued work and
+waits for all workers to exit before releasing the semaphore. Keep the
+original data until a fresh comparison confirms the copy.
+
 Build 2429 protects attribute requests that are already waiting when FSKit
 reclaims a file. For example, when a copy replaces an existing destination,
 these requests receive the original item's final metadata. New requests
