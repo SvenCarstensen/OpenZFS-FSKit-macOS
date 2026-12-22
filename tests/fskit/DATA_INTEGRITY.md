@@ -21,6 +21,24 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Changes in build 2431
+
+Build with the macOS 27 SDK and a deployment target of 27.0 or later.
+A rename to a previously unoccupied name produced one local attribute
+error in build 2430, including for directories and symbolic links. Direct
+creation and replacement of a different item did not reproduce it.
+The handler returns a single rename result with no overwritten attributes
+for an absent destination or a same-inode no-op. The source and directory
+objects remain protected by the volume monitor through result construction.
+Reads and writes hold the original I/O lease through the metadata read.
+
+A successful mutation is never repeated to obtain its attributes. If
+the subsequent metadata read fails, only the confirmed file ID is marked
+valid and the extension logs the failure. Size, mode and timestamps remain
+unknown until refreshed. Explicit attribute reads still surface errors.
+An error during the original mutation, including a lost reply, still
+requires checking the actual state before any retry.
+
 ## Changes in build 2430
 
 During a long read workload in build 2429 the service aborted on a failed

@@ -2,6 +2,7 @@
 /* Dispatch real Objective-C volume callbacks over the local transport.
  * There is no system mount or extension registration in this test. */
 #import "ZFSVolume.h"
+#include <unistd.h>
 
 @interface ZFSFileSystem : FSUnaryFileSystem <FSUnaryFileSystemOperations>
 @end
@@ -131,7 +132,7 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 	    replyHandler:^(FSItem *f, FSFileName *n, NSError *e) {
 		CHECK(!e && f && [n.data isEqual:file.data]); item = f; called++;
 	}];
-	[volume writeContents:payload toFile:item atOffset:0
+	[volume writeBytes:payload toFile:item atOffset:0
 	    replyHandler:^(size_t n, NSError *e) {
 		CHECK(!e && n == payload.length); called++;
 	}];
@@ -140,7 +141,7 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 		CHECK(!e && f == item && [n.data isEqual:file.data]); item = f; called++;
 	}];
 	NSMutableData *read = [NSMutableData dataWithLength:payload.length];
-	[volume readFromFile:item offset:0 length:read.length intoBuffer:(id)read
+	[volume readBytesFromFile:item offset:0 length:read.length intoBuffer:(id)read
 	    replyHandler:^(size_t n, NSError *e) {
 		CHECK(!e && n == payload.length && [read isEqual:payload]); called++;
 	}];
@@ -152,6 +153,32 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 	printf("Finder Unicode path and %zu payload bytes verified\n",
 	    (size_t)payload.length);
 }
+
+#if ZFS_FSKIT_HANDLERS
+/* FSKit creates FSContext. Supply its public caller identity properties. */
+@interface TestContext : NSObject
+@end
+@implementation TestContext
+- (NSInteger)realUserID { return (getuid()); }
+- (NSInteger)effectiveUserID { return (geteuid()); }
+- (NSInteger)realGroupID { return (getgid()); }
+- (NSInteger)effectiveGroupID { return (getegid()); }
+@end
+
+static void
+rename_with_context(ZFSVolume *volume, FSItem *root, FSItem *item,
+    FSFileName *source, FSFileName *destination, FSItem *over)
+{
+	__block BOOL called = NO;
+	[volume renameItem:item inDirectory:root named:source toNewName:destination
+	    inDirectory:root overItem:over context:(FSContext *)[TestContext new]
+	    replyHandler:^(FSRenameItemResult *result, NSError *error) {
+		CHECK(!called && !error && result);
+		called = YES;
+	}];
+	CHECK(called);
+}
+#endif
 
 static void
 test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *payload)
@@ -183,7 +210,7 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	NSData *(^read)(FSItem *, NSUInteger) = ^NSData *(FSItem *item, NSUInteger size) {
 		NSMutableData *buffer = [NSMutableData dataWithLength:size + 1];
 		__block BOOL called = NO;
-		[volume readFromFile:item offset:0 length:buffer.length
+		[volume readBytesFromFile:item offset:0 length:buffer.length
 		    intoBuffer:(FSMutableFileDataBuffer *)buffer
 		    replyHandler:^(size_t actual, NSError *error) {
 			CHECK(!error && actual == size);
@@ -198,7 +225,7 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	FSFileName *temporaryName = [FSFileName nameWithCString:"copy-temporary"];
 	FSItem *oldDestination = create(destinationName);
 	NSData *oldPayload = [@"previous destination" dataUsingEncoding:NSUTF8StringEncoding];
-	[volume writeContents:oldPayload toFile:oldDestination atOffset:0
+	[volume writeBytes:oldPayload toFile:oldDestination atOffset:0
 	    replyHandler:^(size_t actual, NSError *error) {
 		CHECK(!error && actual == oldPayload.length);
 	}];
@@ -214,7 +241,7 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	NSData *copied = read(source, payload.length);
 	CHECK([copied isEqualToData:payload]);
 	FSItem *temporary = create(temporaryName);
-	[volume writeContents:copied toFile:temporary atOffset:0
+	[volume writeBytes:copied toFile:temporary atOffset:0
 	    replyHandler:^(size_t actual, NSError *error) {
 		CHECK(!error && actual == copied.length);
 	}];
@@ -226,11 +253,16 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 		CHECK(!error && attrs);
 	}];
 	CHECK(set.consumedAttributes == (FSItemAttributeMode | FSItemAttributeModifyTime));
+#if ZFS_FSKIT_HANDLERS
+	rename_with_context(volume, root, temporary, temporaryName, destinationName,
+	    oldDestination);
+#else
 	[volume renameItem:temporary inDirectory:root named:temporaryName
 	    toNewName:destinationName inDirectory:root overItem:oldDestination
 	    replyHandler:^(FSFileName *used, NSError *error) {
 		CHECK(!error && [used.data isEqual:destinationName.data]);
 	}];
+#endif
 	[volume lookupItemNamed:temporaryName inDirectory:root
 	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
 		CHECK(!item && !used && error.code == ENOENT);
@@ -254,6 +286,103 @@ test_copy_rename_over(ZFSVolume *volume, FSItem *root, FSItem *source, NSData *p
 	[volume removeItem:temporary named:destinationName fromDirectory:root
 	    replyHandler:^(NSError *error) { CHECK(!error); }];
 }
+
+#if ZFS_FSKIT_HANDLERS
+static void
+test_copy_rename_absent(ZFSVolume *volume, FSItem *root)
+{
+	FSItem *(^lookup)(FSFileName *, int) = ^FSItem *(FSFileName *name, int expectedError) {
+		__block BOOL called = NO;
+		__block FSItem *found = nil;
+		[volume lookupItemNamed:name inDirectory:root
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			CHECK(!called);
+			if (expectedError == 0)
+				CHECK(!error && item && [used.data isEqual:name.data]);
+			else
+				CHECK(error.code == expectedError && !item && !used);
+			found = item;
+			called = YES;
+		}];
+		CHECK(called);
+		return (found);
+	};
+	const unsigned count = 50;
+	for (unsigned i = 0; i < count; i++) {
+		FSFileName *temporaryName = [FSFileName nameWithString:
+		    [NSString stringWithFormat:@".handler-copy-%u.tmp", i]];
+		FSFileName *destination = [FSFileName nameWithString:
+		    [NSString stringWithFormat:@"handler-copy-%u", i]];
+		FSFileName *target = i == 0 ? [FSFileName nameWithCString:"missing-target"] : nil;
+		FSFileName *alias = i == 1 ? [FSFileName nameWithCString:"handler-hard-link"] : nil;
+		NSData *payload = [[NSString stringWithFormat:@"copied data %u", i]
+		    dataUsingEncoding:NSUTF8StringEncoding];
+		lookup(destination, ENOENT);
+		__block FSItem *temporary = nil;
+		void (^created)(FSItem *, FSFileName *, NSError *) =
+		    ^(FSItem *item, FSFileName *used, NSError *error) {
+			CHECK(!temporary && !error && item && [used.data isEqual:temporaryName.data]);
+			temporary = item;
+		};
+		FSItemSetAttributesRequest *set = [FSItemSetAttributesRequest new];
+		if (target) {
+			[volume createSymbolicLinkNamed:temporaryName inDirectory:root attributes:set
+			    linkContents:target replyHandler:created];
+		} else {
+			[volume createItemNamed:temporaryName type:FSItemTypeFile inDirectory:root
+			    attributes:set replyHandler:created];
+			CHECK(temporary);
+			[volume writeBytes:payload toFile:temporary atOffset:0
+			    replyHandler:^(size_t actual, NSError *error) {
+				CHECK(!error && actual == payload.length);
+			}];
+		}
+		CHECK(temporary);
+		if (alias) {
+			[volume createLinkToItem:temporary named:alias inDirectory:root
+			    replyHandler:^(FSFileName *used, NSError *error) {
+				CHECK(!error && [used.data isEqual:alias.data]);
+			}];
+		}
+
+		rename_with_context(volume, root, temporary, temporaryName, destination, nil);
+		lookup(temporaryName, ENOENT);
+		FSItem *published = lookup(destination, 0);
+		CHECK(published == temporary);
+		if (target) {
+			[volume readSymbolicLink:published replyHandler:^(FSFileName *contents, NSError *error) {
+				CHECK(!error && [contents.data isEqual:target.data]);
+			}];
+		} else {
+			NSMutableData *read = [NSMutableData dataWithLength:payload.length + 1];
+			[volume readBytesFromFile:published offset:0 length:read.length
+			    intoBuffer:(FSMutableFileDataBuffer *)read
+			    replyHandler:^(size_t actual, NSError *error) {
+				CHECK(!error && actual == payload.length);
+				read.length = actual;
+			}];
+			CHECK([read isEqualToData:payload]);
+		}
+		if (alias) {
+			FSItem *linked = lookup(alias, 0);
+			CHECK(linked == published);
+			rename_with_context(volume, root, linked, alias, destination, published);
+			CHECK(lookup(alias, 0) == linked && lookup(destination, 0) == linked);
+			FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+			get.wantedAttributes = FSItemAttributeLinkCount;
+			[volume getAttributes:get ofItem:published
+			    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+				CHECK(!error && attrs.linkCount == 2);
+			}];
+			[volume removeItem:published named:alias fromDirectory:root
+			    replyHandler:^(NSError *error) { CHECK(!error); }];
+		}
+		[volume removeItem:published named:destination fromDirectory:root
+		    replyHandler:^(NSError *error) { CHECK(!error); }];
+	}
+	printf("FSKit rename handler published %u entries at previously absent names\n", count);
+}
+#endif
 
 static void
 test_mount(BOOL readOnly)
@@ -308,19 +437,22 @@ test_mount(BOOL readOnly)
 		test_finder_names(volume, root, stl);
 		test_metadata(volume, file);
 		NSData *payload = [@"native volume" dataUsingEncoding:NSUTF8StringEncoding];
-		[volume writeContents:payload toFile:file atOffset:0
+		[volume writeBytes:payload toFile:file atOffset:0
 		    replyHandler:^(size_t n, NSError *e) {
 			CHECK(!e && n == payload.length);
 			called++;
 		}];
 		test_file_attributes(volume, file, payload.length);
 		NSMutableData *buf = [NSMutableData dataWithLength:payload.length];
-		[volume readFromFile:file offset:0 length:buf.length intoBuffer:(id)buf
+		[volume readBytesFromFile:file offset:0 length:buf.length intoBuffer:(id)buf
 		    replyHandler:^(size_t n, NSError *e) {
 			CHECK(!e && n == payload.length && [payload isEqualToData:buf]);
 			called++;
 		}];
 		test_copy_rename_over(volume, root, file, payload);
+#if ZFS_FSKIT_HANDLERS
+		test_copy_rename_absent(volume, root);
+#endif
 		[volume removeItem:file named:name fromDirectory:root
 		    replyHandler:^(NSError *e) {
 			CHECK(!e);

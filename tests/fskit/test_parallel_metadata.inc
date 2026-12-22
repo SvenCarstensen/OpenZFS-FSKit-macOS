@@ -105,7 +105,7 @@ test_object_metadata_cache(ZFSVolume *volume, zfs_fskit_remote_t *remote,
 	remote->truncate_error = EIO;
 	void (^mutations[])(void) = {
 		^{
-			[volume writeContents:payload toFile:child atOffset:31
+			[volume writeBytes:payload toFile:child atOffset:31
 			    replyHandler:^(size_t actual, NSError *error) {
 				assert(actual == 1);
 				expect_error(error, ENOSPC);
@@ -213,7 +213,7 @@ test_parallel_metadata(FSTaskOptions *options)
 	};
 	remote->parallel_writes = &writes;
 	dispatch_group_async(requests, queue, ^{
-		[volume writeContents:payload toFile:child atOffset:0
+		[volume writeBytes:payload toFile:child atOffset:0
 		    replyHandler:^(size_t actual, NSError *error) {
 			assert(actual == 2);
 			expect_error(error, ENOSPC);

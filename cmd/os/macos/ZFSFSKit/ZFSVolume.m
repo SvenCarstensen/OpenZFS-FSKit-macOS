@@ -132,6 +132,9 @@ struct lookup_attributes {
 	dispatch_group_t _activeIO;
 	NSObject *_attributeGate;
 	atomic_uint_fast64_t _localStale, _remoteStale, _queuedAttributes;
+#if ZFS_FSKIT_HANDLERS
+	atomic_uint_fast64_t _lastSpaceUpdate;
+#endif
 	NSObject *_ioLocks[64];
 	ZFSDirectoryRemainder _directoryRemainder;
 	uint64_t _root;
@@ -573,6 +576,23 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		    event, (unsigned long long)n);
 }
 
+/* Consume an issue-time snapshot once, under the volume monitor. */
+- (BOOL)takeCachedAttributes:(uint64_t)object into:(zfs_item_attrs_t *)raw
+{
+	[self invalidateMetadataIfRemoteFailed];
+	NSNumber *key = @(object);
+	NSData *cached = _lookupAttributes[key];
+	if (cached == nil)
+		return (NO);
+	struct lookup_attributes snapshot;
+	[cached getBytes:&snapshot length:sizeof (snapshot)];
+	[_lookupAttributes removeObjectForKey:key];
+	if (NSProcessInfo.processInfo.systemUptime >= snapshot.expires)
+		return (NO);
+	*raw = snapshot.attrs;
+	return (YES);
+}
+
 - (void)getAttributes:(FSItemGetAttributesRequest *)request
                ofItem:(FSItem *)item
          replyHandler:(void (^)(FSItemAttributes *, NSError *))reply
@@ -617,17 +637,9 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		} else if (zitem != nil) {
 			object = zitem.object;
 			parent = zitem.parent;
-			NSNumber *key = @(object);
-			[self invalidateMetadataIfRemoteFailed];
-			NSData *cached = _lookupAttributes[key];
-			if (cached != nil) {
-				struct lookup_attributes snapshot;
-				[cached getBytes:&snapshot length:sizeof (snapshot)];
-				[_lookupAttributes removeObjectForKey:key];
-				if (NSProcessInfo.processInfo.systemUptime < snapshot.expires) {
-					attrs = [self attributesFor:&snapshot.attrs parent:parent];
-					rc = 0;
-				}
+			if ([self takeCachedAttributes:object into:&raw]) {
+				attrs = [self attributesFor:&raw parent:parent];
+				rc = 0;
 			}
 			if (rc != 0) {
 				dispatch_group_enter(_activeIO);
@@ -829,14 +841,42 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	}
 }
 
-/* Keep multi-frame operations on the same item together without holding
- * the volume monitor during a blocking transfer. The fixed stripes avoid
- * an additional lock allocation for every item in a large Finder copy. */
+/* A second, advisory metadata request cannot undo a confirmed write or
+ * namespace change. On failure report only the ID from the pinned item.
+ * Leave size, times and other unknown fields invalid, never cached or zero.
+ * Errors from the original operation and explicit GETATTR still propagate. */
+- (FSItemAttributes *)confirmedIdentity:(uint64_t)object error:(int)rc
+{
+	os_log_error(OS_LOG_DEFAULT, "FSKit post-commit attributes unavailable "
+	    "errno=%{public}d", rc);
+	FSItemAttributes *attrs = [FSItemAttributes new];
+	attrs.fileID = [self fileID:object];
+	return (attrs);
+}
+
+#if ZFS_FSKIT_HANDLERS
+/* nil asks FSKit to fetch volumeStatistics, which drains active I/O.
+ * Coalesce these requests without publishing estimated free space. */
+- (FSFreeSpace *)spaceUpdate
+{
+	uint_fast64_t second = (uint_fast64_t)NSProcessInfo.processInfo.systemUptime;
+	uint_fast64_t previous = atomic_load_explicit(&_lastSpaceUpdate, memory_order_relaxed);
+	if (previous < second && atomic_compare_exchange_strong_explicit(
+	    &_lastSpaceUpdate, &previous, second, memory_order_relaxed, memory_order_relaxed))
+		return (nil);
+	return (FSFreeSpace.noUpdate);
+}
+#endif
+
+/* A handler result must describe the same item as the transfer. Collect
+ * its attributes inside the I/O lease and the same per-item stripe, even
+ * for zero-length transfers. Never reacquire the volume monitor here. */
 - (int)transferItem:(FSItem *)item writing:(BOOL)write
              offset:(off_t)offset length:(size_t)length
+         attributes:(FSItemAttributes **)attributes
           operation:(int (^)(uint64_t object))operation
 {
-	uint64_t object;
+	uint64_t object, parent;
 	@synchronized (self) {
 		int rc = write ? [self mutationError] : 0;
 		ZFSItem *live = [self liveItem:item];
@@ -848,50 +888,121 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			return (EINVAL);
 		if (length > (uint64_t)INT64_MAX - offset)
 			return (write ? EFBIG : EINVAL);
-		if (length == 0)
+		if (length == 0 && attributes == NULL)
 			return (0);
 		object = live.object;
-		if (write)
+		parent = live.parent;
+		if (write && length != 0)
 			[self invalidateAttributesForObject:object];
 		dispatch_group_enter(_activeIO);
 	}
 	@try {
 		@synchronized (_ioLocks[object % 64]) {
-			return (operation(object));
+			int rc = length == 0 ? 0 : operation(object);
+			if (rc == 0 && attributes != NULL) {
+				zfs_item_attrs_t raw = {0};
+				rc = [self statObject:object into:&raw];
+				if (!rc && raw.obj_id != object)
+					rc = EIO;
+				if (!rc) {
+					*attributes = [self attributesFor:&raw parent:parent];
+				} else if (write && length != 0) {
+					*attributes = [self confirmedIdentity:object error:rc];
+					rc = 0;
+				}
+			}
+			return (rc);
 		}
 	} @finally {
 		dispatch_group_leave(_activeIO);
 	}
 }
 
+- (int)readItem:(FSItem *)item offset:(off_t)offset length:(size_t)length
+     intoBuffer:(FSMutableFileDataBuffer *)buffer actual:(size_t *)actual
+     attributes:(FSItemAttributes **)attributes
+{
+	size_t count = MIN(length, buffer.length);
+	return ([self transferItem:item writing:NO offset:offset length:count
+	    attributes:attributes operation:^int(uint64_t obj) {
+		void *dst = buffer.mutableBytes;
+		return (self->_remote != NULL ? zfs_fskit_remote_read(self->_remote,
+		    obj, offset, count, dst, actual) : zfs_fskit_read(
+		    self->_poolName.UTF8String, obj, offset, count, dst, actual));
+	}]);
+}
+
+- (int)writeData:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
+          actual:(size_t *)actual attributes:(FSItemAttributes **)attributes
+{
+	return ([self transferItem:item writing:YES offset:offset length:contents.length
+	    attributes:attributes operation:^int(uint64_t obj) {
+		return (zfs_fskit_remote_write(self->_remote, obj, offset,
+		    contents.length, contents.bytes, actual));
+	}]);
+}
+
+#if !ZFS_FSKIT_HANDLERS || defined(ZFS_FSKIT_NO_EXTENSION_MAIN)
+- (void)readBytesFromFile:(FSItem *)item offset:(off_t)offset length:(size_t)length
+               intoBuffer:(FSMutableFileDataBuffer *)buffer
+             replyHandler:(void (^)(size_t, NSError *))reply
+{
+	size_t actual = 0;
+	int rc = [self readItem:item offset:offset length:length intoBuffer:buffer
+	    actual:&actual attributes:NULL];
+	reply(actual, posix_error(rc));
+}
+
+- (void)writeBytes:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
+      replyHandler:(void (^)(size_t, NSError *))reply
+{
+	size_t actual = 0;
+	int rc = [self writeData:contents toFile:item atOffset:offset
+	    actual:&actual attributes:NULL];
+	reply(actual, posix_error(rc));
+}
+#endif
+
+#if !ZFS_FSKIT_HANDLERS
 - (void)readFromFile:(FSItem *)item offset:(off_t)offset length:(size_t)length
           intoBuffer:(FSMutableFileDataBuffer *)buffer
         replyHandler:(void (^)(size_t, NSError *))reply
 {
-	__block size_t actual = 0;
-	size_t count = MIN(length, buffer.length);
-	int rc = [self transferItem:item writing:NO offset:offset length:count
-	    operation:^int(uint64_t obj) {
-		void *dst = buffer.mutableBytes;
-		return (self->_remote != NULL ? zfs_fskit_remote_read(self->_remote,
-		    obj, offset, count, dst, &actual) : zfs_fskit_read(
-		    self->_poolName.UTF8String, obj, offset, count, dst, &actual));
-	}];
-	reply(actual, posix_error(rc));
+	[self readBytesFromFile:item offset:offset length:length intoBuffer:buffer
+	    replyHandler:reply];
 }
 
-- (void)writeContents:(NSData *)contents toFile:(FSItem *)item
-             atOffset:(off_t)offset
+- (void)writeContents:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
          replyHandler:(void (^)(size_t, NSError *))reply
 {
-	__block size_t actual = 0;
-	int rc = [self transferItem:item writing:YES offset:offset length:contents.length
-	    operation:^int(uint64_t obj) {
-		return (zfs_fskit_remote_write(self->_remote, obj, offset,
-		    contents.length, contents.bytes, &actual));
-	}];
-	reply(actual, posix_error(rc));
+	[self writeBytes:contents toFile:item atOffset:offset replyHandler:reply];
 }
+#else
+- (void)readFromFile:(FSItem *)item offset:(off_t)offset length:(size_t)length
+          intoBuffer:(FSMutableFileDataBuffer *)buffer
+        replyHandler:(void (^)(FSReadFileResult *, NSError *))reply
+{
+	size_t actual = 0;
+	FSItemAttributes *attrs = nil;
+	int rc = [self readItem:item offset:offset length:length intoBuffer:buffer
+	    actual:&actual attributes:&attrs];
+	FSReadFileResult *result = rc ? nil : [[FSReadFileResult alloc]
+	    initWithBytesRead:actual itemAttributes:attrs];
+	reply(result, result ? nil : posix_error(rc ?: EIO));
+}
+
+- (void)writeContents:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
+         replyHandler:(void (^)(FSWriteFileResult *, NSError *))reply
+{
+	size_t actual = 0;
+	FSItemAttributes *attrs = nil;
+	int rc = [self writeData:contents toFile:item atOffset:offset
+	    actual:&actual attributes:&attrs];
+	FSWriteFileResult *result = rc ? nil : [[FSWriteFileResult alloc]
+	    initWithBytesWritten:actual itemAttributes:attrs freeSpace:[self spaceUpdate]];
+	reply(result, result ? nil : posix_error(rc ?: EIO));
+}
+#endif
 
 #pragma mark - Native Finder metadata
 
@@ -1365,5 +1476,257 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		reply(rc == 0 ? destinationName : nil, posix_error(rc));
 	}
 }
+
+#if ZFS_FSKIT_HANDLERS
+#pragma mark - FSKit handler results (macOS 27)
+
+/* The core namespace methods complete synchronously under the volume
+ * monitor. Build their results there, before a competing rename, unlink
+ * or reclaim can change the identity or parent. Never replay a mutation
+ * if a subsequent attribute read fails. */
+- (FSItemAttributes *)replyAttributes:(FSItem *)item committed:(BOOL)committed
+                                error:(NSError **)error
+{
+	if (*error != nil)
+		return (nil);
+	ZFSItem *live = [self liveItem:item];
+	if (live == nil) {
+		*error = posix_error(ESTALE);
+		return (nil);
+	}
+	zfs_item_attrs_t raw = {0};
+	int rc = 0;
+	if (![self takeCachedAttributes:live.object into:&raw])
+		rc = [self statObject:live.object into:&raw];
+	if (rc || raw.obj_id != live.object) {
+		if (committed)
+			return ([self confirmedIdentity:live.object error:rc ?: EIO]);
+		*error = posix_error(rc ?: EIO);
+		return (nil);
+	}
+	return ([self attributesFor:&raw parent:live.parent]);
+}
+
+/* FSKit validates its designated initializers and can reject a result. */
+static NSError *
+result_error(FSVolumeHandlerResult *result, NSError *error)
+{
+	return (error ?: (result ? nil : posix_error(EIO)));
+}
+
+- (void)activateVolumeWithOptions:(FSTaskOptions *)options
+                    replyHandler:(void (^)(FSActivateResult *, NSError *))reply
+{
+	[self activateWithOptions:options replyHandler:^(FSItem *root, NSError *err) {
+		FSActivateResult *r = err ? nil : [[FSActivateResult alloc] initWithRootItem:root];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)deactivateVolumeWithOptions:(FSDeactivateOptions)options
+                      replyHandler:(void (^)(NSError *))reply
+{
+	[self deactivateWithOptions:options replyHandler:reply];
+}
+
+- (void)lookupItemNamed:(FSFileName *)name inDirectory:(FSItem *)directory
+                context:(FSContext *)context
+           replyHandler:(void (^)(FSLookupItemResult *, NSError *))reply
+{
+	[self lookupItemNamed:name inDirectory:directory
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *err) {
+		FSItemAttributes *attrs = [self replyAttributes:item committed:NO error:&err];
+		FSLookupItemResult *r = err ? nil : [[FSLookupItemResult alloc]
+		    initWithFoundItem:item itemName:used itemAttributes:attrs];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)createItemNamed:(FSFileName *)name type:(FSItemType)type
+            inDirectory:(FSItem *)directory attributes:(FSItemSetAttributesRequest *)attrs
+                context:(FSContext *)context
+           replyHandler:(void (^)(FSCreateItemResult *, NSError *))reply
+{
+	[self createItemNamed:name type:type inDirectory:directory attributes:attrs
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *err) {
+		FSItemAttributes *created = [self replyAttributes:item committed:YES error:&err];
+		FSItemAttributes *parent = [self replyAttributes:directory committed:YES error:&err];
+		FSCreateItemResult *r = err ? nil : [[FSCreateItemResult alloc]
+		    initWithNewItem:item newItemName:used newItemAttributes:created
+		    directoryAttributes:parent freeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)createSymbolicLinkNamed:(FSFileName *)name inDirectory:(FSItem *)directory
+                     attributes:(FSItemSetAttributesRequest *)attrs
+                   linkContents:(FSFileName *)contents context:(FSContext *)context
+                   replyHandler:(void (^)(FSCreateSymlinkResult *, NSError *))reply
+{
+	[self createSymbolicLinkNamed:name inDirectory:directory attributes:attrs
+	    linkContents:contents replyHandler:^(FSItem *item, FSFileName *used, NSError *err) {
+		FSItemAttributes *created = [self replyAttributes:item committed:YES error:&err];
+		FSItemAttributes *parent = [self replyAttributes:directory committed:YES error:&err];
+		FSCreateSymlinkResult *r = err ? nil : [[FSCreateSymlinkResult alloc]
+		    initWithNewItem:item newItemName:used newItemAttributes:created
+		    directoryAttributes:parent freeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)createLinkToItem:(FSItem *)item named:(FSFileName *)name
+             inDirectory:(FSItem *)directory context:(FSContext *)context
+            replyHandler:(void (^)(FSCreateLinkResult *, NSError *))reply
+{
+	[self createLinkToItem:item named:name inDirectory:directory
+	    replyHandler:^(FSFileName *used, NSError *err) {
+		FSItemAttributes *linked = [self replyAttributes:item committed:YES error:&err];
+		FSItemAttributes *parent = [self replyAttributes:directory committed:YES error:&err];
+		FSCreateLinkResult *r = err ? nil : [[FSCreateLinkResult alloc]
+		    initWithLinkName:used linkAttributes:linked directoryAttributes:parent
+		    freeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)renameItem:(FSItem *)item inDirectory:(FSItem *)source
+             named:(FSFileName *)from toNewName:(FSFileName *)to
+       inDirectory:(FSItem *)destination overItem:(FSItem *)over
+           context:(FSContext *)context
+      replyHandler:(void (^)(FSRenameItemResult *, NSError *))reply
+{
+	[self renameItem:item inDirectory:source named:from toNewName:to
+	    inDirectory:destination overItem:over replyHandler:^(FSFileName *used, NSError *err) {
+		if (err) {
+			reply(nil, err);
+			return;
+		}
+		FSItemAttributes *renamed = [self replyAttributes:item committed:YES error:&err];
+		FSItemAttributes *src = [self replyAttributes:source committed:YES error:&err];
+		FSItemAttributes *dst = source == destination ? src :
+		    [self replyAttributes:destination committed:YES error:&err];
+		/* A move to a free name has no displaced vnode. Supply the
+		 * optional result explicitly, without issuing GETATTR for nil. */
+		FSItemAttributes *displaced = nil;
+		if (over != nil && over != item)
+			displaced = [self replyAttributes:over committed:YES error:&err];
+		FSRenameItemResult *r = err ? nil : [[FSRenameItemResult alloc]
+		    initWithNewName:used renamedItemAttributes:renamed
+		    sourceDirectoryAttributes:src destinationDirectoryAttributes:dst
+		    overItemAttributes:displaced freeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)removeItem:(FSItem *)item named:(FSFileName *)name
+     fromDirectory:(FSItem *)directory context:(FSContext *)context
+      replyHandler:(void (^)(FSRemoveItemResult *, NSError *))reply
+{
+	[self removeItem:item named:name fromDirectory:directory replyHandler:^(NSError *err) {
+		FSItemAttributes *removed = [self replyAttributes:item committed:YES error:&err];
+		FSItemAttributes *parent = [self replyAttributes:directory committed:YES error:&err];
+		FSRemoveItemResult *r = err ? nil : [[FSRemoveItemResult alloc]
+		    initWithItemAttributes:removed directoryAttributes:parent freeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)getAttributes:(FSItemGetAttributesRequest *)request ofItem:(FSItem *)item
+              context:(FSContext *)context
+         replyHandler:(void (^)(FSGetAttributesResult *, NSError *))reply
+{
+	[self getAttributes:request ofItem:item replyHandler:^(FSItemAttributes *attrs, NSError *err) {
+		FSGetAttributesResult *r = err ? nil :
+		    [[FSGetAttributesResult alloc] initWithAttributes:attrs];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)setAttributes:(FSItemSetAttributesRequest *)request onItem:(FSItem *)item
+              context:(FSContext *)context
+         replyHandler:(void (^)(FSSetAttributesResult *, NSError *))reply
+{
+	[self setAttributes:request onItem:item replyHandler:^(FSItemAttributes *attrs, NSError *err) {
+		FSSetAttributesResult *r = err ? nil :
+		    [[FSSetAttributesResult alloc] initWithAttributes:attrs freeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)enumerateDirectory:(FSItem *)directory startingAtCookie:(FSDirectoryCookie)cookie
+                  verifier:(FSDirectoryVerifier)verifier
+       providingAttributes:(FSItemGetAttributesRequest *)attributes
+               usingPacker:(FSDirectoryEntryPacker *)packer context:(FSContext *)context
+              replyHandler:(void (^)(FSEnumerateDirectoryResult *, NSError *))reply
+{
+	[self enumerateDirectory:directory startingAtCookie:cookie verifier:verifier
+	    providingAttributes:attributes usingPacker:packer
+	    replyHandler:^(FSDirectoryVerifier next, NSError *err) {
+		FSEnumerateDirectoryResult *r = err ? nil :
+		    [[FSEnumerateDirectoryResult alloc] initWithVerifier:next];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)readSymbolicLink:(FSItem *)item context:(FSContext *)context
+            replyHandler:(void (^)(FSReadSymlinkResult *, NSError *))reply
+{
+	[self readSymbolicLink:item replyHandler:^(FSFileName *text, NSError *err) {
+		FSItemAttributes *attrs = [self replyAttributes:item committed:NO error:&err];
+		FSReadSymlinkResult *r = err ? nil : [[FSReadSymlinkResult alloc]
+		    initWithContents:text symlinkAttributes:attrs];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)openItem:(FSItem *)item withModes:(FSVolumeOpenModes)modes
+         context:(FSContext *)context replyHandler:(void (^)(NSError *))reply
+{
+	[self openItem:item withModes:modes replyHandler:reply];
+}
+
+- (void)closeItem:(FSItem *)item keepingModes:(FSVolumeOpenModes)modes
+          context:(FSContext *)context replyHandler:(void (^)(NSError *))reply
+{
+	[self closeItem:item keepingModes:modes replyHandler:reply];
+}
+
+- (void)setVolumeName:(FSFileName *)name context:(FSContext *)context
+         replyHandler:(void (^)(FSVolumeRenameResult *, NSError *))reply
+{
+	[self setVolumeName:name replyHandler:^(FSFileName *used, NSError *err) {
+		FSVolumeRenameResult *r = err ? nil : [[FSVolumeRenameResult alloc] initWithNewName:used];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)getXattrNamed:(FSFileName *)name ofItem:(FSItem *)item context:(FSContext *)context
+         replyHandler:(void (^)(FSGetXattrResult *, NSError *))reply
+{
+	[self getXattrNamed:name ofItem:item replyHandler:^(NSData *value, NSError *err) {
+		FSGetXattrResult *r = err ? nil : [[FSGetXattrResult alloc] initWithXattrValue:value];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)setXattrNamed:(FSFileName *)name toData:(NSData *)value
+               onItem:(FSItem *)item policy:(FSSetXattrPolicy)policy context:(FSContext *)context
+         replyHandler:(void (^)(FSSetXattrResult *, NSError *))reply
+{
+	[self setXattrNamed:name toData:value onItem:item policy:policy replyHandler:^(NSError *err) {
+		FSSetXattrResult *r = err ? nil : [[FSSetXattrResult alloc] initWithFreeSpace:[self spaceUpdate]];
+		reply(r, result_error(r, err));
+	}];
+}
+
+- (void)listXattrsOfItem:(FSItem *)item context:(FSContext *)context
+            replyHandler:(void (^)(FSListXattrsResult *, NSError *))reply
+{
+	[self listXattrsOfItem:item replyHandler:^(NSArray<FSFileName *> *names, NSError *err) {
+		FSListXattrsResult *r = err ? nil : [[FSListXattrsResult alloc] initWithXattrNames:names];
+		reply(r, result_error(r, err));
+	}];
+}
+#endif
 
 @end

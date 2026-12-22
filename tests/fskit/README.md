@@ -10,6 +10,17 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+For build 2431, export `MACOSX_DEPLOYMENT_TARGET=27.0` before building.
+The handler tests cover rename to a free name for regular files, symlinks
+and directories, replacement, stale references and follow-up metadata
+failures. `./tests/fskit/run.sh copy` also exercises 50 moves to unused names
+on a disposable four-image pool, including a dangling symlink and a hard
+link. The old and new names, item IDs, bytes and link targets are checked.
+These callback tests do not exercise the kernel's FSKit connector. On a
+mounted scratch volume compare direct creation, rename to a free name,
+replacement and two rsync passes. Check the FSKit log for attribute errors
+during each phase and compare the resulting data.
+
 For the large-copy regression, run `./tests/fskit/run.sh handles` after building.
 It creates a separate four-image RAIDZ1 pool and keeps 65,793 directory handles
 live on a single connection. The old service returned `EMFILE` at 65,536 handles,

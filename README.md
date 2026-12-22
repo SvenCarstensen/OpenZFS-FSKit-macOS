@@ -90,6 +90,7 @@ Run these commands from the repository root as an ordinary user.
 
 ```sh
 brew install autoconf automake libtool gawk coreutils gnu-sed gettext openssl@3 pkgconf
+export MACOSX_DEPLOYMENT_TARGET=27.0
 ./scripts/fskit-build.sh
 make check-fskit check-fskit-installer
 ```
@@ -283,6 +284,13 @@ mount rules or the visibility of any drive.
   outside this workflow.
 
 ## Finder copies
+
+Build 2431 uses the [macOS 27 FSKit handlers](https://developer.apple.com/documentation/fskit/fsvolume/handler)
+to return the attributes of the items involved in a rename. When rsync
+moves a temporary file to a previously unused name there is no displaced
+item. The reply now explicitly omits its attributes. Earlier builds could
+log one local `ESTALE` for every such rename. A genuinely retired handle
+still fails. This change does not add support for setting symlink metadata.
 
 Build 2430 changes how macOS wakes workers during sustained I/O. A pool
 service stopped during a large file verification while a worker waited

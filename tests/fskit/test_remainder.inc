@@ -126,7 +126,7 @@ test_directory_remainder(FSTaskOptions *options)
 	    FSDirectoryVerifierInitial, get, packer);
 	assert(fixture.requests == 1 && fixture.rows == 9);
 	NSData *data = [@"ZF" dataUsingEncoding:NSUTF8StringEncoding];
-	[volume writeContents:data toFile:child atOffset:31
+	[volume writeBytes:data toFile:child atOffset:31
 	    replyHandler:^(size_t actual, NSError *error) {
 		assert(actual == 1);
 		expect_error(error, ENOSPC);
@@ -153,7 +153,7 @@ test_directory_remainder(FSTaskOptions *options)
 	packer.capacity = 9;
 	verifier = pack_remainder_page(volume, root, FSDirectoryCookieInitial,
 	    FSDirectoryVerifierInitial, get, packer);
-	[volume writeContents:data toFile:child atOffset:0
+	[volume writeBytes:data toFile:child atOffset:0
 	    replyHandler:^(size_t actual, NSError *error) {
 		assert(actual == data.length && error == nil);
 	}];
@@ -168,7 +168,7 @@ test_directory_remainder(FSTaskOptions *options)
 	packer.capacity = 10;
 	verifier = pack_remainder_page(volume, root, FSDirectoryCookieInitial,
 	    FSDirectoryVerifierInitial, nil, packer);
-	[volume writeContents:data toFile:child atOffset:0
+	[volume writeBytes:data toFile:child atOffset:0
 	    replyHandler:^(size_t actual, NSError *error) {
 		assert(actual == data.length && error == nil);
 	}];
