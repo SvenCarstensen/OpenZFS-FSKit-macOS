@@ -21,6 +21,15 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Changes in build 2432
+
+The metadata transaction accepts symbolic links stored as ZFS System
+Attributes (SA). It operates on an authorized object ID and preserves the
+file type and link text, including when a mode change resizes the ACL.
+The same owner, ACL and protection checks apply to all supported types.
+An update to a hard-linked symlink is visible through every name of that
+link object. File size changes on symbolic links remain unsupported.
+
 ## Changes in build 2431
 
 Build with the macOS 27 SDK and a deployment target of 27.0 or later.
@@ -84,8 +93,8 @@ The private protocol changed. The update does not rewrite existing files.
 
 ## Limits
 
-- Metadata changes require a regular file or directory owned by the service
-  user with the supported trivial ACL. Custom ACLs, ownership changes and
+- Metadata changes require a regular file, directory or symbolic link owned by
+  the service user with the supported trivial ACL. Custom ACLs, ownership changes and
   privileged permission bits are outside this operation. A request to resize
   and set these metadata fields together fails before either change. Native
   resource fork support and arbitrary extended attributes remain incomplete.

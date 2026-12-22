@@ -199,6 +199,28 @@ def verify_payload_metadata(fd):
         raise TestError("The test file has a different modification time.")
 
 
+def verify_symlink_metadata(directory, target, read_only):
+    """Exercise the mounted no-follow operations used by copy programs."""
+    modified = 1_666_000_000_123_456_000
+    accessed = modified - 1_000_000_000
+    before = os.stat(target, dir_fd=directory, follow_symlinks=False)
+    for name, text in (("payload-link", target), ("dangling-link", "missing-target")):
+        if not read_only:
+            os.symlink(text, name, dir_fd=directory)
+            os.chmod(name, 0o751, dir_fd=directory, follow_symlinks=False)
+            os.utime(name, ns=(accessed, modified), dir_fd=directory, follow_symlinks=False)
+        link = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if (not stat.S_ISLNK(link.st_mode) or stat.S_IMODE(link.st_mode) != 0o751
+                or link.st_mtime_ns != modified
+                or (not read_only and link.st_atime_ns != accessed)
+                or os.readlink(name, dir_fd=directory) != text):
+            raise TestError(f"Incorrect metadata or contents on the link {name!r}.")
+    after = os.stat(target, dir_fd=directory, follow_symlinks=False)
+    if (not os.path.samestat(before, after) or before.st_mode != after.st_mode
+            or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+        raise TestError("A symbolic link operation modified the target file.")
+
+
 def verify_unicode_file(directory, names, original, payload):
     for name in names:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -338,6 +360,7 @@ class Fixture:
                     os.utime(stream.fileno(), ns=(PAYLOAD_MTIME_NS, PAYLOAD_MTIME_NS))
                     os.fsync(stream.fileno())
                 verify_unicode_names(fd, payload)
+            verify_symlink_metadata(fd, name, read_only)
             with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as stream:
                 verify_payload_metadata(stream.fileno())
                 if stream.read(len(payload) + 1) != payload:

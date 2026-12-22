@@ -10,7 +10,13 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
-For build 2431, export `MACOSX_DEPLOYMENT_TARGET=27.0` before building.
+Build 2432 adds link-specific metadata tests. The engine fixture checks
+permission and timestamp changes on short and long links across export and
+reimport. The macOS 27 callback test verifies which attributes the handler
+consumes and compares the target's metadata and payload before and after
+updates to an existing link and a dangling one.
+
+For the handler tests, export `MACOSX_DEPLOYMENT_TARGET=27.0` before building.
 The handler tests cover rename to a free name for regular files, symlinks
 and directories, replacement, stale references and follow-up metadata
 failures. `./tests/fskit/run.sh copy` also exercises 50 moves to unused names
@@ -310,8 +316,9 @@ python3 -B tests/fskit/test_signed_mount.py "$HOME/Applications/ZFSFSKit.app"
 
 This opt-in test creates four temporary 128 MiB regular files beneath
 `.local-build`. It mounts the pool through FSKit, writes and syncs a
-payload, verifies it, then unmounts and exports the pool. It reimports the
-pool read-only, verifies the same bytes and requires file creation to fail
+payload, changes permissions and timestamps on symbolic links without
+following them, then unmounts and exports the pool. It reimports the
+pool read-only, checks the bytes and link metadata and requires creation to fail
 with `EROFS`.
 
 The test checks the mount identity before a direct unmount. It uses

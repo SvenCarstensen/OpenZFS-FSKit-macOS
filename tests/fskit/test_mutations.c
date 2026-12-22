@@ -293,6 +293,151 @@ test_metadata(const char *pool, uint64_t root)
 	return (file);
 }
 
+static bool
+same_time(struct timespec a, struct timespec b)
+{
+	return (a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec);
+}
+
+static void
+verify_metadata_snapshot(const zfs_item_attrs_t *actual,
+    const zfs_item_attrs_t *expected)
+{
+	REQUIRE(actual->obj_id == expected->obj_id &&
+	    actual->parent_id == expected->parent_id &&
+	    actual->mode == expected->mode && actual->size == expected->size &&
+	    actual->uid == expected->uid && actual->gid == expected->gid &&
+	    actual->flags == expected->flags && actual->nlink == expected->nlink);
+	REQUIRE(same_time(actual->atime, expected->atime));
+	REQUIRE(same_time(actual->mtime, expected->mtime));
+	REQUIRE(same_time(actual->ctime, expected->ctime));
+	REQUIRE(same_time(actual->btime, expected->btime));
+}
+
+static const char symlink_metadata_target[] = "symlink-target";
+
+static void
+verify_symlink_metadata(const char *pool, uint64_t root,
+    const zfs_item_attrs_t *link, const zfs_item_attrs_t *target)
+{
+	verify_entry(pool, root, "symlink-metadata", link->obj_id);
+	verify_entry(pool, root, "symlink-metadata-alias", link->obj_id);
+	verify_entry(pool, root, symlink_metadata_target, target->obj_id);
+	zfs_item_attrs_t attrs;
+	CHECK(zfs_fskit_getattr(pool, link->obj_id, &attrs), 0);
+	verify_metadata_snapshot(&attrs, link);
+	char path[sizeof (symlink_metadata_target)];
+	CHECK(zfs_fskit_readlink(pool, link->obj_id, path, sizeof (path)), 0);
+	REQUIRE(strcmp(path, symlink_metadata_target) == 0);
+	CHECK(zfs_fskit_getattr(pool, target->obj_id, &attrs), 0);
+	verify_metadata_snapshot(&attrs, target);
+	unsigned char readback[sizeof (metadata_payload)];
+	size_t actual;
+	CHECK(zfs_fskit_read(pool, target->obj_id, 0, sizeof (readback),
+	    readback, &actual), 0);
+	REQUIRE(actual == sizeof (readback) &&
+	    memcmp(metadata_payload, readback, actual) == 0);
+}
+
+static void
+test_symlink_metadata(const char *pool, uint64_t root,
+    zfs_item_attrs_t *link, zfs_item_attrs_t *target)
+{
+	uint64_t file, symbolic, foreign;
+	uid_t uid = geteuid();
+	gid_t gid = getegid();
+	CHECK(zfs_fskit_create(pool, root, symlink_metadata_target, S_IFREG | 0600,
+	    uid, gid, &file), 0);
+	size_t written;
+	CHECK(zfs_fskit_write(pool, file, 0, sizeof (metadata_payload),
+	    metadata_payload, &written), 0);
+	REQUIRE(written == sizeof (metadata_payload));
+	CHECK(zfs_fskit_set_metadata(pool, file, &metadata_change, target), 0);
+
+	CHECK(zfs_fskit_symlink(pool, root, "symlink-metadata",
+	    symlink_metadata_target, uid, gid, &symbolic), 0);
+	CHECK(zfs_fskit_link(pool, symbolic, root, "symlink-metadata-alias"), 0);
+	CHECK(zfs_fskit_getattr(pool, symbolic, link), 0);
+	REQUIRE(link->mode == (S_IFLNK | 0777) && link->nlink == 2 &&
+	    link->size == sizeof (symlink_metadata_target) - 1);
+
+	const zfs_fskit_metadata_t changes[] = {
+		{ .fields = ZFS_FSKIT_META_MODE, .mode = 0755 },
+		{ .fields = ZFS_FSKIT_META_ATIME,
+		    .atime = { .tv_sec = -3, .tv_nsec = 234567890 } },
+		{ .fields = ZFS_FSKIT_META_MTIME,
+		    .mtime = { .tv_sec = 1500000000, .tv_nsec = 345678901 } },
+		{ .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_ATIME |
+		    ZFS_FSKIT_META_MTIME, .mode = 0705,
+		    .atime = { .tv_sec = -4, .tv_nsec = 456789012 },
+		    .mtime = { .tv_sec = 1500000001, .tv_nsec = 567890123 } },
+	};
+	zfs_item_attrs_t attrs;
+	for (size_t i = 0; i < sizeof (changes) / sizeof (changes[0]); i++) {
+		const zfs_fskit_metadata_t *change = &changes[i];
+		struct timespec before, after;
+		gethrestime(&before);
+		CHECK(zfs_fskit_set_metadata(pool, symbolic, change, &attrs), 0);
+		gethrestime(&after);
+		REQUIRE(attrs.ctime.tv_sec >= before.tv_sec &&
+		    attrs.ctime.tv_sec <= after.tv_sec);
+		if (change->fields & ZFS_FSKIT_META_MODE)
+			link->mode = S_IFLNK | change->mode;
+		if (change->fields & ZFS_FSKIT_META_ATIME)
+			link->atime = change->atime;
+		if (change->fields & ZFS_FSKIT_META_MTIME)
+			link->mtime = change->mtime;
+		link->ctime = attrs.ctime;
+		verify_metadata_snapshot(&attrs, link);
+		verify_symlink_metadata(pool, root, link, target);
+	}
+
+	zfs_fskit_metadata_t invalid = metadata_change;
+	invalid.mode |= S_ISUID;
+	CHECK(zfs_fskit_set_metadata(pool, symbolic, &invalid, &attrs), EINVAL);
+	invalid = metadata_change;
+	invalid.mtime.tv_nsec = NANOSEC;
+	CHECK(zfs_fskit_set_metadata(pool, symbolic, &invalid, &attrs), EINVAL);
+	const struct {
+		uint64_t flag;
+		int error;
+	} guards[] = {
+		{ ZFS_IMMUTABLE, EPERM },
+		{ ZFS_APPENDONLY, EPERM },
+		{ ZFS_READONLY, EPERM },
+		{ ZFS_ACL_PROTECTED, ENOTSUP },
+	};
+	const uint64_t clear = 0;
+	for (size_t i = 0; i < sizeof (guards) / sizeof (guards[0]); i++) {
+		fixture_update_u64_sa(pool, symbolic, ZPL_FLAGS, &guards[i].flag,
+		    UINT64_MAX);
+		CHECK(zfs_fskit_set_metadata(pool, symbolic, &metadata_change,
+		    &attrs), guards[i].error);
+		fixture_update_u64_sa(pool, symbolic, ZPL_FLAGS, &clear,
+		    ~guards[i].flag);
+		CHECK(zfs_fskit_getattr(pool, symbolic, &attrs), 0);
+		verify_metadata_snapshot(&attrs, link);
+	}
+
+	CHECK(zfs_fskit_symlink(pool, root, "symlink-foreign",
+	    symlink_metadata_target, uid == 0 ? 1 : 0, gid, &foreign), 0);
+	zfs_item_attrs_t foreign_attrs;
+	CHECK(zfs_fskit_getattr(pool, foreign, &foreign_attrs), 0);
+	CHECK(zfs_fskit_set_metadata(pool, foreign, &metadata_change, &attrs),
+	    EPERM);
+	CHECK(zfs_fskit_getattr(pool, foreign, &attrs), 0);
+	verify_metadata_snapshot(&attrs, &foreign_attrs);
+	CHECK(zfs_fskit_unlink(pool, root, "symlink-foreign", foreign, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, foreign), 0);
+
+	CHECK(zfs_fskit_truncate(pool, symbolic, 0), EINVAL);
+	bool consumed = true;
+	CHECK(zfs_fskit_truncate_getattr(pool, symbolic, 0, &attrs, &consumed), 0);
+	REQUIRE(!consumed);
+	verify_metadata_snapshot(&attrs, link);
+	verify_symlink_metadata(pool, root, link, target);
+}
+
 /* Reproduce two distinct keys from an older, byte-sensitive writer.
  * Only change the spelling of a regular fixture file in the same directory. */
 static void
@@ -573,17 +718,36 @@ main(int argc, char **argv)
 	verify_entry(pool, a, "alias", file);
 
 	char long_target[1024], target[sizeof (long_target)];
-	memset(long_target, 'x', sizeof (long_target) - 1);
+	for (size_t i = 0; i < sizeof (long_target) - 1; i++)
+		long_target[i] = (char)('a' + i % 23);
 	long_target[sizeof (long_target) - 1] = '\0';
 	uint64_t symlink;
 	CHECK(zfs_fskit_symlink(pool, a, "symbolic", long_target, uid, gid,
 	    &symlink), 0);
-	CHECK(zfs_fskit_set_metadata(pool, symlink, &metadata_change, &attrs),
-	    ENOTSUP);
+	REQUIRE(file_object_info(pool, symlink).doi_bonus_size <
+	    sizeof (long_target) - 1);
+	zfs_fskit_metadata_t symlink_change = metadata_change;
+	symlink_change.mode = 0755;
+	zfs_item_attrs_t symlink_attrs;
+	CHECK(zfs_fskit_set_metadata(pool, symlink, &symlink_change,
+	    &symlink_attrs), 0);
+	REQUIRE(symlink_attrs.mode == (S_IFLNK | 0755) &&
+	    symlink_attrs.size == sizeof (long_target) - 1);
+	REQUIRE(same_time(symlink_attrs.atime, symlink_change.atime));
+	REQUIRE(same_time(symlink_attrs.mtime, symlink_change.mtime));
 	CHECK(zfs_fskit_readlink(pool, symlink, target, sizeof (target) - 1),
 	    ERANGE);
 	CHECK(zfs_fskit_readlink(pool, symlink, target, sizeof (target)), 0);
-	REQUIRE(strcmp(target, long_target) == 0);
+	REQUIRE(memcmp(target, long_target, sizeof (target)) == 0);
+	/* Expanding the ACL must preserve the long target in the SA spill. */
+	symlink_change = (zfs_fskit_metadata_t){ .fields = ZFS_FSKIT_META_MODE,
+	    .mode = 0604 };
+	CHECK(zfs_fskit_set_metadata(pool, symlink, &symlink_change, &attrs), 0);
+	symlink_attrs.mode = S_IFLNK | 0604;
+	symlink_attrs.ctime = attrs.ctime;
+	verify_metadata_snapshot(&attrs, &symlink_attrs);
+	CHECK(zfs_fskit_readlink(pool, symlink, target, sizeof (target)), 0);
+	REQUIRE(memcmp(target, long_target, sizeof (target)) == 0);
 	CHECK(zfs_fskit_readlink(pool, file, target, sizeof (target)), EINVAL);
 	CHECK(zfs_fskit_symlink(pool, b, "empty", "", uid, gid, &other), EINVAL);
 
@@ -638,6 +802,8 @@ main(int argc, char **argv)
 	uint64_t large_directory = mutate_large_directory(pool, root,
 	    large_directory_files);
 	uint64_t metadata_file = test_metadata(pool, root);
+	zfs_item_attrs_t link_attrs, link_target_attrs;
+	test_symlink_metadata(pool, root, &link_attrs, &link_target_attrs);
 
 	uint64_t guid;
 	CHECK(fskit_pool_guid(pool, &guid), 0);
@@ -646,6 +812,8 @@ main(int argc, char **argv)
 	zfs_fskit_disable_test_writes(pool);
 	CHECK(zfs_fskit_sync(pool), EROFS);
 	CHECK(zfs_fskit_set_metadata(pool, metadata_file, &metadata_change,
+	    &attrs), EROFS);
+	CHECK(zfs_fskit_set_metadata(pool, link_attrs.obj_id, &metadata_change,
 	    &attrs), EROFS);
 	CHECK(zfs_fskit_truncate(pool, file, 0), EROFS);
 	CHECK(zfs_fskit_truncate_getattr(pool, file, 0, &attrs, &consumed), EROFS);
@@ -664,6 +832,7 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_export(pool), 0);
 	CHECK(fskit_pool_import(pool, paths), 0);
 	verify_large_directory(pool, root, large_directory, large_directory_files);
+	verify_symlink_metadata(pool, root, &link_attrs, &link_target_attrs);
 	verify_entry(pool, root, "metadata", metadata_file);
 	verify_metadata_file(pool, metadata_file, 0604, &attrs);
 	zfs_fskit_metadata_t restore_mode = { .fields = ZFS_FSKIT_META_MODE,
@@ -694,9 +863,9 @@ main(int argc, char **argv)
 	verify_entry(pool, a, "alias", file);
 	verify_entry(pool, a, "symbolic", symlink);
 	CHECK(zfs_fskit_getattr(pool, symlink, &attrs), 0);
-	REQUIRE(S_ISLNK(attrs.mode) && attrs.size == sizeof (long_target) - 1);
+	verify_metadata_snapshot(&attrs, &symlink_attrs);
 	CHECK(zfs_fskit_readlink(pool, symlink, target, sizeof (target)), 0);
-	REQUIRE(strcmp(target, long_target) == 0);
+	REQUIRE(memcmp(target, long_target, sizeof (target)) == 0);
 	CHECK(zfs_fskit_unlink(pool, a, "symbolic", symlink, false), 0);
 	CHECK(zfs_fskit_reclaim(pool, symlink), 0);
 	CHECK(zfs_fskit_getattr(pool, file, &attrs), 0);

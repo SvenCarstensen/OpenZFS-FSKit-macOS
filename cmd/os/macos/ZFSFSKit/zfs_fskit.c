@@ -1892,7 +1892,9 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 	error = mutation_item_open(ds, obj, &item);
 	if (error != 0)
 		goto out;
-	if ((!S_ISREG(item.mode) && !S_ISDIR(item.mode)) ||
+	/* For symlinks, update the link object's own attributes. */
+	if ((!S_ISREG(item.mode) && !S_ISDIR(item.mode) &&
+	    !S_ISLNK(item.mode)) ||
 	    SA_BONUSTYPE_FROM_DB(sa_get_db(item.hdl)) != DMU_OT_SA) {
 		error = ENOTSUP;
 		goto out;

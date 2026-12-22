@@ -178,6 +178,144 @@ rename_with_context(ZFSVolume *volume, FSItem *root, FSItem *item,
 	}];
 	CHECK(called);
 }
+
+static BOOL
+same_timestamp(struct timespec a, struct timespec b)
+{
+	return (a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec);
+}
+
+static void
+test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
+    FSItem *target)
+{
+	id<FSVolumeHandler> handler = volume;
+	FSContext *context = (FSContext *)[TestContext new];
+	const FSItemAttribute times = FSItemAttributeAccessTime |
+	    FSItemAttributeModifyTime;
+	const struct timespec atime = { .tv_sec = 1710000000, .tv_nsec = 234567890 };
+	const struct timespec mtime = { .tv_sec = 1710000001, .tv_nsec = 876543210 };
+	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+	get.wantedAttributes = FSItemAttributeType | FSItemAttributeFileID |
+	    FSItemAttributeMode | FSItemAttributeSize | FSItemAttributeChangeTime | times;
+
+	/* Handler results expose initializers only. Inspect the values through
+	 * the core callbacks on the same service connection. */
+	FSItemAttributes *(^attributes)(FSItem *) = ^FSItemAttributes *(FSItem *item) {
+		CHECK(item);
+		__block FSItemAttributes *result = nil;
+		[volume getAttributes:get ofItem:item
+		    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+			CHECK(!result && !error && attrs);
+			result = attrs;
+		}];
+		CHECK(result);
+		return (result);
+	};
+	void (^setAttributes)(FSItem *, FSItemSetAttributesRequest *, int,
+	    FSItemAttribute) = ^(FSItem *item, FSItemSetAttributesRequest *request,
+	    int expectedError, FSItemAttribute consumed) {
+		__block BOOL called = NO;
+		[handler setAttributes:request onItem:item context:context
+		    replyHandler:^(FSSetAttributesResult *result, NSError *error) {
+			CHECK(!called);
+			if (expectedError == 0) {
+				CHECK(!error && result);
+			} else {
+				CHECK(!result && error.code == expectedError &&
+				    [error.domain isEqualToString:NSPOSIXErrorDomain]);
+			}
+			called = YES;
+		}];
+		CHECK(called && request.consumedAttributes == consumed);
+	};
+
+	FSItemAttributes *targetBefore = attributes(target);
+	CHECK(targetBefore.type == FSItemTypeFile);
+	FSFileName *missing = [FSFileName nameWithCString:"missing-link-target"];
+	__block BOOL confirmedMissing = NO;
+	[volume lookupItemNamed:missing inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		CHECK(!confirmedMissing && !item && !used && error.code == ENOENT);
+		confirmedMissing = YES;
+	}];
+	CHECK(confirmedMissing);
+	FSFileName *dangling = [FSFileName nameWithCString:
+	    "./missing-link-target//sub directory/../Gera\u0308te"];
+	for (FSFileName *contents in @[targetName, dangling]) {
+		FSFileName *name = [FSFileName nameWithCString:
+		    contents == dangling ? "metadata-dangling" : "metadata-link"];
+		__block unsigned called = 0;
+		[handler createSymbolicLinkNamed:name inDirectory:root
+		    attributes:[FSItemSetAttributesRequest new] linkContents:contents
+		    context:context replyHandler:^(FSCreateSymlinkResult *result, NSError *error) {
+			CHECK(!error && result);
+			called++;
+		}];
+		__block FSItem *link = nil;
+		[volume lookupItemNamed:name inDirectory:root
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			CHECK(!error && item && [used.data isEqual:name.data]);
+			link = item;
+			called++;
+		}];
+		CHECK(called == 2 && link);
+		FSItemAttributes *before = attributes(link);
+		CHECK(before.type == FSItemTypeSymlink && before.mode == 0777 &&
+		    before.size == contents.data.length && before.fileID != targetBefore.fileID);
+
+		FSItemSetAttributesRequest *mode = [FSItemSetAttributesRequest new];
+		mode.mode = 0751;
+		setAttributes(link, mode, 0, FSItemAttributeMode);
+		FSItemSetAttributesRequest *timestamps = [FSItemSetAttributesRequest new];
+		timestamps.accessTime = atime;
+		timestamps.modifyTime = mtime;
+		setAttributes(link, timestamps, 0, times);
+
+		/* FSKit can supply a size for nonregular items. It stays unconsumed.
+		 * A mixed request is rejected before any metadata is changed. */
+		FSItemSetAttributesRequest *size = [FSItemSetAttributesRequest new];
+		size.size = 0;
+		setAttributes(link, size, 0, 0);
+		size.mode = 0700;
+		setAttributes(link, size, ENOTSUP, 0);
+
+		[handler getAttributes:get ofItem:link context:context
+		    replyHandler:^(FSGetAttributesResult *result, NSError *error) {
+			CHECK(!error && result);
+			called++;
+		}];
+		FSItemAttributes *after = attributes(link);
+		CHECK(after.fileID == before.fileID && after.type == FSItemTypeSymlink &&
+		    after.mode == 0751 && after.size == contents.data.length &&
+		    same_timestamp(after.accessTime, atime) &&
+		    same_timestamp(after.modifyTime, mtime));
+		[handler readSymbolicLink:link context:context
+		    replyHandler:^(FSReadSymlinkResult *result, NSError *error) {
+			CHECK(!error && result);
+			called++;
+		}];
+		[volume readSymbolicLink:link replyHandler:^(FSFileName *actual, NSError *error) {
+			CHECK(!error && [actual.data isEqual:contents.data]);
+			called++;
+		}];
+		[volume removeItem:link named:name fromDirectory:root
+		    replyHandler:^(NSError *error) {
+			CHECK(!error);
+			called++;
+		}];
+		CHECK(called == 6);
+	}
+
+	FSItemAttributes *targetAfter = attributes(target);
+	CHECK(targetAfter.fileID == targetBefore.fileID &&
+	    targetAfter.type == targetBefore.type && targetAfter.mode == targetBefore.mode &&
+	    targetAfter.size == targetBefore.size &&
+	    same_timestamp(targetAfter.accessTime, targetBefore.accessTime) &&
+	    same_timestamp(targetAfter.modifyTime, targetBefore.modifyTime) &&
+	    same_timestamp(targetAfter.changeTime, targetBefore.changeTime));
+	printf("FSKit handler set mode and timestamps on both symbolic links\n");
+}
 #endif
 
 static void
@@ -443,6 +581,9 @@ test_mount(BOOL readOnly)
 			called++;
 		}];
 		test_file_attributes(volume, file, payload.length);
+#if ZFS_FSKIT_HANDLERS
+		test_symlink_attributes(volume, root, name, file);
+#endif
 		NSMutableData *buf = [NSMutableData dataWithLength:payload.length];
 		[volume readBytesFromFile:file offset:0 length:buf.length intoBuffer:(id)buf
 		    replyHandler:^(size_t n, NSError *e) {

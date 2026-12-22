@@ -285,12 +285,18 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
+Build 2432 lets rsync set ordinary permission bits and access and
+modification times on supported symbolic links, including dangling links.
+The service updates the link by object ID without resolving its target.
+Upgrading leaves existing links unchanged. Check their metadata separately
+if an earlier copy reported `utimensat` or `fchmodat` errors.
+
 Build 2431 uses the [macOS 27 FSKit handlers](https://developer.apple.com/documentation/fskit/fsvolume/handler)
 to return the attributes of the items involved in a rename. When rsync
 moves a temporary file to a previously unused name there is no displaced
 item. The reply now explicitly omits its attributes. Earlier builds could
 log one local `ESTALE` for every such rename. A genuinely retired handle
-still fails. This change does not add support for setting symlink metadata.
+still fails.
 
 Build 2430 changes how macOS wakes workers during sustained I/O. A pool
 service stopped during a large file verification while a worker waited
