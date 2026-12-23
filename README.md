@@ -395,7 +395,9 @@ The service can read legacy directory attributes. In build 2434 a long key
 in such a directory no longer interrupts the listing of supported names.
 With extended attributes enabled, build 2435 stores `com.apple.ResourceFork`
 in the file's ZPL attribute directory. It supports whole values on regular
-files up to 1 MiB. Other individual values and lists are bounded at 64 KiB.
+files up to 1 MiB via the standalone service. On the tested macOS 27.2.1
+mount, fsetxattr accepted 262,143 bytes and rejected 262,144 with EFBIG.
+Other individual values and lists are bounded at 64 KiB.
 Larger forks and ambiguous layouts can prevent changes or deletion. Keep
 the original file if a copy program reports any error. The endpoint for
 named streams (`..namedfork/rsrc`) depends on the macOS mount.

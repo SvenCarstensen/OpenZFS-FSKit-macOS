@@ -122,13 +122,17 @@ provenance_only(const unsigned char *data)
 		0, 0, 0, 9, 0, 0, 0, 50, 0, 0, 0x0e, 0xb0,
 		0, 0, 0, 2, 0, 0, 0x0e, 0xe2, 0, 0, 1, 0x1e
 	};
-	/* One packed entry at 120, followed by its name and 11 bytes
-	 * of opaque provenance. No user metadata in the unused space. */
-	static const unsigned char attributes[] = {
+	/* One entry at 120. macOS can reserve an empty provenance
+	 * slot on FSKit or write the 11-byte value. Check both lengths
+	 * and require the entire unused region to be empty. */
+	unsigned char size = data[103];
+	if (size != 0 && size != 11)
+		return (false);
+	const unsigned char attributes[] = {
 		'A', 'T', 'T', 'R', 0, 0, 0, 0, 0, 0, 0x0e, 0xe2,
-		0, 0, 0, 152, 0, 0, 0, 11,
+		0, 0, 0, 152, 0, 0, 0, size,
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-		0, 0, 0, 152, 0, 0, 0, 11, 0, 0, 21
+		0, 0, 0, 152, 0, 0, 0, size, 0, 0, 21
 	};
 	static const char key[] = "com.apple.provenance";
 	static const char label[] = "This resource fork intentionally left blank   ";
@@ -143,7 +147,7 @@ provenance_only(const unsigned char *data)
 	    memcmp(data + 50, zeros, 34) == 0 &&
 	    memcmp(data + 84, attributes, sizeof (attributes)) == 0 &&
 	    memcmp(data + 131, key, sizeof (key)) == 0 &&
-	    memcmp(data + 163, zeros, 3810 - 163) == 0 &&
+	    memcmp(data + 152 + size, zeros, 3810 - 152 - size) == 0 &&
 	    memcmp(fork, empty_map, 16) == 0 &&
 	    memcmp(fork + 16, label, sizeof (label)) == 0 &&
 	    memcmp(fork + 16 + sizeof (label), zeros, 240 - sizeof (label)) == 0 &&

@@ -615,8 +615,8 @@ def verify_system_appledouble(directory, name):
     offset, size, flags, name_length = struct.unpack_from(">IIHB", data, 120)
     name_end = 131 + name_length
     entry_end = (name_end + 3) & ~3
-    # A blank file can carry macOS's 11-byte provenance record.
-    if (offset != start or size != 11 or size != length or flags or entry_end > start
+    # macOS leaves the provenance entry empty on some volumes.
+    if (offset != start or size not in (0, 11) or size != length or flags or entry_end > start
             or data[131:name_end] != b"com.apple.provenance\x00"
             or any(data[name_end:start]) or any(data[start + length:total])):
         raise TestError(f"Invalid or unexpected AppleDouble attribute data for {companion!r}.")

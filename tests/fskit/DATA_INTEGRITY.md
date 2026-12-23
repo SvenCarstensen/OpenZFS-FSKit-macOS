@@ -34,7 +34,10 @@ the companions and the source files until the signed mount test and a
 comparison of the files in your own transfer have both succeeded.
 
 The service stores a resource fork in its own ZPL data object, capped at
-1 MiB. It checks parent links, entry counts, object types and flags before
+1 MiB for service clients. In mounted tests 262,143 bytes survived
+reimport and 262,144 bytes returned EFBIG. The mounted interface also
+returned ENOTSUP for acl_set_fd_np. The service checks parent links,
+entry counts, object types and flags before
 changing a tree. It refuses final removal when an unfamiliar attribute
 tree would be lost. Tests check truncation, removal, handle reclamation,
 reimport and contents after replacing a member. Faults during physical

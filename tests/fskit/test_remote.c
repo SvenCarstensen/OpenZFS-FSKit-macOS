@@ -219,22 +219,27 @@ test_provenance_companion(zfs_fskit_remote_t *r, uint64_t dir,
 	PUT16(4092, 30);
 	PUT16(4094, 65535);
 #undef PUT16
-	const size_t mutation[] = {0, 50, 81, 102, 132, 3811, 3960, 4095};
+	const size_t mutation[] = {0, 50, 81, 102, 132, 3811, 3960, 4095,
+	    0, 103, 127, 152, 162};
 	for (size_t i = 0; i < sizeof (mutation) / sizeof (mutation[0]); i++) {
 		uint64_t found;
 		zfs_item_attrs_t attr;
 		char stored[ZFS_FSKIT_NAME_SIZE];
 		bool absent, fallback = false;
 		size_t actual;
-		if (i)
+		if (i && !mutation[i]) {
+			bytes[103] = bytes[127] = 0;
+			memset(bytes + 152, 0, 11);
+		}
+		if (mutation[i])
 			bytes[mutation[i]] ^= 1;
 		EXPECT(zfs_fskit_remote_write(r, sidecar, 0, sizeof (bytes),
 		    bytes, &actual), 0);
 		REQUIRE(actual == sizeof (bytes));
 		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, name, &found,
 		    &attr, &absent, stored, &fallback), 0);
-		REQUIRE(found == owner && !absent && fallback == (i != 0));
-		if (i)
+		REQUIRE(found == owner && !absent && fallback == (mutation[i] != 0));
+		if (mutation[i])
 			bytes[mutation[i]] ^= 1;
 	}
 }
