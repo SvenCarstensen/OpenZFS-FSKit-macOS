@@ -27,7 +27,7 @@ cleanup() {
         cat "$work/server.log"
     fi
     # Only remove files produced by this run, inside the mktemp directory.
-    for file in "$work"/rpc-errors "$work"/download "$work"/[1-6] "$work"/lost.img "$work"/link "$work"/status "$work"/*.log \
+    for file in "$work"/rpc-errors "$work"/security-worker "$work"/download "$work"/[1-6] "$work"/lost.img "$work"/link "$work"/status "$work"/*.log \
         "$work"/pool/vdev?.img "$work"/fs/vdev-?.img "$work"/disks/vdev-?.img \
         "$work"/pool/*/vdev?.img; do
         if [ -f "$file" ] || [ -L "$file" ]; then
@@ -51,6 +51,9 @@ if [ "$mode" != handles ]; then
         "$suite/test_rpc_errors.c" "$src/fskit_rpc.m" -framework Foundation \
         -o "$work/rpc-errors"
     "$work/rpc-errors"
+    xcrun clang -O2 -Wall -Wextra -Werror -pthread -I"$src/../zfsd" \
+        "$suite/test_security_worker.c" -o "$work/security-worker"
+    "$work/security-worker"
     ./fskit-rpc-write-stream-test
     ./fskit-taskq-test
     if [ "$mode" != copy ]; then

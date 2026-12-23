@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2436) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2437) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 

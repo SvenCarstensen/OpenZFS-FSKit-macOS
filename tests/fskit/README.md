@@ -10,6 +10,20 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+Build 2437 moves code-signing checks off the initial thread of the pool
+service and boot broker. The [worker test](test_security_worker.c) checks
+thread identity, synchronous completion, concurrent checks, and thread
+startup failure. The [RPC test](test_rpc_write_stream.c) verifies that an
+unavailable worker rejects the open without changing metadata capabilities.
+The [broker test](test_boot_broker.c) checks a retained XPC reply on the
+worker after the receive callback finishes.
+
+For a signed comparison, count Security main-thread diagnostics from
+`com.apple.runtime-issues` per process on fresh service starts. Correlate
+the observations with a successful connection and native xattr handling.
+An unsigned test can return early during validation, so an empty log from
+that test alone does not establish that the signed path is fixed.
+
 Build 2436 adds capability and companion tests for macOS provenance.
 The frontend uses in-memory fixtures, including an empty value and binary
 bytes. The RPC test expects ordinary clients to be denied writes and

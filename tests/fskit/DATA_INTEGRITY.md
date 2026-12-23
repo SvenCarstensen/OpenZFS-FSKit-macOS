@@ -21,6 +21,15 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2437
+
+The boot broker and pool service wait for code-signing checks to finish
+before granting access. Checks initiated on the main thread run on a
+worker. Each socket and XPC message keeps its own identity checks. If a
+worker cannot start, the broker refuses access and the service returns
+EAGAIN on open. A failed worker cannot cause a mount to switch metadata
+storage. Existing connections and the read/write path are unchanged.
+
 ## Development build 2436
 
 The signed URL mount accepts the provenance bytes supplied by macOS.

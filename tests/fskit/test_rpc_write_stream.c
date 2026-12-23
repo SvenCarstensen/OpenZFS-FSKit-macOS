@@ -1,5 +1,23 @@
 // SPDX-License-Identifier: CDDL-1.0
 #include <err.h>
+#include <errno.h>
+#include <pthread.h>
+
+static int fail_worker;
+static int
+start_worker(pthread_t *thread, const pthread_attr_t *attr,
+    void *(*callback)(void *), void *context)
+{
+	if (fail_worker) {
+		fail_worker = 0;
+		return (EAGAIN);
+	}
+	return (pthread_create(thread, attr, callback, context));
+}
+
+#define pthread_create start_worker
+#include "fskit_security_worker.h"
+#undef pthread_create
 
 /* Exercise the service protocol with socketpairs and a gated write backend. */
 int fskit_service_main(int, char **);
@@ -386,9 +404,43 @@ test_pool_health(void)
 	nvlist_free(config);
 }
 
+/* Neither probes nor a failed authorization attempt may downgrade the
+ * active connection. Only an ordinary, completed open can replace it. */
+static void
+test_handshake_worker(void)
+{
+	int pair[2];
+	fsr_request_t q = { .version = FSR_VERSION, .op = FSR_PROBE,
+	    .value = 1, .name = "mock" };
+	fsr_reply_t p;
+	bool provenance = true;
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	fail_worker = 1;
+	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
+	CHECK(handshake(pair[1], "mock", 1, false, &provenance) < 0);
+	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && !p.error);
+	CHECK(fail_worker && provenance && !p.value[2]);
+	q.op = FSR_OPEN;
+	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
+	CHECK(handshake(pair[1], "mock", 1, false, &provenance) < 0);
+	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && p.error == EAGAIN);
+	CHECK(!fail_worker && provenance && !p.value[2]);
+	close(pair[0]);
+	close(pair[1]);
+
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
+	CHECK(handshake(pair[1], "mock", 1, false, &provenance) == pair[1]);
+	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && !p.error);
+	CHECK(!provenance && !p.value[2]);
+	close(pair[0]);
+	close(pair[1]);
+}
+
 int
 main(void)
 {
+	test_handshake_worker();
 	test_pool_health();
 	test_reclaim_handle(ENOENT, false);
 	test_reclaim_handle(ESTALE, false);

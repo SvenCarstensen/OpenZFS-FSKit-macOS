@@ -74,14 +74,17 @@ fixture_check(const fskit_disk_t *disk, int fd, bool readonly)
 	return (disk->device == denied_device ? EBUSY : 0);
 }
 
-static void
-check_sender(xpc_connection_t peer, xpc_object_t message)
+static bool
+check_sender(void *context)
 {
-	assert(xpc_connection_get_euid(peer) == geteuid());
+	assert(!pthread_main_np());
+	xpc_object_t message = context;
 	SecCodeRef code = NULL;
-	assert(SecCodeCreateWithXPCMessage(message, kSecCSDefaultFlags,
-	    &code) == errSecSuccess);
-	CFRelease(code);
+	bool found = SecCodeCreateWithXPCMessage(message, kSecCSDefaultFlags,
+	    &code) == errSecSuccess && code != NULL;
+	if (code)
+		CFRelease(code);
+	return (found);
 }
 
 static void
@@ -94,7 +97,8 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 		xpc_connection_t peer = (xpc_connection_t)event;
 		xpc_connection_set_event_handler(peer, ^(xpc_object_t incoming) {
 			if (xpc_get_type(incoming) == XPC_TYPE_DICTIONARY) {
-				check_sender(peer, incoming);
+				assert(xpc_connection_get_euid(peer) == geteuid());
+				assert(check_sender(incoming));
 				boot_reply(peer, incoming, pool);
 			}
 		});
@@ -107,33 +111,44 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 		(void) event;
 	});
 	xpc_connection_activate(client);
+	dispatch_queue_t reply_queue = dispatch_queue_create(
+	    "fskit.test.boot-reply", DISPATCH_QUEUE_SERIAL);
 	dispatch_semaphore_t received = dispatch_semaphore_create(0);
-	xpc_connection_send_message_with_reply(client, request, NULL,
-	    ^(xpc_object_t reply) {
-		assert(xpc_get_type(reply) == XPC_TYPE_DICTIONARY);
-		check_sender(client, reply);
-		assert(xpc_dictionary_get_int64(reply, "error") == expected);
-		assert(xpc_dictionary_get_count(reply) ==
-		    (size_t)(expected ? 1 : pool->members + 1));
-		int fds[FSKIT_DISKS];
-		if (!expected)
-			assert(boot_reply_descriptors(reply, pool, fds) == 0);
-		for (int i = 0; i < FSKIT_DISKS; i++) {
-			if (expected || i >= pool->members)
-				assert(!xpc_dictionary_get_value(reply, disk_keys[i]));
-			if (!expected && i < pool->members) {
-				assert(fds[i] > STDERR_FILENO);
-				assert(fcntl(fds[i], F_GETFD) & FD_CLOEXEC);
-				close(fds[i]);
-			} else if (!expected) {
-				assert(fds[i] == -1);
-			}
-		}
+	assert(reply_queue && received);
+	__block xpc_object_t reply = NULL;
+	xpc_connection_send_message_with_reply(client, request, reply_queue,
+	    ^(xpc_object_t result) {
+		reply = xpc_retain(result);
 		dispatch_semaphore_signal(received);
 	});
+	assert(pthread_main_np());
 	assert(dispatch_semaphore_wait(received,
 	    dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
+	/* Finish the callback before checking the retained reply on a worker. */
+	dispatch_sync(reply_queue, ^{});
 	dispatch_release(received);
+	dispatch_release(reply_queue);
+	assert(xpc_get_type(reply) == XPC_TYPE_DICTIONARY);
+	assert(xpc_connection_get_euid(client) == geteuid());
+	assert(fskit_security_run(check_sender, reply));
+	assert(xpc_dictionary_get_int64(reply, "error") == expected);
+	assert(xpc_dictionary_get_count(reply) ==
+	    (size_t)(expected ? 1 : pool->members + 1));
+	int fds[FSKIT_DISKS];
+	if (!expected)
+		assert(boot_reply_descriptors(reply, pool, fds) == 0);
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		if (expected || i >= pool->members)
+			assert(!xpc_dictionary_get_value(reply, disk_keys[i]));
+		if (!expected && i < pool->members) {
+			assert(fds[i] > STDERR_FILENO);
+			assert(fcntl(fds[i], F_GETFD) & FD_CLOEXEC);
+			close(fds[i]);
+		} else if (!expected) {
+			assert(fds[i] == -1);
+		}
+	}
+	xpc_release(reply);
 	xpc_connection_cancel(client);
 	xpc_release(client);
 	xpc_release(endpoint);

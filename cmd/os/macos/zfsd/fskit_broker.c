@@ -23,6 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "fskit_disks.h"
+#include "fskit_security_worker.h"
 
 static void
 usage(void)
@@ -284,8 +285,9 @@ boot_code_info(CFDictionaryRef info, const char *executable, bool service)
 }
 
 static bool
-boot_self_identity(boot_identity_t *identity)
+boot_self_identity(void *context)
 {
+	boot_identity_t *identity = context;
 	char path[PROC_PIDPATHINFO_MAXSIZE];
 	if (proc_pidpath(getpid(), path, sizeof (path)) <= 0 ||
 	    strcmp(path, BOOT_BROKER) || !boot_protected_path(BOOT_BROKER, false))
@@ -320,12 +322,20 @@ boot_self_identity(boot_identity_t *identity)
 	return (valid);
 }
 
+struct boot_peer_check {
+	xpc_object_t message;
+	const boot_identity_t *identity;
+};
+
 /* The XPC team requirement checks the signing identity on each message.
  * Use the message's audit token to additionally pin the protected binary
  * and its runtime configuration, without looking up a recyclable PID. */
 static bool
-boot_peer(xpc_object_t message, const boot_identity_t *identity)
+boot_check_sender(void *context)
 {
+	const struct boot_peer_check *check = context;
+	xpc_object_t message = check->message;
+	const boot_identity_t *identity = check->identity;
 	SecCodeRef code = NULL;
 	CFDictionaryRef info = NULL;
 	SecRequirementRef requirement = boot_requirement(identity->team,
@@ -343,6 +353,14 @@ boot_peer(xpc_object_t message, const boot_identity_t *identity)
 	if (requirement)
 		CFRelease(requirement);
 	return (valid);
+}
+
+static bool
+boot_peer(xpc_object_t message, const boot_identity_t *identity)
+{
+	/* Keep the received message alive until its sender has been checked. */
+	struct boot_peer_check check = { .message = message, .identity = identity };
+	return (fskit_security_run(boot_check_sender, &check));
 }
 
 static bool
@@ -369,8 +387,9 @@ boot_static_code(const char *path, SecRequirementRef requirement, bool service)
 }
 
 static bool
-boot_verify_service(const boot_identity_t *identity)
+boot_verify_service(void *context)
 {
+	const boot_identity_t *identity = context;
 	char identifier[sizeof (identity->identifier)];
 	strlcpy(identifier, identity->identifier, sizeof (identifier));
 	identifier[strlen(identifier) - strlen(".disks")] = '\0';
@@ -611,9 +630,9 @@ boot_receive(const boot_identity_t *identity, const boot_pool_t *pool,
 }
 
 static void
-boot_client(const boot_identity_t *identity, const boot_pool_t *pool, char *op)
+boot_client(boot_identity_t *identity, const boot_pool_t *pool, char *op)
 {
-	if (!boot_verify_service(identity))
+	if (!fskit_security_run(boot_verify_service, identity))
 		errx(1, "cannot verify the installed boot pool service and libraries");
 	int fds[FSKIT_DISKS];
 	boot_receive(identity, pool, op, fds);
@@ -660,7 +679,7 @@ boot_main(int argc, char **argv)
 		drop_privileges(getuid());
 	}
 	boot_identity_t identity;
-	if (!boot_self_identity(&identity))
+	if (!fskit_security_run(boot_self_identity, &identity))
 		errx(1, "boot mode requires the protected, signed installed broker");
 	if (listener)
 		boot_listen(uid, pool, identity);

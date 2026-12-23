@@ -65,7 +65,8 @@ fskit_engine = %D%/zfs_fskit.c %D%/zfs_fskit.h
 fskit_pool = $(fskit_engine) cmd/os/macos/zfsd/fskit_pool.c cmd/os/macos/zfsd/fskit_pool.h
 fskit_flags = $(AM_CPPFLAGS) $(LIBZPOOL_CPPFLAGS) -I$(srcdir)/%D% -I$(srcdir)/cmd/os/macos/zfsd
 
-fskit_disks = cmd/os/macos/zfsd/fskit_disks.c cmd/os/macos/zfsd/fskit_disks.h
+fskit_disks = cmd/os/macos/zfsd/fskit_disks.c cmd/os/macos/zfsd/fskit_disks.h \
+	cmd/os/macos/zfsd/fskit_security_worker.h
 zfs_fskit_disks_SOURCES = $(fskit_disks) cmd/os/macos/zfsd/fskit_broker.c
 zfs_fskit_disks_CPPFLAGS = -I$(srcdir)/cmd/os/macos/zfsd
 zfs_fskit_disks_CFLAGS = -Wall -Wextra -std=gnu99 -fblocks
@@ -196,6 +197,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_remainder.inc tests/fskit/test_parallel_metadata.inc \
 	tests/fskit/test_compact.inc \
 	tests/fskit/test_xattr_engine.h tests/fskit/test_rpc_errors.c \
+	tests/fskit/test_security_worker.c \
 	tests/fskit/test_copy_perf.c tests/fskit/test_copy_perf.sh \
 	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \
 	scripts/fskit-local.py tests/fskit/test_local.py tests/fskit/LOCAL.md \

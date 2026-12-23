@@ -680,9 +680,15 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy,
 	else {
 		p.value[0] = guid;
 		p.value[1] = read_only;
-		/* Do not grant the new metadata write path to same-uid tools. */
-		if (q.op == FSR_OPEN)
-			p.value[2] = fskit_verified_extension_peer(fd);
+		/* A worker startup failure must not silently change the mount's
+		 * metadata capabilities. A probe needs no write authorization. */
+		if (q.op == FSR_OPEN) {
+			bool verified;
+			if (!fskit_check_extension_peer(fd, &verified))
+				p.error = EAGAIN;
+			else
+				p.value[2] = verified;
+		}
 	}
 	if (fsr_send(fd, &p, sizeof (p)) || p.error || q.op != FSR_OPEN)
 		return (-1);

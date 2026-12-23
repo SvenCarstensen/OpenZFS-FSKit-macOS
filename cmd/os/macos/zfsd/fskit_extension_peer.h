@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include "fskit_security_worker.h"
 
 static bool
 fskit_peer_signing_string(CFDictionaryRef info, CFStringRef key, char *out,
@@ -92,7 +93,7 @@ fskit_peer_matches(SecCodeRef code, const char *team, const char *identifier)
 }
 
 static bool
-fskit_verified_extension_peer(int fd)
+fskit_verify_extension_peer(int fd)
 {
 	audit_token_t token;
 	socklen_t length = sizeof (token);
@@ -155,6 +156,29 @@ out:
 	if (self)
 		CFRelease(self);
 	return (verified);
+}
+
+struct fskit_peer_check {
+	int fd;
+	bool verified;
+};
+
+static bool
+fskit_run_peer_check(void *context)
+{
+	struct fskit_peer_check *check = context;
+	check->verified = fskit_verify_extension_peer(check->fd);
+	return (true);
+}
+
+/* A rejected peer and a check that could not run are different outcomes. */
+static bool
+fskit_check_extension_peer(int fd, bool *verified)
+{
+	struct fskit_peer_check check = { .fd = fd };
+	bool completed = fskit_security_run(fskit_run_peer_check, &check);
+	*verified = completed && check.verified;
+	return (completed);
 }
 
 #endif /* FSKIT_EXTENSION_PEER_H */
