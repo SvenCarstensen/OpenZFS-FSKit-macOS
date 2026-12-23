@@ -761,6 +761,12 @@ test_url(FSTaskOptions *options)
 		assert(error == nil && [volume.volumeID.uuid isEqual:uuid]);
 		ZFSVolume *zvol = (ZFSVolume *)volume;
 		FSItem *root = activate(zvol, options);
+		FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+		get.wantedAttributes = FSItemAttributeSupportsLimitedXAttrs;
+		[zvol getAttributes:get ofItem:root replyHandler:^(FSItemAttributes *attrs, NSError *err) {
+			assert(err == nil && [attrs isValid:FSItemAttributeSupportsLimitedXAttrs]);
+			assert(attrs.supportsLimitedXAttrs);
+		}];
 		[zvol openItem:root withModes:FSVolumeOpenModesWrite replyHandler:^(NSError *err) {
 			expect_error(err, EROFS);
 		}];
@@ -798,6 +804,20 @@ test_xattr_reads(ZFSVolume *volume, FSItem *file, zfs_fskit_remote_t *remote)
 		expect_error(error, ENOATTR);
 	}];
 	assert(remote_getxattr_count == calls + 1);
+
+	NSArray<NSString *> *supported = [[volume supportedXattrNamesForItem:file]
+	    valueForKey:@"string"];
+	assert([supported containsObject:@"com.apple.FinderInfo"]);
+	calls = remote_getxattr_count;
+	for (NSString *key in @[@"com.apple.ResourceFork", @"org.openzfs.test.unsupported"]) {
+		assert(![supported containsObject:key]);
+		[volume getXattrNamed:[FSFileName nameWithString:key] ofItem:file
+		    replyHandler:^(NSData *value, NSError *error) {
+			assert(value == nil);
+			expect_error(error, ENOTSUP);
+		}];
+	}
+	assert(remote_getxattr_count == calls);
 }
 
 static void
@@ -853,6 +873,10 @@ test_operations(FSTaskOptions *options)
 	[volume getAttributes:get ofItem:root replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(error == nil && attrs.fileID == FSItemIDRootDirectory);
 	}];
+	[block getAttributes:get ofItem:foreign replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(error == nil && attrs.fileID == FSItemIDRootDirectory);
+		assert(!attrs.supportsLimitedXAttrs);
+	}];
 	[volume getAttributes:get ofItem:foreign replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(attrs == nil);
 		expect_error(error, ESTALE);
@@ -891,6 +915,7 @@ test_operations(FSTaskOptions *options)
 	unsigned stats = remote_getattr_count;
 	[volume getAttributes:get ofItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(error == nil && attrs.size == 0 && attrs.mode == 0640);
+		assert([attrs isValid:FSItemAttributeSupportsLimitedXAttrs] && attrs.supportsLimitedXAttrs);
 	}];
 	assert(remote_getattr_count == stats);
 	expectChild(name);

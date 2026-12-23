@@ -10,6 +10,14 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+Build 2434 adds a legacy attribute directory with a 257-byte key beside
+`com.apple.FinderInfo` to the [storage tests](test_mutations.c). Both the
+list size and the returned names must describe just the visible attribute.
+The [frontend tests](test_frontend.m) check limited extended attribute
+support on writable and read-only URL volumes. The macOS 27 [volume
+test](test_volume.m) sets FinderInfo, renames a hard link, deletes the
+attribute through the new name and checks both names and the file data.
+
 Build 2433 exercises creation and subsequent changes of timestamps and
 BSD flags on files, directories and symlinks. The [storage tests](test_mutations.c)
 check persistence, ACL protection and rejection of invalid input before
@@ -106,7 +114,10 @@ The optional [signed mount test](test_signed_mount.py) exercises the same
 name forms via POSIX directory descriptors after mount verification. It
 also verifies mode, creation and modification times, BSD flags, FinderInfo,
 hard-link identity and symlink metadata after reopening the files and
-again after read-only remount.
+again after read-only remount. A second pair of names covers FinderInfo
+set before linking, changed through the alias and read through both names
+after a rename. Check the original file identity across the rename within
+the writable mount. Across mounts, compare the two names within each mount.
 
 The build 2426 [metadata fixture](test_parallel_metadata.inc) tests local
 open/close during a blocked write, concurrent xattr reads, same-object

@@ -251,6 +251,139 @@ rename_with_context(ZFSVolume *volume, FSItem *root, FSItem *item,
 }
 
 static void
+test_finder_info_hard_links(ZFSVolume *volume, FSItem *root, FSItem *file,
+    FSFileName *name, NSData *payload)
+{
+	id<FSVolumeHandler> handler = volume;
+	id<FSVolumeXattrHandler> xattrs = volume;
+	FSContext *context = (FSContext *)[TestContext new];
+	FSFileName *finderInfo = [FSFileName nameWithCString:"com.apple.FinderInfo"];
+	FSFileName *aliasName = [FSFileName nameWithCString:"finder-info-alias"];
+	FSFileName *renamed = [FSFileName nameWithCString:"finder-info-renamed"];
+	const unsigned char finderBytes[32] = { 'T', 'E', 'X', 'T', 't', 't', 'x', 't', 0x40 };
+	NSData *value = [NSData dataWithBytes:finderBytes length:sizeof (finderBytes)];
+	CHECK(!xattrs.xattrOperationsInhibited);
+
+	FSItem *(^lookup)(FSFileName *, int) = ^FSItem *(FSFileName *entry, int expectedError) {
+		__block BOOL called = NO;
+		__block FSItem *found = nil;
+		[volume lookupItemNamed:entry inDirectory:root
+		    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+			CHECK(!called);
+			if (expectedError == 0)
+				CHECK(!error && item && [used.data isEqual:entry.data]);
+			else
+				CHECK(!item && !used && error.code == expectedError);
+			found = item;
+			called = YES;
+		}];
+		CHECK(called);
+		return (found);
+	};
+	void (^checkXattr)(FSItem *, NSData *) = ^(FSItem *item, NSData *expected) {
+		NSArray<NSData *> *supported = [[xattrs supportedXattrNamesForItem:item]
+		    valueForKey:@"data"];
+		CHECK([supported containsObject:finderInfo.data]);
+		__block unsigned called = 0;
+		[xattrs listXattrsOfItem:item context:context
+		    replyHandler:^(FSListXattrsResult *result, NSError *error) {
+			CHECK(called++ == 0 && !error && result);
+		}];
+		[xattrs getXattrNamed:finderInfo ofItem:item context:context
+		    replyHandler:^(FSGetXattrResult *result, NSError *error) {
+			CHECK(called++ == 1);
+			if (expected)
+				CHECK(!error && result);
+			else
+				CHECK(!result && error.code == ENOATTR &&
+				    [error.domain isEqualToString:NSPOSIXErrorDomain]);
+		}];
+		/* Handler result classes have no public payload accessors. */
+		[volume listXattrsOfItem:item
+		    replyHandler:^(NSArray<FSFileName *> *attrs, NSError *error) {
+			CHECK(called++ == 2 && !error && attrs);
+			NSArray<NSData *> *names = [attrs valueForKey:@"data"];
+			CHECK([names isEqualToArray:(expected ? @[finderInfo.data] : @[])]);
+		}];
+		[volume getXattrNamed:finderInfo ofItem:item
+		    replyHandler:^(NSData *actual, NSError *error) {
+			CHECK(called++ == 3);
+			if (expected)
+				CHECK(!error && [actual isEqualToData:expected]);
+			else
+				CHECK(!actual && error.code == ENOATTR);
+		}];
+		CHECK(called == 4);
+	};
+	void (^checkNoSidecar)(FSFileName *) = ^(FSFileName *entry) {
+		lookup([FSFileName nameWithString:[@"._" stringByAppendingString:entry.string]],
+		    ENOENT);
+	};
+
+	__block unsigned called = 0;
+	[handler createLinkToItem:file named:aliasName inDirectory:root context:context
+	    replyHandler:^(FSCreateLinkResult *result, NSError *error) {
+		CHECK(called++ == 0 && !error && result);
+	}];
+	FSItem *original = lookup(name, 0);
+	FSItem *alias = lookup(aliasName, 0);
+	CHECK(called == 1 && original == file && alias == original);
+	[xattrs setXattrNamed:finderInfo toData:value onItem:original
+	    policy:FSSetXattrPolicyMustCreate context:context
+	    replyHandler:^(FSSetXattrResult *result, NSError *error) {
+		CHECK(called++ == 1 && !error && result);
+	}];
+	CHECK(called == 2);
+	checkXattr(original, value);
+	checkXattr(alias, value);
+	checkNoSidecar(name);
+	checkNoSidecar(aliasName);
+
+	rename_with_context(volume, root, alias, aliasName, renamed, nil);
+	lookup(aliasName, ENOENT);
+	original = lookup(name, 0);
+	alias = lookup(renamed, 0);
+	CHECK(original == file && alias == original);
+	checkXattr(original, value);
+	checkXattr(alias, value);
+	for (FSFileName *entry in @[name, aliasName, renamed])
+		checkNoSidecar(entry);
+
+	[xattrs setXattrNamed:finderInfo toData:nil onItem:alias
+	    policy:FSSetXattrPolicyDelete context:context
+	    replyHandler:^(FSSetXattrResult *result, NSError *error) {
+		CHECK(called++ == 2 && !error && result);
+	}];
+	CHECK(called == 3);
+	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+	get.wantedAttributes = FSItemAttributeSupportsLimitedXAttrs | FSItemAttributeLinkCount;
+	for (FSFileName *entry in @[name, renamed]) {
+		FSItem *item = lookup(entry, 0);
+		checkXattr(item, nil);
+		__block BOOL gotAttrs = NO;
+		[volume getAttributes:get ofItem:item
+		    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+			CHECK(!gotAttrs && !error && [attrs isValid:FSItemAttributeSupportsLimitedXAttrs]);
+			CHECK(attrs.supportsLimitedXAttrs && attrs.linkCount == 2);
+			gotAttrs = YES;
+		}];
+		CHECK(gotAttrs);
+		NSMutableData *read = [NSMutableData dataWithLength:payload.length + 1];
+		[volume readBytesFromFile:item offset:0 length:read.length
+		    intoBuffer:(FSMutableFileDataBuffer *)read
+		    replyHandler:^(size_t actual, NSError *error) {
+			CHECK(!error && actual == payload.length);
+			read.length = actual;
+		}];
+		CHECK([read isEqualToData:payload]);
+	}
+	[volume removeItem:alias named:renamed fromDirectory:root
+	    replyHandler:^(NSError *error) { CHECK(called++ == 3 && !error); }];
+	CHECK(called == 4);
+	puts("FSKit xattr handler shared FinderInfo across hard links and rename");
+}
+
+static void
 test_symlink_attributes(ZFSVolume *volume, FSItem *root, FSFileName *targetName,
     FSItem *target)
 {
@@ -675,6 +808,7 @@ test_mount(BOOL readOnly)
 		test_copy_rename_over(volume, root, file, payload);
 #if ZFS_FSKIT_HANDLERS
 		test_copy_rename_absent(volume, root);
+		test_finder_info_hard_links(volume, root, file, name, payload);
 #endif
 		[volume removeItem:file named:name fromDirectory:root
 		    replyHandler:^(NSError *e) {

@@ -191,8 +191,8 @@ class DarwinMetadata:
     def set_flags(self, fd, flags):
         self.check(self.libc.fchflags(fd, flags), "Setting BSD flags")
 
-    def set_finder_info(self, fd):
-        self.check(self.libc.fsetxattr(fd, FINDER_INFO_NAME, FINDER_INFO, len(FINDER_INFO), 0, 0),
+    def set_finder_info(self, fd, value=FINDER_INFO):
+        self.check(self.libc.fsetxattr(fd, FINDER_INFO_NAME, value, len(value), 0, 0),
                    "Setting FinderInfo")
 
     def finder_info(self, fd):
@@ -288,6 +288,18 @@ def prepare_payload(directory, payload, metadata):
         os.fsync(fd)
 
 
+def verify_finder_info(fd, name, metadata, expected):
+    try:
+        actual = metadata.finder_info(fd)
+    except OSError as error:
+        if error.errno != errno.ENOATTR:
+            raise
+        raise TestError(f"{name!r} has no FinderInfo. Check whether only the other hard "
+                        "link has an AppleDouble companion.") from error
+    if actual != expected:
+        raise TestError(f"{name!r} returned different FinderInfo bytes.")
+
+
 def verify_payload_metadata(fd, name, metadata):
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != PAYLOAD_MODE:
@@ -300,8 +312,7 @@ def verify_payload_metadata(fd, name, metadata):
         raise TestError(f"{name!r} has modification time {info.st_mtime_ns} ns, "
                         f"expected {PAYLOAD_MTIME_NS} ns.")
     verify_bsd_flags(info, PAYLOAD_FLAGS, name)
-    if metadata.finder_info(fd) != FINDER_INFO:
-        raise TestError(f"{name!r} returned different FinderInfo bytes.")
+    verify_finder_info(fd, name, metadata, FINDER_INFO)
     if info.st_nlink != 2:
         raise TestError(f"{name!r} has link count {info.st_nlink}, expected 2.")
     return info
@@ -356,6 +367,51 @@ def verify_hardlinked_payload(directory, payload, metadata):
         raise TestError("The payload and its hard link refer to different files.")
 
 
+def verify_finder_info_rename(directory, read_only, metadata):
+    # Unlike prepare_payload, set FinderInfo before creating the second name.
+    # Never populate a missing attribute through the alias to make it pass.
+    original = "finder-info-original"
+    alias = "finder-info-alias"
+    renamed = "finder-info-renamed"
+    first = b"TEXTttxt" + bytes(24)
+    updated = b"PDF prvw" + bytes(24)
+    before = None
+    if not read_only:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(original, flags, 0o600, dir_fd=directory)
+        try:
+            metadata.set_finder_info(fd, first)
+            os.fsync(fd)
+            before = os.fstat(fd)
+        finally:
+            os.close(fd)
+        os.link(original, alias, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        fd = os.open(alias, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            if not os.path.samestat(before, os.fstat(fd)):
+                raise TestError("The new hard link refers to a different file.")
+            verify_finder_info(fd, alias, metadata, first)
+            metadata.set_finder_info(fd, updated)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        verify_names_absent(directory, (renamed,))
+        os.rename(original, renamed, src_dir_fd=directory, dst_dir_fd=directory)
+
+    stats = []
+    for name in (renamed, alias):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            stats.append(os.fstat(fd))
+            verify_finder_info(fd, name, metadata, updated)
+        finally:
+            os.close(fd)
+    if (not os.path.samestat(*stats) or any(info.st_nlink != 2 for info in stats)
+            or (before is not None and not os.path.samestat(before, stats[0]))):
+        raise TestError("Renaming a hard link changed its identity or link count.")
+    verify_names_absent(directory, (original,))
+
+
 def verify_unicode_file(directory, names, original, payload):
     for name in names:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -366,13 +422,13 @@ def verify_unicode_file(directory, names, original, payload):
                 raise TestError(f"The filename {name!r} returned different payload bytes.")
 
 
-def verify_unicode_absent(directory, names):
+def verify_names_absent(directory, names):
     for name in names:
         try:
             os.stat(name, dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        raise TestError(f"The removed name {name!r} still resolves.")
+        raise TestError(f"Unexpected directory entry {name!r}.")
 
 
 def verify_unicode_names(root, payload):
@@ -396,14 +452,14 @@ def verify_unicode_names(root, payload):
             original = os.fstat(stream.fileno())
             verify_unicode_file(directory, (file_nfc, file_nfd), original, payload)
             os.rename(file_nfc, renamed_nfd, src_dir_fd=directory, dst_dir_fd=directory)
-            verify_unicode_absent(directory, (file_nfc, file_nfd))
+            verify_names_absent(directory, (file_nfc, file_nfd))
             verify_unicode_file(directory, (renamed_nfc, renamed_nfd), original, payload)
         os.unlink(renamed_nfc, dir_fd=directory)
-        verify_unicode_absent(directory, (renamed_nfc, renamed_nfd))
+        verify_names_absent(directory, (renamed_nfc, renamed_nfd))
     finally:
         os.close(directory)
     os.rmdir(directory_nfd, dir_fd=root)
-    verify_unicode_absent(root, (directory_nfc, directory_nfd))
+    verify_names_absent(root, (directory_nfc, directory_nfd))
 
 
 class Fixture:
@@ -491,6 +547,7 @@ class Fixture:
                 verify_unicode_names(fd, payload)
             verify_symlink_metadata(fd, PAYLOAD_NAME, read_only, self.metadata)
             verify_hardlinked_payload(fd, payload, self.metadata)
+            verify_finder_info_rename(fd, read_only, self.metadata)
             if read_only:
                 create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 try:

@@ -275,6 +275,10 @@ struct lookup_attributes {
 	attrs.flags = raw->flags;
 	attrs.linkCount = raw->nlink;
 	attrs.fileID = [self fileID:raw->obj_id];
+	/* URL volumes expose the names in supportedXattrNamesForItem:,
+	 * including on read-only mounts. */
+	if (_isURLVolume)
+		attrs.supportsLimitedXAttrs = YES;
 	if (raw->obj_id == _root)
 		attrs.parentID = FSItemIDParentOfRoot;
 	else if (S_ISDIR(raw->mode) && raw->parent_id != 0)

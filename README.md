@@ -285,6 +285,13 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
+On a mounted build 2433 volume, FinderInfo written through one hard link
+was missing through the other. Only one name had an AppleDouble companion.
+Keep existing `._` files and verify metadata through every name before
+discarding the source. Development build 2434 reports limited extended
+attribute support on individual URL volume items. Its callback tests pass,
+but the change still needs verification through a signed macOS mount.
+
 Build 2433 accepts creation times with nanosecond precision and the
 `UF_HIDDEN` and `UF_NODUMP` flags for files, directories and symbolic
 links. The service stores requested times and flags in the same transaction
@@ -379,12 +386,14 @@ New regular files start with a small first block. It grows towards the
 dataset record size on writes or extensions. The change does not rewrite
 existing files or modify dataset properties.
 
-With `xattr=sa`, the mounted URL volume stores FinderInfo, tags, comments,
+With `xattr=sa`, the URL service can store FinderInfo, tags, comments,
 download origins and dates, text encoding and language, keywords, screenshot
 metadata, last-used dates and quarantine data in ZFS system attributes.
 The packed attribute set must fit the ZFS SA limit.
-Legacy directory attributes can be read but cannot be changed through this
-path. The extension advertises only the supported names to FSKit. Resource
+The service can read legacy directory attributes. In build 2434 a long key
+in such a directory no longer interrupts the listing of supported names.
+This path leaves the legacy entries unchanged. The extension advertises
+only the supported names to FSKit. Resource
 forks and other names are outside its native support. There is no automatic
 migration of existing AppleDouble files. Keep them with their data files.
 

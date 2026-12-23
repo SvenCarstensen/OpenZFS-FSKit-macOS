@@ -21,6 +21,26 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2434
+
+A mounted build 2433 test returned `ENOATTR` when reading FinderInfo via
+a second hard link. The file contents, flags and timestamps matched. A
+single AppleDouble companion existed for the first name. The symptom was
+reproducible whether the link was added before or after setting FinderInfo.
+
+The extension now marks full item attributes on URL volumes with
+`supportsLimitedXAttrs`. The supported names are unchanged. Test the
+[signed mount](test_signed_mount.py) on a disposable pool before relying
+on this change. Check that existing AppleDouble files and their resource
+forks remain accessible. The service tests exercise the callbacks directly
+and cannot establish how macOS selects its metadata storage.
+
+The legacy directory reader now requests a full-length ZAP key before
+applying the 127-byte attribute name limit. A 257-byte key previously
+caused an overflow error and an assertion failure in the test service.
+Listing now returns the neighboring FinderInfo name and leaves the long
+key on disk.
+
 ## Changes in build 2433
 
 The service writes supplied access, modification and birth times, ordinary
