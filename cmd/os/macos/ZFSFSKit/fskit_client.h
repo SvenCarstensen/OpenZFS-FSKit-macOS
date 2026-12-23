@@ -69,6 +69,9 @@ int zfs_fskit_remote_rename_resolved(zfs_fskit_remote_t *, uint64_t, const char 
 int zfs_fskit_remote_reclaim(zfs_fskit_remote_t *, uint64_t);
 int zfs_fskit_remote_reclaim_status(zfs_fskit_remote_t *, uint64_t, bool *);
 int zfs_fskit_remote_sync(zfs_fskit_remote_t *);
+/* No value crosses this boundary. NULL name and parent 0 denote the root. */
+int zfs_fskit_remote_macl_probe(zfs_fskit_remote_t *, uint64_t, uint64_t,
+    const char *_Nullable);
 int zfs_fskit_remote_getxattr(zfs_fskit_remote_t *, uint64_t,
     const char *, void *_Nullable, size_t *);
 int zfs_fskit_remote_listxattr(zfs_fskit_remote_t *, uint64_t,

@@ -21,6 +21,26 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2438
+
+The MACL read probe returns ENOATTR only when the native attribute and
+AppleDouble companion are both absent. The service validates the live
+object, parent, link count and name before probing the companion. For
+the root directory the companion is named `._.`. No value is sent to
+FSKit. MACL remains outside the native read/write and listing allowlist.
+Link, rename and removal invalidate the item's name hint before the
+mutation. Uncertain identities and existing entries still use ENOTSUP
+so macOS can apply its usual [AppleDouble handling](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_xattr.c#L170-L177).
+Install the client and service together after a clean export.
+
+On macOS 27.2.1 the first dynamic code identity check in a process can
+log a SQLite open failure for `/private/var/db/DetachedSignatures` even
+when verification succeeds. Apple's [system signature lookup](https://github.com/apple-oss-distributions/Security/blob/db15acbe6a7f257a859ad9a3bb86097bfe0679d9/OSX/libsecurity_codesigning/lib/StaticCode.cpp#L330-L348)
+checks whether the database opened before using it. Check the returned
+Security status, host signature and authenticated service connection.
+The application must leave the system database to macOS and retain its
+dynamic peer checks. Other database errors require separate diagnosis.
+
 ## Development build 2437
 
 The boot broker and pool service wait for code-signing checks to finish

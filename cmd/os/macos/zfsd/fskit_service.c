@@ -24,6 +24,7 @@
 #include "fskit_disks.h"
 #include "fskit_rpc.h"
 #include "fskit_extension_peer.h"
+#include "fskit_macl_probe.h"
 
 static volatile sig_atomic_t stopping;
 static bool read_only;
@@ -193,6 +194,7 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		case FSR_ROOT:
 		case FSR_GETATTR:
 		case FSR_GETXATTR:
+		case FSR_MACL_PROBE:
 		case FSR_LISTXATTR:
 		case FSR_STATFS:
 		case FSR_LOOKUP:
@@ -261,6 +263,19 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 	}
 	case FSR_STATFS:
 		return (zfs_fskit_statfs(pool, v, v + 1, v + 2, v + 3));
+	case FSR_MACL_PROBE: {
+		/* Keep namespace validation, companion and native absence checks
+		 * serialized with link, rename, creation, and metadata mutations. */
+		if (q->flags || q->target || q->expected || *q->other ||
+		    (!q->value && *q->name))
+			return (EINVAL);
+		if (q->value) {
+			struct handle *dir = find_handle(handles, q->value, NULL);
+			if (!dir || !dir->directory)
+				return (ENOTSUP);
+		}
+		return (fskit_macl_probe(pool, h->id, q->value, q->name));
+	}
 	case FSR_GETXATTR:
 	case FSR_LISTXATTR: {
 		if (q->flags > 1 || (q->flags && q->length))
@@ -647,6 +662,7 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	if (((q.op == FSR_LOOKUP || q.op == FSR_CREATE || q.op == FSR_UNLINK ||
 	    q.op == FSR_SYMLINK || q.op == FSR_LINK || q.op == FSR_RENAME) &&
 	    !dot && !valid_component(q.name)) ||
+	    (q.op == FSR_MACL_PROBE && q.value && !valid_component(q.name)) ||
 	    (q.op == FSR_RENAME && !valid_component(q.other)))
 		p.error = EINVAL;
 	else if ((q.op == FSR_SETXATTR || q.op == FSR_REMOVEXATTR) &&

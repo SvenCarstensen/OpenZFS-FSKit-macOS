@@ -34,13 +34,14 @@ enum xattr_diagnostic_attribute {
 };
 
 typedef struct {
+	atomic_uint_fast64_t macl_absent, macl_errors;
 	atomic_uint_fast64_t provenance[XATTR_DIAG_LIST][XATTR_DIAG_OUTCOME_COUNT];
 	atomic_uint_fast64_t other_enotsup[XATTR_DIAG_OPERATION_COUNT]
 	    [XATTR_DIAG_ATTRIBUTE_COUNT][2];
 } XattrDiagnostics;
 
 static inline BOOL
-xattr_diagnostic_name_is(NSData *data, const char *name)
+fskit_xattr_name_is(NSData *data, const char *name)
 {
 	size_t length = strlen(name);
 	return (data.length == length && memcmp(data.bytes, name, length) == 0);
@@ -68,7 +69,15 @@ record_xattr_event(XattrDiagnostics *diagnostics, const char *operation,
 		"finder_info", "resource_fork", "macl", "decmpfs", "other"
 	};
 	NSData *data = name.data;
-	BOOL provenance = xattr_diagnostic_name_is(data, "com.apple.provenance");
+	/* Only the fixed key and outcome are logged, never attribute bytes. */
+	if (operation && !strcmp(operation, "get") && rc != ENOTSUP &&
+	    fskit_xattr_name_is(data, "com.apple.macl")) {
+		BOOL missing = rc == ENOATTR;
+		xattr_diagnostic_increment(missing ? &diagnostics->macl_absent :
+		    &diagnostics->macl_errors, "get", "macl", missing ? "absent" : "error");
+		return;
+	}
+	BOOL provenance = fskit_xattr_name_is(data, "com.apple.provenance");
 	if ((!provenance && rc != ENOTSUP) || operation == NULL)
 		return;
 	unsigned int op = 0;
@@ -89,13 +98,13 @@ record_xattr_event(XattrDiagnostics *diagnostics, const char *operation,
 		    operations[op], "provenance", outcomes[outcome]);
 	} else if (rc == ENOTSUP) {
 		enum xattr_diagnostic_attribute attribute = XATTR_DIAG_OTHER;
-		if (xattr_diagnostic_name_is(data, "com.apple.FinderInfo"))
+		if (fskit_xattr_name_is(data, "com.apple.FinderInfo"))
 			attribute = XATTR_DIAG_FINDER_INFO;
-		else if (xattr_diagnostic_name_is(data, "com.apple.ResourceFork"))
+		else if (fskit_xattr_name_is(data, "com.apple.ResourceFork"))
 			attribute = XATTR_DIAG_RESOURCE_FORK;
-		else if (xattr_diagnostic_name_is(data, "com.apple.macl"))
+		else if (fskit_xattr_name_is(data, "com.apple.macl"))
 			attribute = XATTR_DIAG_MACL;
-		else if (xattr_diagnostic_name_is(data, "com.apple.decmpfs"))
+		else if (fskit_xattr_name_is(data, "com.apple.decmpfs"))
 			attribute = XATTR_DIAG_DECMPFS;
 		xattr_diagnostic_increment(&diagnostics->other_enotsup[op][attribute][!!legacy],
 		    operations[op], attributes[attribute], legacy ? "fallback" : "enotsup");
@@ -125,12 +134,25 @@ report_xattr_summary(const XattrDiagnostics *diagnostics)
 			    memory_order_relaxed);
 		}
 	}
+	unsigned long long maclMissing = atomic_load_explicit(
+	    &diagnostics->macl_absent, memory_order_relaxed);
+	unsigned long long maclFallback = atomic_load_explicit(
+	    &diagnostics->other_enotsup[XATTR_DIAG_GET][XATTR_DIAG_MACL][1],
+	    memory_order_relaxed);
+	unsigned long long maclErrors = atomic_load_explicit(
+	    &diagnostics->macl_errors, memory_order_relaxed) +
+	    atomic_load_explicit(
+	    &diagnostics->other_enotsup[XATTR_DIAG_GET][XATTR_DIAG_MACL][0],
+	    memory_order_relaxed);
 	os_log(OS_LOG_DEFAULT, "FSKit xattr summary provenance_get=%{public}llu "
 	    "provenance_set=%{public}llu provenance_delete=%{public}llu "
 	    "provenance_success=%{public}llu provenance_absent=%{public}llu "
 	    "provenance_fallback=%{public}llu provenance_errors=%{public}llu "
-	    "other_enotsup=%{public}llu", operations[XATTR_DIAG_GET],
+	    "other_enotsup=%{public}llu macl_get_absent=%{public}llu "
+	    "macl_get_fallback=%{public}llu macl_get_errors=%{public}llu",
+	    operations[XATTR_DIAG_GET],
 	    operations[XATTR_DIAG_SET], operations[XATTR_DIAG_DELETE],
 	    outcomes[XATTR_DIAG_SUCCESS], outcomes[XATTR_DIAG_ABSENT],
-	    outcomes[XATTR_DIAG_FALLBACK], outcomes[XATTR_DIAG_ERROR], other);
+	    outcomes[XATTR_DIAG_FALLBACK], outcomes[XATTR_DIAG_ERROR], other,
+	    maclMissing, maclFallback, maclErrors);
 }

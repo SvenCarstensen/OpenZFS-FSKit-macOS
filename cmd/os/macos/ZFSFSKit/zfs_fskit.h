@@ -353,6 +353,7 @@ typedef enum {
 #define	ZFS_FSKIT_XATTR_MAX	(64U * 1024U)
 #define	ZFS_FSKIT_RESOURCE_FORK	"com.apple.ResourceFork"
 #define	ZFS_FSKIT_RESOURCE_FORK_MAX	(1024U * 1024U)
+#define	ZFS_FSKIT_MACL		"com.apple.macl"
 #define	ZFS_FSKIT_PROVENANCE	"com.apple.provenance"
 #define	ZFS_FSKIT_ACL_BACKUP	"org.openzfs.fskit.macos.acl"
 #define	ZFS_FSKIT_XATTR_NAME_MAX	127U

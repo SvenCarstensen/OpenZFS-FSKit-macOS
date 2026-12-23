@@ -74,6 +74,8 @@ struct zfs_fskit_remote {
 	unsigned char data[32];
 	size_t size;
 	size_t xattr_size;
+	int macl_probe_error;
+	unsigned macl_probe_count;
 	struct fixture_xattr provenance;
 	struct fixture_xattr finder_info;
 	struct fixture_parallel_writes *parallel_writes;
@@ -876,6 +878,113 @@ expect_xattr_change(ZFSVolume *volume, FSItem *file, FSFileName *name,
 	    replyHandler:^(NSError *error) {
 		expect_error(error, code);
 	}];
+}
+
+static void
+test_macl_xattr(FSTaskOptions *options)
+{
+	FSFileName *macl = [FSFileName nameWithCString:ZFS_FSKIT_MACL];
+	FSFileName *tag = [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"];
+	for (unsigned readonly = 0; readonly < 2; readonly++) {
+		zfs_fskit_remote_t *remote;
+		assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+		ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+		    poolGUID:fixture_guid remote:remote readOnly:readonly != 0];
+		FSItem *root = activate(volume, options);
+		remote->macl_probe_error = ENOATTR;
+		expect_xattr(volume, root, macl, nil, ENOATTR);
+		assert(remote->macl_probe_count == 1);
+
+		remote->created = remote->linked = true;
+		remote->mode = S_IFREG | 0600;
+		strlcpy(remote->name, "xattr-fixture", sizeof (remote->name));
+		FSItem *file = lookup_xattr_fixture(volume, root);
+		expect_xattr(volume, file, macl, nil, ENOATTR);
+		assert(remote->macl_probe_count == 2);
+
+		/* The server can find AppleDouble metadata after the item was looked up. */
+		remote->macl_probe_error = ENOTSUP;
+		expect_xattr(volume, file, macl, nil, ENOTSUP);
+		assert(remote->macl_probe_count == 3);
+
+		/* A cached legacy hint cannot override a fresh probe. */
+		remote->companion = ZFS_FSKIT_COMPANION_LEGACY;
+		assert(lookup_xattr_fixture(volume, root) == file);
+		const struct { int probe_error, expected; } cases[] = {
+			{ EIO, EIO }, { ENOATTR, ENOATTR }, { 0, EPROTO },
+		};
+		for (size_t i = 0; i < sizeof (cases) / sizeof (cases[0]); i++) {
+			remote->macl_probe_error = cases[i].probe_error;
+			expect_xattr(volume, file, macl, nil, cases[i].expected);
+			assert(remote->macl_probe_count == 4 + i);
+		}
+
+		unsigned probes = remote->macl_probe_count;
+		FSFileName *other = [FSFileName nameWithCString:ZFS_FSKIT_MACL ".test"];
+		expect_xattr(volume, file, other, nil, ENOTSUP);
+		[volume listXattrsOfItem:file replyHandler:^(NSArray<FSFileName *> *names, NSError *error) {
+			assert(error == nil && names.count == 1 && [names[0].data isEqual:tag.data]);
+		}];
+		int denied = readonly ? EROFS : ENOTSUP;
+		expect_xattr_change(volume, file, macl, [NSData data], FSSetXattrPolicyAlwaysSet, denied);
+		expect_xattr_change(volume, file, macl, nil, FSSetXattrPolicyDelete, denied);
+		assert(remote->macl_probe_count == probes);
+
+		remote->equivalent_name = "XATTR-FIXTURE";
+		remote->macl_probe_error = ENOATTR;
+		FSFileName *equivalent = [FSFileName nameWithCString:remote->equivalent_name];
+		FSFileName *stored = [FSFileName nameWithCString:remote->name];
+		[volume lookupItemNamed:equivalent inDirectory:root
+		    replyHandler:^(FSItem *item, FSFileName *resolved, NSError *error) {
+			assert(error == nil && item == file && [resolved.data isEqual:stored.data]);
+		}];
+		expect_xattr(volume, file, macl, nil, ENOTSUP);
+		assert(lookup_xattr_fixture(volume, root) == file);
+		expect_xattr(volume, file, macl, nil, ENOTSUP);
+		assert(remote->macl_probe_count == probes);
+		assert([volume finishWithForce:NO] == 0);
+	}
+}
+
+static void
+test_macl_name_change(FSTaskOptions *options, bool link)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	remote->created = remote->linked = true;
+	remote->mode = S_IFREG | 0600;
+	strlcpy(remote->name, "xattr-fixture", sizeof (remote->name));
+	remote->macl_probe_error = ENOATTR;
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSItem *file = lookup_xattr_fixture(volume, root);
+	FSFileName *macl = [FSFileName nameWithCString:ZFS_FSKIT_MACL];
+	expect_xattr(volume, file, macl, nil, ENOATTR);
+	assert(remote->macl_probe_count == 1);
+
+	FSFileName *newName = [FSFileName nameWithCString:"another-name"];
+	if (link) {
+		[volume createLinkToItem:file named:newName inDirectory:root
+		    replyHandler:^(FSFileName *name, NSError *error) {
+			assert(error == nil && [name.data isEqual:newName.data]);
+		}];
+	} else {
+		[volume renameItem:file inDirectory:root named:[FSFileName nameWithCString:remote->name]
+		    toNewName:newName inDirectory:root overItem:nil
+		    replyHandler:^(FSFileName *name, NSError *error) {
+			assert(error == nil && [name.data isEqual:newName.data]);
+		}];
+	}
+	expect_xattr(volume, file, macl, nil, ENOTSUP);
+	assert(remote->macl_probe_count == 1);
+	[volume lookupItemNamed:newName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *resolved, NSError *error) {
+		assert(error == nil && item == file && [resolved.data isEqual:newName.data]);
+	}];
+	expect_xattr(volume, file, macl, nil, ENOTSUP);
+	assert(remote->macl_probe_count == 1);
+	assert([volume finishWithForce:NO] == 0);
 }
 
 static void
@@ -2223,6 +2332,9 @@ main(void)
 		options.taskOptions = @[];
 		test_operations((FSTaskOptions *)options);
 		test_provenance_xattrs((FSTaskOptions *)options);
+		test_macl_xattr((FSTaskOptions *)options);
+		test_macl_name_change((FSTaskOptions *)options, false);
+		test_macl_name_change((FSTaskOptions *)options, true);
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeFile);
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeDirectory);
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeSymlink);
@@ -2264,9 +2376,24 @@ fixture_xattr_named(zfs_fskit_remote_t *remote, const char *name)
 }
 
 int
+zfs_fskit_remote_macl_probe(zfs_fskit_remote_t *remote, uint64_t object,
+    uint64_t parent, const char *name)
+{
+	if (object == root_object) {
+		assert(parent == 0 && name == NULL);
+	} else {
+		assert(object == child_object && parent == root_object && name != NULL);
+		assert(strcmp(name, remote->name) == 0);
+	}
+	remote->macl_probe_count++;
+	return (remote->macl_probe_error);
+}
+
+int
 zfs_fskit_remote_getxattr(zfs_fskit_remote_t *remote, uint64_t object,
     const char *name, void *value, size_t *length)
 {
+	assert(strcmp(name, ZFS_FSKIT_MACL) != 0);
 	remote_getxattr_count++;
 	if (remote->parallel_metadata != NULL)
 		return (fixture_parallel_xattr(remote->parallel_metadata,
@@ -2307,9 +2434,10 @@ zfs_fskit_remote_listxattr(zfs_fskit_remote_t *remote, uint64_t object,
 	const char tag[] = "com.apple.metadata:_kMDItemUserTags";
 	const char provenance[] = ZFS_FSKIT_PROVENANCE;
 	const char finder[] = "com.apple.FinderInfo";
+	const char macl[] = ZFS_FSKIT_MACL;
 	enum { otherCount = 5, otherLength = 112 };
 	size_t capacity = *length;
-	*length = sizeof (tag) + otherCount * (otherLength + 1) +
+	*length = sizeof (tag) + sizeof (macl) + otherCount * (otherLength + 1) +
 	    (remote->provenance.present ? sizeof (provenance) : 0) +
 	    (remote->finder_info.present ? sizeof (finder) : 0);
 	if (capacity < *length)
@@ -2324,6 +2452,8 @@ zfs_fskit_remote_listxattr(zfs_fskit_remote_t *remote, uint64_t object,
 		memcpy(entry, finder, sizeof (finder));
 		entry += sizeof (finder);
 	}
+	memcpy(entry, macl, sizeof (macl));
+	entry += sizeof (macl);
 	for (unsigned i = 0; i < otherCount; i++, entry += otherLength + 1) {
 		memset(entry, 'a' + i, otherLength);
 		entry[otherLength] = '\0';
@@ -2334,6 +2464,7 @@ zfs_fskit_remote_listxattr(zfs_fskit_remote_t *remote, uint64_t object,
 int zfs_fskit_remote_setxattr(zfs_fskit_remote_t *r, uint64_t obj,
     const char *name, const void *val, size_t len, uint32_t flags)
 {
+	assert(strcmp(name, ZFS_FSKIT_MACL) != 0);
 	if (r->parallel_metadata != NULL)
 		return (fixture_parallel_setxattr(r->parallel_metadata, obj,
 		    name, val, len, flags));
@@ -2354,6 +2485,7 @@ int zfs_fskit_remote_setxattr(zfs_fskit_remote_t *r, uint64_t obj,
 int zfs_fskit_remote_removexattr(zfs_fskit_remote_t *r, uint64_t obj,
     const char *name)
 {
+	assert(strcmp(name, ZFS_FSKIT_MACL) != 0);
 	if (r->parallel_metadata != NULL)
 		return (ENOTSUP);
 	struct fixture_xattr *attr = fixture_xattr_named(r, name);

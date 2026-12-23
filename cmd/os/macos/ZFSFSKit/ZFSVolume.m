@@ -27,6 +27,8 @@
 @property (nonatomic) BOOL retiring;
 @property (nonatomic) BOOL hasCompanion;
 @property (nonatomic) BOOL hasProvenanceCompanion;
+/* A hint for a live existence check, never cached evidence of absence. */
+@property (nonatomic, strong) FSFileName *probeName;
 @property (nonatomic, strong) NSData *finalAttributes;
 @property (nonatomic) int finalAttributeError;
 @end
@@ -241,6 +243,7 @@ struct lookup_attributes {
  * while holding a group lease. Mutations and teardown drain the group
  * under the monitor. */
 - (ZFSItem *)itemForObject:(uint64_t)object parent:(uint64_t)parent
+                      name:(FSFileName *)name
 {
 	ZFSItem *item = _items[@(object)];
 	if (item == nil) {
@@ -248,8 +251,13 @@ struct lookup_attributes {
 		item.attributeGate = _attributeGate;
 		item.object = object;
 		item.parent = parent;
+		item.probeName = name;
 		item.verifier = ++_lastVerifier;
 		_items[@(object)] = item;
+	} else if (item.parent != parent || ![item.probeName.data isEqualToData:name.data]) {
+		/* FSKit shares one object across aliases. An uncertain binding
+		 * stays uncertain until reclaim, even after another lookup. */
+		item.probeName = nil;
 	}
 	return (item);
 }
@@ -470,7 +478,7 @@ struct lookup_attributes {
 			return;
 		}
 		_root = root;
-		reply([self itemForObject:root parent:0], nil);
+		reply([self itemForObject:root parent:0 name:nil], nil);
 	}
 }
 
@@ -841,9 +849,11 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				    dir.object, component, &child, &missing, stored);
 			}
 			if (rc == 0 && child != 0) {
-				if (strcmp(component, stored) != 0)
+				BOOL sameName = strcmp(component, stored) == 0;
+				if (!sameName)
 					name = [FSFileName nameWithCString:stored];
-				item = [self itemForObject:child parent:parent ? 0 : dir.object];
+				item = [self itemForObject:child parent:parent ? 0 : dir.object
+				    name:(!parent && sameName) ? name : nil];
 				if (companion == ZFS_FSKIT_COMPANION_LEGACY)
 					item.hasCompanion = YES;
 				else if (companion == ZFS_FSKIT_COMPANION_PROVENANCE)
@@ -1135,6 +1145,21 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	    !strcmp(key, ZFS_FSKIT_PROVENANCE)));
 }
 
+/* MACL belongs to macOS. Report only proven absence, never supply a
+ * value or amend the native read/write allowlist. On an uncertain path,
+ * let macOS consult its AppleDouble store. Called under the volume lock. */
+- (int)probeMaclForItem:(ZFSItem *)item
+{
+	char component[NAME_MAX + 1];
+	BOOL root = item.object == _root;
+	if (!root && (!item.probeName || !item.parent ||
+	    copy_component(item.probeName, component, NO)))
+		return (ENOTSUP);
+	int rc = zfs_fskit_remote_macl_probe(_remote, item.object,
+	    root ? 0 : item.parent, root ? NULL : component);
+	return (rc == 0 ? EPROTO : rc);
+}
+
 - (NSData *)readXattr:(FSFileName *)name ofItem:(FSItem *)item error:(int *)err
 {
 	zfs_fskit_remote_t *remote;
@@ -1148,6 +1173,12 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			*err = live == nil ? ESTALE : ENOTSUP;
 			if (name)
 				record_xattr_event(&_xattrDiagnostics, "get", name, *err, NO);
+			return (nil);
+		}
+		if (name && fskit_xattr_name_is(name.data, ZFS_FSKIT_MACL)) {
+			*err = [self probeMaclForItem:live];
+			record_xattr_event(&_xattrDiagnostics, "get", name, *err,
+			    *err == ENOTSUP);
 			return (nil);
 		}
 		if (name && (![self supportedXattr:name.data] ||
@@ -1458,7 +1489,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			newAttributes.consumedAttributes = consumed |
 			    creation_attributes(newAttributes, &raw);
 		}
-		reply([self itemForObject:object parent:dir.object], name, nil);
+		reply([self itemForObject:object parent:dir.object name:name], name, nil);
 	}
 }
 
@@ -1534,7 +1565,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			newAttributes.consumedAttributes = consumed |
 			    creation_attributes(newAttributes, &raw);
 		}
-		reply([self itemForObject:object parent:dir.object], name, nil);
+		reply([self itemForObject:object parent:dir.object name:name], name, nil);
 	}
 }
 
@@ -1552,6 +1583,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			rc = zitem != nil && dir != nil ? copy_component(name, component, NO) : ESTALE;
 		if (rc == 0) {
 			[self invalidateMetadata];
+			zitem.probeName = nil;
 			rc = zfs_fskit_remote_link(_remote, zitem.object, dir.object, component);
 		}
 		if (rc == 0)
@@ -1575,6 +1607,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			rc = EBUSY;
 		if (rc == 0) {
 			[self invalidateMetadata];
+			zitem.probeName = nil;
 			rc = zfs_fskit_remote_remove(_remote, dir.object, component,
 			    zitem.object);
 		}
@@ -1611,6 +1644,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		if (rc == 0) {
 			[self invalidateMetadata];
 			char stored[ZFS_FSKIT_NAME_SIZE];
+			zitem.probeName = nil;
+			over.probeName = nil;
 			rc = zfs_fskit_remote_rename_resolved(_remote, source.object,
 			    from, zitem.object, destination.object, to, over.object,
 			    over != nil, stored);

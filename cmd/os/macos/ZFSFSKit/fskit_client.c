@@ -117,6 +117,10 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	if (!err && !p->error && q->op == FSR_GETATTR &&
 	    p->attr.obj_id != q->obj)
 		err = EPROTO;
+	/* A MACL probe can only report a miss, fallback or a real error. */
+	if (!err && q->op == FSR_MACL_PROBE && (!p->error ||
+	    p->value[0] || p->value[1] || p->value[2] || p->value[3]))
+		err = EPROTO;
 	if (!err && q->op == FSR_RECLAIM && p->value[0] &&
 	    (p->value[0] != 1 || !p->error || p->error == ENOENT ||
 	    p->error == ESTALE))
@@ -259,6 +263,16 @@ request(zfs_fskit_remote_t *r, fsr_request_t q, const char *name,
 	    (other && strlcpy(q.other, other, sizeof (q.other)) >= sizeof (q.other)))
 		return (ENAMETOOLONG);
 	return (exchange(r, &q, p ? p : &discarded, NULL, NULL));
+}
+
+int
+zfs_fskit_remote_macl_probe(zfs_fskit_remote_t *r, uint64_t object,
+    uint64_t parent, const char *name)
+{
+	if ((parent == 0) != (name == NULL) || (name && !*name))
+		return (EINVAL);
+	fsr_request_t q = { .op = FSR_MACL_PROBE, .obj = object, .value = parent };
+	return (request(r, q, name, NULL, NULL));
 }
 
 int

@@ -434,6 +434,28 @@ test_name_replies(void)
 }
 
 static void
+test_macl_replies(void)
+{
+	fsr_reply_t replies[] = {
+		{ .version = FSR_VERSION },
+		{ .version = FSR_VERSION, .error = ENOATTR, .value = { 1 } },
+		{ .version = FSR_VERSION, .error = ENOTSUP, .value = { 0, 3 } },
+		{ .version = FSR_VERSION, .error = ENOATTR },
+		{ .version = FSR_VERSION, .error = ENOTSUP },
+		{ .version = FSR_VERSION, .error = EIO },
+	};
+	for (size_t i = 0; i < sizeof (replies) / sizeof (replies[0]); i++) {
+		struct fixture f = fixture_open();
+		CHECK(fsr_send(f.peer, &replies[i], sizeof (replies[i])) == 0);
+		int rc = zfs_fskit_remote_macl_probe(f.remote, 1, 0, NULL);
+		CHECK(rc == (i < 3 ? EPROTO : (int)replies[i].error));
+		CHECK(zfs_fskit_remote_failed(f.remote) == (i < 3));
+		zfs_fskit_remote_close(f.remote);
+		CHECK(close(f.peer) == 0);
+	}
+}
+
+static void
 test_xattr_replies(void)
 {
 	fsr_reply_t replies[] = {
@@ -480,6 +502,7 @@ main(void)
 	test_stream_boundary();
 	test_oversized_reply(false);
 	test_oversized_reply(true);
+	test_macl_replies();
 	test_xattr_replies();
 	test_compact();
 	test_name_replies();

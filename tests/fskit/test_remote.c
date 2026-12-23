@@ -185,6 +185,23 @@ expect_resolved_name(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
 	    !strncmp(resolved, expected_name, sizeof (resolved)));
 }
 
+/* Existence checks must not create handles for or read any AppleDouble
+ * contents. A new companion after the first lookup changes the result. */
+static void
+test_macl_companion(zfs_fskit_remote_t *r, uint64_t parent, uint64_t object,
+    const char *name, const char *companion)
+{
+	uint64_t file;
+	uint64_t dir = parent ? parent : object;
+	EXPECT(zfs_fskit_remote_macl_probe(r, object, parent, name), ENOATTR);
+	EXPECT(zfs_fskit_remote_create(r, dir, companion, S_IFREG | 0600,
+	    getuid(), getgid(), &file), 0);
+	EXPECT(zfs_fskit_remote_macl_probe(r, object, parent, name), ENOTSUP);
+	EXPECT(zfs_fskit_remote_remove(r, dir, companion, file), 0);
+	EXPECT(zfs_fskit_remote_reclaim(r, file), 0);
+	EXPECT(zfs_fskit_remote_macl_probe(r, object, parent, name), ENOATTR);
+}
+
 /* A stock 4 KiB macOS AppleDouble with only a system provenance
  * entry. Use big-endian fields and dummy values for its private data. */
 static void
@@ -633,6 +650,9 @@ main(int argc, char **argv)
 	EXPECT(zfs_fskit_remote_root_obj(r, &root), 0);
 	EXPECT(zfs_fskit_remote_getattr(r, root, &attr), 0);
 	REQUIRE(S_ISDIR(attr.mode));
+	EXPECT(zfs_fskit_remote_macl_probe(r, root, 0, NULL), ENOATTR);
+	EXPECT(zfs_fskit_remote_macl_probe(r, root, 0, "bad"), EINVAL);
+	EXPECT(zfs_fskit_remote_macl_probe(r, 1, 0, NULL), ESTALE);
 	EXPECT(zfs_fskit_remote_setxattr(r, root, ZFS_FSKIT_PROVENANCE,
 	    "fixture", 7, 0), read_only ? EROFS : EPERM);
 	EXPECT(zfs_fskit_remote_removexattr(r, root, ZFS_FSKIT_PROVENANCE),
@@ -649,15 +669,24 @@ main(int argc, char **argv)
 		REQUIRE(attr.btime.tv_nsec == initial.btime.tv_nsec &&
 		    attr.flags == initial.flags);
 		check_created(r, dir, &attr);
+		test_macl_companion(r, 0, root, NULL, "._.");
+		test_macl_companion(r, root, dir, "folder", "._folder");
 		test_unicode_names(r, dir);
 		test_metadata_readers(r, dir);
 		EXPECT(zfs_fskit_remote_create_attrs(r, dir, "part", S_IFREG | 0600,
 		    getuid(), getgid(), NULL, &obj, &attr), 0);
 		check_created(r, obj, &attr);
+		test_macl_companion(r, dir, obj, "part", "._part");
+		EXPECT(zfs_fskit_remote_macl_probe(r, obj, 0, NULL), ENOTSUP);
+		EXPECT(zfs_fskit_remote_macl_probe(r, obj, dir, "gone"), ENOTSUP);
+		EXPECT(zfs_fskit_remote_macl_probe(r, obj, dir, "../bad"), EINVAL);
+		EXPECT(zfs_fskit_remote_macl_probe(r, obj, root, "part"), ENOTSUP);
 		EXPECT(zfs_fskit_remote_remove(r, root, "folder", dir), ENOTEMPTY);
 		EXPECT(zfs_fskit_remote_lookup(r, dir, "..", &a), 0);
 		REQUIRE(a == root);
 		EXPECT(zfs_fskit_remote_link(r, obj, dir, "hard"), 0);
+		EXPECT(zfs_fskit_remote_macl_probe(r, obj, dir, "hard"), ENOTSUP);
+		EXPECT(zfs_fskit_remote_macl_probe(r, obj, dir, "part"), ENOTSUP);
 		EXPECT(zfs_fskit_remote_lookup(r, dir, "hard", &a), 0);
 		REQUIRE(a == obj);
 		EXPECT(zfs_fskit_remote_remove(r, dir, "hard", obj), 0);

@@ -10,6 +10,15 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+Build 2438 checks whether a MACL query can return a confirmed miss.
+The [storage probe tests](test_macl_probe.c) inject lookup, identity,
+access and I/O results without reading real macOS access labels. Remote
+tests create and remove empty AppleDouble companions on a disposable
+pool. Frontend and protocol tests cover aliases, renamed items, missing
+handles, stale hints and malformed replies. Compare the three macl_get
+counters after clean unmount. An ambiguous name must still permit macOS
+to try its own fallback.
+
 Build 2437 moves code-signing checks off the initial thread of the pool
 service and boot broker. The [worker test](test_security_worker.c) checks
 thread identity, synchronous completion, concurrent checks, and thread
