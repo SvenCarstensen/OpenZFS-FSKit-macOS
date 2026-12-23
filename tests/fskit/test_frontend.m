@@ -37,6 +37,12 @@ struct fixture_parallel_writes {
 
 struct fixture_parallel_metadata;
 
+struct fixture_xattr {
+	bool present;
+	size_t length;
+	unsigned char bytes[32];
+};
+
 struct zfs_fskit_remote {
 	struct fixture_parallel_metadata *parallel_metadata;
 	char name[ZFS_FSKIT_NAME_SIZE];
@@ -53,7 +59,8 @@ struct zfs_fskit_remote {
 	bool drop_on_sync;
 	bool disconnected;
 	bool unconfirmed_lookup;
-	bool companion;
+	zfs_fskit_companion_t companion;
+	bool supports_provenance;
 	bool second_lookup;
 	bool second_unlinked;
 	int child_reclaim_error;
@@ -67,6 +74,8 @@ struct zfs_fskit_remote {
 	unsigned char data[32];
 	size_t size;
 	size_t xattr_size;
+	struct fixture_xattr provenance;
+	struct fixture_xattr finder_info;
 	struct fixture_parallel_writes *parallel_writes;
 	struct fixture_remainder *remainder;
 };
@@ -111,6 +120,12 @@ bool
 zfs_fskit_remote_readonly(const zfs_fskit_remote_t *remote)
 {
 	return (false);
+}
+
+bool
+zfs_fskit_remote_provenance(const zfs_fskit_remote_t *remote)
+{
+	return (remote != NULL && remote->supports_provenance);
 }
 
 bool
@@ -230,7 +245,7 @@ zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *remote, uint64_t dir,
 int
 zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *remote, uint64_t dir,
     const char *name, uint64_t *object, zfs_item_attrs_t *attrs, bool *missing,
-    char *resolved, bool *sidecar)
+    char *resolved, zfs_fskit_companion_t *sidecar)
 {
 	if (sidecar)
 		*sidecar = remote->companion;
@@ -829,6 +844,123 @@ test_xattr_reads(ZFSVolume *volume, FSItem *file, zfs_fskit_remote_t *remote)
 	assert(remote_getxattr_count == calls);
 }
 
+static FSItem *
+lookup_xattr_fixture(ZFSVolume *volume, FSItem *root)
+{
+	FSFileName *name = [FSFileName nameWithCString:"xattr-fixture"];
+	__block FSItem *file;
+	[volume lookupItemNamed:name inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *resolved, NSError *error) {
+		assert(error == nil && [resolved.data isEqual:name.data]);
+		file = item;
+	}];
+	assert(file != nil);
+	return (file);
+}
+
+static void
+expect_xattr(ZFSVolume *volume, FSItem *file, FSFileName *name,
+    NSData *expected, int code)
+{
+	[volume getXattrNamed:name ofItem:file replyHandler:^(NSData *value, NSError *error) {
+		expect_error(error, code);
+		assert(expected ? [value isEqualToData:expected] : value == nil);
+	}];
+}
+
+static void
+expect_xattr_change(ZFSVolume *volume, FSItem *file, FSFileName *name,
+    NSData *value, FSSetXattrPolicy policy, int code)
+{
+	[volume setXattrNamed:name toData:value onItem:file policy:policy
+	    replyHandler:^(NSError *error) {
+		expect_error(error, code);
+	}];
+}
+
+static void
+test_provenance_xattrs(FSTaskOptions *options)
+{
+	const unsigned char provenance_bytes[] = {0, 0x80, 2, 0xff, 4, 0, 6, 7, 8, 9, 10};
+	const unsigned char finder_bytes[32] = { 'T', 'E', 'X', 'T' };
+	NSData *payload = [NSData dataWithBytes:provenance_bytes length:sizeof (provenance_bytes)];
+	NSData *finder_data = [NSData dataWithBytes:finder_bytes length:sizeof (finder_bytes)];
+	NSData *empty = [NSData data];
+	FSFileName *provenance = [FSFileName nameWithCString:ZFS_FSKIT_PROVENANCE];
+	FSFileName *finder = [FSFileName nameWithCString:"com.apple.FinderInfo"];
+	FSFileName *acl = [FSFileName nameWithCString:ZFS_FSKIT_ACL_BACKUP];
+	FSFileName *unsupported = [FSFileName nameWithCString:"org.openzfs.test.unsupported"];
+	const struct {
+		bool native;
+		bool readonly;
+		zfs_fskit_companion_t companion;
+	} cases[] = {
+		{ true, false, ZFS_FSKIT_COMPANION_NONE },
+		{ true, true, ZFS_FSKIT_COMPANION_NONE },
+		{ false, false, ZFS_FSKIT_COMPANION_PROVENANCE },
+		{ true, false, ZFS_FSKIT_COMPANION_PROVENANCE },
+	};
+	for (size_t i = 0; i < sizeof (cases) / sizeof (cases[0]); i++) {
+		zfs_fskit_remote_t *remote;
+		assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+		remote->supports_provenance = cases[i].native;
+		remote->companion = cases[i].companion;
+		remote->created = remote->linked = true;
+		remote->mode = S_IFREG | 0600;
+		strlcpy(remote->name, "xattr-fixture", sizeof (remote->name));
+		if (cases[i].readonly) {
+			remote->provenance.present = true;
+			remote->provenance.length = sizeof (provenance_bytes);
+			memcpy(remote->provenance.bytes, provenance_bytes, sizeof (provenance_bytes));
+		}
+		ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+		    poolGUID:fixture_guid remote:remote readOnly:cases[i].readonly];
+		FSItem *root = activate(volume, options);
+		FSItem *file = lookup_xattr_fixture(volume, root);
+		if (cases[i].readonly) {
+			expect_xattr(volume, file, provenance, payload, 0);
+			expect_xattr_change(volume, file, provenance, empty, FSSetXattrPolicyAlwaysSet, EROFS);
+			expect_xattr_change(volume, file, provenance, nil, FSSetXattrPolicyDelete, EROFS);
+			expect_xattr(volume, file, provenance, payload, 0);
+		} else if (cases[i].companion == ZFS_FSKIT_COMPANION_PROVENANCE) {
+			expect_xattr(volume, file, provenance, nil, ENOTSUP);
+			expect_xattr_change(volume, file, provenance, payload, FSSetXattrPolicyAlwaysSet, ENOTSUP);
+			expect_xattr_change(volume, file, provenance, nil, FSSetXattrPolicyDelete, ENOTSUP);
+			assert(!remote->provenance.present);
+			expect_xattr(volume, file, finder, nil, ENOATTR);
+			expect_xattr_change(volume, file, finder, finder_data, FSSetXattrPolicyMustCreate, 0);
+			expect_xattr(volume, file, finder, finder_data, 0);
+		} else {
+			expect_xattr(volume, file, provenance, nil, ENOATTR);
+			expect_xattr_change(volume, file, provenance, payload, FSSetXattrPolicyMustReplace, ENOATTR);
+			expect_xattr_change(volume, file, provenance, empty, FSSetXattrPolicyMustCreate, 0);
+			expect_xattr(volume, file, provenance, empty, 0);
+			expect_xattr_change(volume, file, provenance, payload, FSSetXattrPolicyMustCreate, EEXIST);
+			expect_xattr_change(volume, file, provenance, payload, FSSetXattrPolicyMustReplace, 0);
+			expect_xattr(volume, file, provenance, payload, 0);
+			[volume listXattrsOfItem:file replyHandler:^(NSArray<FSFileName *> *names, NSError *error) {
+				assert(error == nil && names.count == 2 && [names[1].data isEqual:provenance.data]);
+			}];
+			expect_xattr_change(volume, file, provenance, nil, FSSetXattrPolicyDelete, 0);
+			expect_xattr(volume, file, provenance, nil, ENOATTR);
+			[volume listXattrsOfItem:file replyHandler:^(NSArray<FSFileName *> *names, NSError *error) {
+				assert(error == nil && names.count == 1 && ![names[0].data isEqual:provenance.data]);
+			}];
+			expect_xattr_change(volume, file, acl, payload, FSSetXattrPolicyAlwaysSet, EPERM);
+			expect_xattr_change(volume, file, unsupported, payload, FSSetXattrPolicyAlwaysSet, ENOTSUP);
+
+			/* A companion discovered later cannot shadow an existing native value. */
+			expect_xattr_change(volume, file, provenance, payload, FSSetXattrPolicyMustCreate, 0);
+			remote->companion = ZFS_FSKIT_COMPANION_PROVENANCE;
+			assert(lookup_xattr_fixture(volume, root) == file);
+			expect_xattr(volume, file, provenance, payload, 0);
+		}
+		[volume deactivateWithOptions:0 replyHandler:^(NSError *error) {
+			assert(error == nil);
+		}];
+	}
+}
+
 static void
 test_operations(FSTaskOptions *options)
 {
@@ -968,9 +1100,9 @@ test_operations(FSTaskOptions *options)
 	assert(set.consumedAttributes == FSItemAttributeSize);
 	assert(remote_getattr_count == stats && remote_truncate_getattr_count == truncates + 1);
 	test_xattr_reads(volume, child, remote);
-	remote->companion = true;
+	remote->companion = ZFS_FSKIT_COMPANION_LEGACY;
 	expectChild(name);
-	remote->companion = false;
+	remote->companion = ZFS_FSKIT_COMPANION_NONE;
 	FSFileName *legacyInfo = [FSFileName nameWithString:@"com.apple.FinderInfo"];
 	[volume getXattrNamed:legacyInfo ofItem:child replyHandler:^(NSData *value, NSError *err) {
 		assert(!value);
@@ -2090,6 +2222,7 @@ main(void)
 		test_url((FSTaskOptions *)options);
 		options.taskOptions = @[];
 		test_operations((FSTaskOptions *)options);
+		test_provenance_xattrs((FSTaskOptions *)options);
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeFile);
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeDirectory);
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeSymlink);
@@ -2118,6 +2251,18 @@ main(void)
 	return (0);
 }
 
+static struct fixture_xattr *
+fixture_xattr_named(zfs_fskit_remote_t *remote, const char *name)
+{
+	if (strcmp(name, ZFS_FSKIT_PROVENANCE) == 0) {
+		assert(remote->supports_provenance);
+		return (&remote->provenance);
+	}
+	if (strcmp(name, "com.apple.FinderInfo") == 0)
+		return (&remote->finder_info);
+	return (NULL);
+}
+
 int
 zfs_fskit_remote_getxattr(zfs_fskit_remote_t *remote, uint64_t object,
     const char *name, void *value, size_t *length)
@@ -2127,6 +2272,19 @@ zfs_fskit_remote_getxattr(zfs_fskit_remote_t *remote, uint64_t object,
 		return (fixture_parallel_xattr(remote->parallel_metadata,
 		    object, true, name, value, length));
 	assert(object == child_object);
+	struct fixture_xattr *attr = fixture_xattr_named(remote, name);
+	if (attr != NULL) {
+		if (!attr->present)
+			return (ENOATTR);
+		size_t capacity = *length;
+		*length = attr->length;
+		if (value == NULL)
+			return (0);
+		if (capacity < *length)
+			return (ERANGE);
+		memcpy(value, attr->bytes, *length);
+		return (0);
+	}
 	if (strcmp(name, "com.apple.metadata:_kMDItemUserTags") != 0)
 		return (ENOATTR);
 	size_t capacity = *length;
@@ -2147,13 +2305,25 @@ zfs_fskit_remote_listxattr(zfs_fskit_remote_t *remote, uint64_t object,
 		    object, false, NULL, value, length));
 	assert(object == child_object);
 	const char tag[] = "com.apple.metadata:_kMDItemUserTags";
+	const char provenance[] = ZFS_FSKIT_PROVENANCE;
+	const char finder[] = "com.apple.FinderInfo";
 	enum { otherCount = 5, otherLength = 112 };
 	size_t capacity = *length;
-	*length = sizeof (tag) + otherCount * (otherLength + 1);
+	*length = sizeof (tag) + otherCount * (otherLength + 1) +
+	    (remote->provenance.present ? sizeof (provenance) : 0) +
+	    (remote->finder_info.present ? sizeof (finder) : 0);
 	if (capacity < *length)
 		return (ERANGE);
 	memcpy(value, tag, sizeof (tag));
 	char *entry = (char *)value + sizeof (tag);
+	if (remote->provenance.present) {
+		memcpy(entry, provenance, sizeof (provenance));
+		entry += sizeof (provenance);
+	}
+	if (remote->finder_info.present) {
+		memcpy(entry, finder, sizeof (finder));
+		entry += sizeof (finder);
+	}
 	for (unsigned i = 0; i < otherCount; i++, entry += otherLength + 1) {
 		memset(entry, 'a' + i, otherLength);
 		entry[otherLength] = '\0';
@@ -2167,7 +2337,31 @@ int zfs_fskit_remote_setxattr(zfs_fskit_remote_t *r, uint64_t obj,
 	if (r->parallel_metadata != NULL)
 		return (fixture_parallel_setxattr(r->parallel_metadata, obj,
 		    name, val, len, flags));
-	return (ENOTSUP);
+	struct fixture_xattr *attr = fixture_xattr_named(r, name);
+	if (attr == NULL)
+		return (ENOTSUP);
+	assert(obj == child_object && len <= sizeof (attr->bytes));
+	if (flags == ZFS_FSKIT_XATTR_CREATE && attr->present)
+		return (EEXIST);
+	if (flags == ZFS_FSKIT_XATTR_REPLACE && !attr->present)
+		return (ENOATTR);
+	if (len != 0)
+		memcpy(attr->bytes, val, len);
+	attr->length = len;
+	attr->present = true;
+	return (0);
 }
 int zfs_fskit_remote_removexattr(zfs_fskit_remote_t *r, uint64_t obj,
-    const char *name) { return (ENOTSUP); }
+    const char *name)
+{
+	if (r->parallel_metadata != NULL)
+		return (ENOTSUP);
+	struct fixture_xattr *attr = fixture_xattr_named(r, name);
+	if (attr == NULL)
+		return (ENOTSUP);
+	assert(obj == child_object);
+	if (!attr->present)
+		return (ENOATTR);
+	attr->present = false;
+	return (0);
+}

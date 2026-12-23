@@ -285,6 +285,13 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
+Build 2436 lets a verified FSKit extension store the opaque
+`com.apple.provenance` value supplied by macOS on the ZFS object. Older
+AppleDouble values still use the system fallback when no native value
+exists. The service checks the extension's signing identity when opening
+the connection. Other clients cannot write or remove this key through
+the service. Install the matching extension, service and CLI together.
+
 On signed mounts of builds 2433 and 2434, FinderInfo could differ between
 two hard links even before a rename. macOS stored metadata in AppleDouble
 companions by filename. Build 2435 uses the standard FSKit xattr handler

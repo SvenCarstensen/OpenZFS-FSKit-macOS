@@ -18,7 +18,8 @@ check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-rpc-write-stream-test fskit-taskq-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h \
-	%D%/DirectoryRemainder.h
+	%D%/DirectoryRemainder.h \
+	%D%/XattrDiagnostics.h
 fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
 fskit_volume_test_CPPFLAGS = $(fskit_flags) -DZFS_FSKIT_NO_EXTENSION_MAIN
 fskit_volume_test_OBJCFLAGS = -fobjc-arc
@@ -70,7 +71,8 @@ zfs_fskit_disks_CPPFLAGS = -I$(srcdir)/cmd/os/macos/zfsd
 zfs_fskit_disks_CFLAGS = -Wall -Wextra -std=gnu99 -fblocks
 zfs_fskit_disks_LDFLAGS = -framework IOKit -framework CoreFoundation -framework DiskArbitration -framework Security
 
-zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c
+zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c \
+	cmd/os/macos/zfsd/fskit_extension_peer.h
 zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
 zfs_fskit_pool_CFLAGS = $(AM_CFLAGS) -fblocks
 zfs_fskit_pool_OBJCFLAGS = -fobjc-arc

@@ -10,6 +10,14 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+Build 2436 adds capability and companion tests for macOS provenance.
+The frontend uses in-memory fixtures, including an empty value and binary
+bytes. The RPC test expects ordinary clients to be denied writes and
+removals. The signed test combines FinderInfo and a resource fork on one
+inode and verifies both names after a rename, independent attribute
+removal and recreation, and read-only reimport. It records companion
+counts without setting provenance explicitly.
+
 Build 2435 exercises the standard FSKit xattr handler, hard links and a
 1 MiB resource fork across recovery and reimport. The [macOS CLI test](test_mac_metadata.py)
 runs against the isolated pool at the end of the suite. It compares native

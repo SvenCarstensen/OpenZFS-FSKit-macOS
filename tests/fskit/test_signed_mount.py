@@ -181,6 +181,8 @@ class DarwinMetadata:
         self.libc.fchflags.argtypes = [ctypes.c_int, ctypes.c_uint32]
         self.libc.fgetxattr.argtypes = self.libc.fsetxattr.argtypes = xattr_args
         self.libc.fgetxattr.restype = ctypes.c_ssize_t
+        self.libc.flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        self.libc.flistxattr.restype = ctypes.c_ssize_t
         self.libc.fremovexattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
         self.libc.copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
                                        ctypes.c_uint32]
@@ -224,6 +226,16 @@ class DarwinMetadata:
     def xattr_size(self, fd, name):
         return self.check(self.libc.fgetxattr(fd, name, None, 0, 0, 0),
                           f"Reading the size of {os.fsdecode(name)}")
+
+    def xattr_names(self, fd):
+        buf = ctypes.create_string_buffer(4096)
+        size = self.check(self.libc.flistxattr(fd, buf, len(buf), 0), "Listing extended attributes")
+        if size == 0:
+            return []
+        names = buf.raw[:size].split(b"\x00")
+        if names.pop() or b"" in names:
+            raise TestError("Invalid extended attribute name list.")
+        return names
 
     def remove_xattr(self, fd, name):
         self.check(self.libc.fremovexattr(fd, name, 0), f"Removing {os.fsdecode(name)}")
@@ -484,7 +496,7 @@ def verify_resource_fork_links(directory, names, metadata, payload, expected, be
     if (not os.path.samestat(*stats) or any(info.st_nlink != 2 for info in stats)
             or (before is not None and not os.path.samestat(before, stats[0]))):
         raise TestError("The resource fork hard links changed identity or link count.")
-    verify_no_appledouble_payload(directory, names)
+    return verify_no_appledouble_payload(directory, names)
 
 
 def verify_named_resource_forks(directory, names, expected):
@@ -550,6 +562,103 @@ def verify_resource_fork_rename(directory, read_only, metadata):
     verify_no_appledouble_payload(directory, (original, renamed, alias))
 
 
+def verify_combined_finder_info_and_list(directory, names, metadata, finder_info, resource_fork):
+    attributes = (FINDER_INFO_NAME, RESOURCE_FORK_NAME)
+    expected_names = sorted(attr for attr, value in zip(attributes, (finder_info, resource_fork))
+                            if value is not None)
+    listed = 0
+    for name in names:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            if finder_info is None:
+                try:
+                    metadata.xattr_size(fd, FINDER_INFO_NAME)
+                except OSError as error:
+                    if error.errno != errno.ENOATTR:
+                        raise
+                else:
+                    raise TestError(f"{name!r} still has FinderInfo after removal.")
+            else:
+                verify_finder_info(fd, name, metadata, finder_info)
+            try:
+                actual = metadata.xattr_names(fd)
+            except OSError as error:
+                if error.errno not in (errno.ENOTSUP, errno.ENOSYS):
+                    raise
+            else:
+                if sorted(attr for attr in actual if attr in attributes) != expected_names:
+                    raise TestError(f"{name!r} listed unexpected FinderInfo or resource fork names.")
+                listed += 1
+        finally:
+            os.close(fd)
+    if listed not in (0, len(names)):
+        raise TestError("Extended attribute listing was available through only one hard link.")
+    return listed != 0
+
+
+def verify_combined_metadata_rename(directory, read_only, metadata):
+    original = "combined-metadata-original"
+    alias = "combined-metadata-alias"
+    renamed = "combined-metadata-renamed"
+    payload = b"combined data fork\x00\xff"
+    finder_info = b"TEXTZFS " + bytes(24)
+    updated_finder_info = b"PDF ZFS " + bytes(24)
+    record = bytes(range(256))
+    resource_fork = b"".join(struct.pack(">I", i) + record for i in range(270))
+    updated_resource_fork = resource_fork[::-1] + b"\x00\xff"
+    sidecars = set()
+
+    def verify_links(names, finder, fork, before):
+        sidecars.update(verify_resource_fork_links(directory, names, metadata, payload, fork, before))
+        return verify_combined_finder_info_and_list(directory, names, metadata, finder, fork)
+
+    before = None
+    if not read_only:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(original, flags, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            metadata.set_finder_info(fd, finder_info)
+            metadata.set_xattr(fd, RESOURCE_FORK_NAME, resource_fork)
+            os.fsync(fd)
+            before = os.fstat(fd)
+        os.link(original, alias, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        names = (original, alias)
+        verify_links(names, finder_info, resource_fork, before)
+        fd = os.open(alias, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            metadata.remove_xattr(fd, RESOURCE_FORK_NAME)
+            os.fsync(fd)
+            verify_links(names, finder_info, None, before)
+            metadata.set_xattr(fd, RESOURCE_FORK_NAME, updated_resource_fork)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        verify_links(names, finder_info, updated_resource_fork, before)
+        fd = os.open(original, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            metadata.remove_xattr(fd, FINDER_INFO_NAME)
+            os.fsync(fd)
+            verify_links(names, None, updated_resource_fork, before)
+            metadata.set_finder_info(fd, updated_finder_info)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        verify_links(names, updated_finder_info, updated_resource_fork, before)
+        verify_names_absent(directory, (renamed,))
+        os.rename(original, renamed, src_dir_fd=directory, dst_dir_fd=directory)
+
+    names = (renamed, alias)
+    if not verify_links(names, updated_finder_info, updated_resource_fork, before):
+        print("Combined metadata xattr listing unavailable through both hard links.", file=sys.stderr)
+    verify_named_resource_forks(directory, names, updated_resource_fork)
+    verify_names_absent(directory, (original,))
+    sidecars.update(verify_no_appledouble_payload(directory, (original, renamed, alias)))
+    phase = "read-only" if read_only else "writable"
+    print(f"Combined metadata {phase} verification observed {len(sidecars)} system-only AppleDouble names.")
+
+
 def verify_unicode_file(directory, names, original, payload):
     for name in names:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
@@ -574,7 +683,7 @@ def verify_system_appledouble(directory, name):
     try:
         fd = os.open(companion, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     except FileNotFoundError:
-        return
+        return False
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not 82 <= info.st_size <= APPLEDOUBLE_MAX_SIZE:
@@ -596,7 +705,7 @@ def verify_system_appledouble(directory, name):
         raise TestError(f"{companion!r} contains resource fork data.")
 
     if finder_length == 32:
-        return
+        return True
     # macOS places the ATTR block after FinderInfo and its two alignment bytes.
     if fork_offset < 120 or any(data[82:84]):
         raise TestError(f"Invalid AppleDouble attribute header for {companion!r}.")
@@ -608,7 +717,7 @@ def verify_system_appledouble(directory, name):
     if count == 0:
         if length or any(data[120:total]):
             raise TestError(f"Unaccounted AppleDouble attribute data for {companion!r}.")
-        return
+        return True
 
     if start < 131:
         raise TestError(f"Truncated AppleDouble attribute entry for {companion!r}.")
@@ -620,11 +729,11 @@ def verify_system_appledouble(directory, name):
             or data[131:name_end] != b"com.apple.provenance\x00"
             or any(data[name_end:start]) or any(data[start + length:total])):
         raise TestError(f"Invalid or unexpected AppleDouble attribute data for {companion!r}.")
+    return True
 
 
 def verify_no_appledouble_payload(directory, names):
-    for name in names:
-        verify_system_appledouble(directory, name)
+    return {name for name in names if verify_system_appledouble(directory, name)}
 
 
 def make_legacy_appledouble(work, metadata):
@@ -802,6 +911,7 @@ class Fixture:
             verify_hardlinked_payload(fd, payload, self.metadata)
             verify_finder_info_rename(fd, read_only, self.metadata)
             verify_resource_fork_rename(fd, read_only, self.metadata)
+            verify_combined_metadata_rename(fd, read_only, self.metadata)
             if read_only:
                 create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 try:

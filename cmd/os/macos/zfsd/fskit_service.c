@@ -23,6 +23,7 @@
 #include "fskit_pool.h"
 #include "fskit_disks.h"
 #include "fskit_rpc.h"
+#include "fskit_extension_peer.h"
 
 static volatile sig_atomic_t stopping;
 static bool read_only;
@@ -168,7 +169,7 @@ legacy_companion(const char *pool, uint64_t parent, const char *name,
 	    &obj, &missing);
 	if (error)
 		return (error == ENOENT && missing ? 0 : error);
-	*fallback = 1;
+	*fallback = ZFS_FSKIT_COMPANION_LEGACY;
 	zfs_item_attrs_t attr;
 	error = zfs_fskit_getattr(pool, obj, &attr);
 	unsigned char data[4096];
@@ -179,7 +180,7 @@ legacy_companion(const char *pool, uint64_t parent, const char *name,
 	size_t actual = 0;
 	error = zfs_fskit_read(pool, obj, 0, sizeof (data), data, &actual);
 	if (!error && actual == sizeof (data) && provenance_only(data))
-		*fallback = 0;
+		*fallback = ZFS_FSKIT_COMPANION_PROVENANCE;
 	return (error);
 }
 
@@ -426,6 +427,7 @@ struct io_job {
 };
 
 struct io_window {
+	bool provenance;
 	pthread_mutex_t lock;
 	pthread_cond_t changed;
 	uint64_t submitted, replied;
@@ -647,6 +649,9 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	    !dot && !valid_component(q.name)) ||
 	    (q.op == FSR_RENAME && !valid_component(q.other)))
 		p.error = EINVAL;
+	else if ((q.op == FSR_SETXATTR || q.op == FSR_REMOVEXATTR) &&
+	    !strcmp(q.name, ZFS_FSKIT_PROVENANCE) && !w->provenance)
+		p.error = read_only ? EROFS : EPERM;
 	else
 		p.error = dispatch_request(pool, handles, &q, &p, data);
 	bool payload = !p.error && (q.op == FSR_READLINK ||
@@ -656,7 +661,8 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 }
 
 static int
-handshake(int fd, const char *pool, uint64_t guid, bool busy)
+handshake(int fd, const char *pool, uint64_t guid, bool busy,
+    bool *provenance)
 {
 	fsr_request_t q;
 	fsr_reply_t p = { .version = FSR_VERSION };
@@ -674,9 +680,14 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy)
 	else {
 		p.value[0] = guid;
 		p.value[1] = read_only;
+		/* Do not grant the new metadata write path to same-uid tools. */
+		if (q.op == FSR_OPEN)
+			p.value[2] = fskit_verified_extension_peer(fd);
 	}
 	if (fsr_send(fd, &p, sizeof (p)) || p.error || q.op != FSR_OPEN)
 		return (-1);
+	/* Probes and rejected connections must not affect the active peer. */
+	*provenance = p.value[2] != 0;
 	return (fd);
 }
 
@@ -873,7 +884,8 @@ serve(const char *pool, uint64_t guid)
 				err = errno;
 				break;
 			}
-			if (handshake(fd, pool, guid, fds[1].fd >= 0) < 0) {
+			if (handshake(fd, pool, guid, fds[1].fd >= 0,
+			    &window.provenance) < 0) {
 				close(fd);
 			} else {
 				avl_create(&handles, compare_handles,

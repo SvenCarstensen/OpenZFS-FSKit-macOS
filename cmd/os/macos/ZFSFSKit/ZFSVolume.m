@@ -6,6 +6,7 @@
 #import "ZFSVolume.h"
 #import "VolumeLabel.h"
 #import "DirectoryRemainder.h"
+#import "XattrDiagnostics.h"
 #include <errno.h>
 #include <limits.h>
 #include <os/log.h>
@@ -25,6 +26,7 @@
 @property (nonatomic) NSUInteger waitingReaders;
 @property (nonatomic) BOOL retiring;
 @property (nonatomic) BOOL hasCompanion;
+@property (nonatomic) BOOL hasProvenanceCompanion;
 @property (nonatomic, strong) NSData *finalAttributes;
 @property (nonatomic) int finalAttributeError;
 @end
@@ -170,6 +172,8 @@ struct lookup_attributes {
 	BOOL _isURLVolume;
 	BOOL _readOnly;
 	BOOL _finished;
+	BOOL _nativeProvenance;
+	XattrDiagnostics _xattrDiagnostics;
 	dispatch_group_t _activeIO;
 	NSObject *_attributeGate;
 	atomic_uint_fast64_t _localStale, _remoteStale, _queuedAttributes;
@@ -210,6 +214,7 @@ struct lookup_attributes {
 		_poolName = [poolName copy];
 		_poolGUID = poolGUID;
 		_remote = remote;
+		_nativeProvenance = remote && zfs_fskit_remote_provenance(remote);
 		_isURLVolume = remote != NULL;
 		_readOnly = remote == NULL || readOnly ||
 		    zfs_fskit_remote_readonly(remote);
@@ -437,6 +442,7 @@ struct lookup_attributes {
 		[_items removeAllObjects];
 		[_pendingReclaims removeAllObjects];
 		_finished = YES;
+		report_xattr_summary(&_xattrDiagnostics);
 		return (0);
 	}
 }
@@ -817,7 +823,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		if (rc == 0 && item == nil) {
 			uint64_t child = 0;
 			zfs_item_attrs_t raw = {0};
-			bool missing = false, companion = false;
+			bool missing = false;
+			zfs_fskit_companion_t companion = ZFS_FSKIT_COMPANION_NONE;
 			char stored[ZFS_FSKIT_NAME_SIZE];
 			if (_remote != NULL) {
 				rc = zfs_fskit_remote_lookup_resolved(_remote,
@@ -837,8 +844,10 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				if (strcmp(component, stored) != 0)
 					name = [FSFileName nameWithCString:stored];
 				item = [self itemForObject:child parent:parent ? 0 : dir.object];
-				if (companion)
+				if (companion == ZFS_FSKIT_COMPANION_LEGACY)
 					item.hasCompanion = YES;
+				else if (companion == ZFS_FSKIT_COMPANION_PROVENANCE)
+					item.hasProvenanceCompanion = YES;
 				if (raw.obj_id == child)
 					[self cacheAttributes:&raw];
 			}
@@ -1094,7 +1103,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemScreenCaptureGlobalRect"],
 		    [FSFileName nameWithCString:"com.apple.TextEncoding"],
 		    [FSFileName nameWithCString:"com.apple.lastuseddate#PS"],
-		    [FSFileName nameWithCString:"com.apple.quarantine"]
+		    [FSFileName nameWithCString:"com.apple.quarantine"],
+		    [FSFileName nameWithCString:ZFS_FSKIT_PROVENANCE]
 		];
 	});
 	return (names);
@@ -1108,32 +1118,46 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 
 - (FSFileName *)supportedXattr:(NSData *)data
 {
+	if (!_nativeProvenance && [data isEqualToData:
+	    [FSFileName nameWithCString:ZFS_FSKIT_PROVENANCE].data])
+		return (nil);
 	for (FSFileName *name in [self nativeXattrNames])
 		if ([data isEqualToData:name.data])
 			return (name);
 	return (nil);
 }
 
+/* Older mounts could leave a provenance-only AppleDouble file. Keep
+ * that key with its existing owner without redirecting Finder metadata. */
+- (BOOL)hasCompanionForKey:(const char *)key item:(ZFSItem *)item
+{
+	return (item.hasCompanion || (item.hasProvenanceCompanion &&
+	    !strcmp(key, ZFS_FSKIT_PROVENANCE)));
+}
+
 - (NSData *)readXattr:(FSFileName *)name ofItem:(FSItem *)item error:(int *)err
 {
 	zfs_fskit_remote_t *remote;
 	uint64_t object;
-	BOOL companion;
+	BOOL companion, fallback = NO;
 	char key[NAME_MAX + 1];
 	@synchronized (self) {
 		ZFSItem *live = [self liveItem:item];
 		remote = _remote;
 		if (live == nil || remote == NULL) {
 			*err = live == nil ? ESTALE : ENOTSUP;
+			if (name)
+				record_xattr_event(&_xattrDiagnostics, "get", name, *err, NO);
 			return (nil);
 		}
 		if (name && (![self supportedXattr:name.data] ||
 		    copy_component(name, key, NO))) {
 			*err = [self isPrivateXattr:name] ? ENOATTR : ENOTSUP;
+			record_xattr_event(&_xattrDiagnostics, "get", name, *err, YES);
 			return (nil);
 		}
 		object = live.object;
-		companion = live.hasCompanion;
+		companion = name && [self hasCompanionForKey:key item:live];
 		dispatch_group_enter(_activeIO);
 	}
 
@@ -1152,8 +1176,10 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		}
 		/* Do not shadow a companion left by an older mount. Never
 		 * convert real read failures to a successful fallback. */
-		if (companion && *err == ENOATTR)
+		if (companion && *err == ENOATTR) {
+			fallback = YES;
 			*err = ENOTSUP;
+		}
 		if (*err != 0)
 			return (nil);
 		if (len > limit || (name && !strcmp(key, "com.apple.FinderInfo") &&
@@ -1164,6 +1190,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		return ([NSData dataWithBytes:buffer length:len]);
 	} @finally {
 		free(buffer);
+		if (name)
+			record_xattr_event(&_xattrDiagnostics, "get", name, *err, fallback);
 		dispatch_group_leave(_activeIO);
 	}
 }
@@ -1195,12 +1223,17 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			[names addObject:name];
 		n += len + 1;
 	}
+	BOOL fallback = NO;
 	if (!rc && !names.count) {
 		@synchronized (self) {
-			if ([self liveItem:item].hasCompanion)
+			ZFSItem *live = [self liveItem:item];
+			fallback = live.hasCompanion ||
+			    (_nativeProvenance && live.hasProvenanceCompanion);
+			if (fallback)
 				rc = ENOTSUP;
 		}
 	}
+	record_xattr_event(&_xattrDiagnostics, "list", nil, rc, fallback);
 	reply(rc ? nil : names, posix_error(rc));
 }
 
@@ -1215,17 +1248,21 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		char key[NAME_MAX + 1];
 		if (!rc && !live)
 			rc = ESTALE;
-		if (!rc && ![self supportedXattr:name.data])
+		BOOL fallback = NO;
+		if (!rc && ![self supportedXattr:name.data]) {
 			rc = [self isPrivateXattr:name] ? EPERM : ENOTSUP;
+			fallback = rc == ENOTSUP;
+		}
 		if (!rc)
 			rc = copy_component(name, key, NO);
-		if (!rc && live.hasCompanion) {
+		if (!rc && [self hasCompanionForKey:key item:live]) {
 			size_t length = 0;
 			rc = zfs_fskit_remote_getxattr(_remote, live.object, key,
 			    NULL, &length);
-			if (rc == ENOATTR)
+			if (rc == ENOATTR) {
+				fallback = YES;
 				rc = ENOTSUP;
-			else if (rc == ENOTSUP)
+			} else if (rc == ENOTSUP)
 				rc = EPERM;
 		}
 		if (!rc && policy == FSSetXattrPolicyDelete) {
@@ -1257,6 +1294,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				[self invalidateMetadataIfRemoteFailed];
 			}
 		}
+		record_xattr_event(&_xattrDiagnostics,
+		    policy == FSSetXattrPolicyDelete ? "delete" : "set", name, rc, fallback);
 		reply(posix_error(rc));
 	}
 }

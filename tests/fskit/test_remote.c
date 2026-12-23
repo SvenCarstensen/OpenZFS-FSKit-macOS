@@ -225,7 +225,8 @@ test_provenance_companion(zfs_fskit_remote_t *r, uint64_t dir,
 		uint64_t found;
 		zfs_item_attrs_t attr;
 		char stored[ZFS_FSKIT_NAME_SIZE];
-		bool absent, fallback = false;
+		bool absent;
+		zfs_fskit_companion_t fallback = ZFS_FSKIT_COMPANION_NONE;
 		size_t actual;
 		if (i && !mutation[i]) {
 			bytes[103] = bytes[127] = 0;
@@ -238,7 +239,8 @@ test_provenance_companion(zfs_fskit_remote_t *r, uint64_t dir,
 		REQUIRE(actual == sizeof (bytes));
 		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, name, &found,
 		    &attr, &absent, stored, &fallback), 0);
-		REQUIRE(found == owner && !absent && fallback == (mutation[i] != 0));
+		REQUIRE(found == owner && !absent && fallback == (mutation[i] ?
+		    ZFS_FSKIT_COMPANION_LEGACY : ZFS_FSKIT_COMPANION_PROVENANCE));
 		if (mutation[i])
 			bytes[mutation[i]] ^= 1;
 	}
@@ -293,12 +295,13 @@ test_unicode_names(zfs_fskit_remote_t *r, uint64_t parent)
 		    sizeof (sibling) - 2);
 		uint64_t sidecar;
 		zfs_item_attrs_t attr;
-		bool missing, companion = false;
+		bool missing;
+		zfs_fskit_companion_t companion = ZFS_FSKIT_COMPANION_NONE;
 		EXPECT(zfs_fskit_remote_create(r, dir, sibling, S_IFREG | 0600,
 		    getuid(), getgid(), &sidecar), 0);
 		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, alternate,
 		    &found, &attr, &missing, resolved, &companion), 0);
-		REQUIRE(!missing && companion && found == obj);
+		REQUIRE(!missing && companion == ZFS_FSKIT_COMPANION_LEGACY && found == obj);
 		test_provenance_companion(r, dir, alternate, sidecar, obj);
 		EXPECT(zfs_fskit_remote_remove(r, dir, sibling, sidecar), 0);
 		EXPECT(zfs_fskit_remote_reclaim(r, sidecar), 0);
@@ -623,12 +626,17 @@ main(int argc, char **argv)
 	EXPECT(zfs_fskit_remote_open(pool, guid, &r), 0);
 	EXPECT(zfs_fskit_remote_open(pool, guid, &other), EBUSY);
 	REQUIRE(zfs_fskit_remote_readonly(r) == read_only);
+	REQUIRE(!zfs_fskit_remote_provenance(r));
 	EXPECT(zfs_fskit_remote_statfs(r, &a, &b, &c, &d), 0);
 	REQUIRE(a && b && c && d);
 	EXPECT(zfs_fskit_remote_getattr(r, 1, &attr), ESTALE);
 	EXPECT(zfs_fskit_remote_root_obj(r, &root), 0);
 	EXPECT(zfs_fskit_remote_getattr(r, root, &attr), 0);
 	REQUIRE(S_ISDIR(attr.mode));
+	EXPECT(zfs_fskit_remote_setxattr(r, root, ZFS_FSKIT_PROVENANCE,
+	    "fixture", 7, 0), read_only ? EROFS : EPERM);
+	EXPECT(zfs_fskit_remote_removexattr(r, root, ZFS_FSKIT_PROVENANCE),
+	    read_only ? EROFS : EPERM);
 	EXPECT(zfs_fskit_remote_lookup(r, root, "../bad", &obj), EINVAL);
 	for (size_t i = 0; i < sizeof (expected); i++)
 		expected[i] = (unsigned char)(i * 13 + i / 123);

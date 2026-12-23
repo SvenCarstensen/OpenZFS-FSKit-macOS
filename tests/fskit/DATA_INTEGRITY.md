@@ -21,6 +21,26 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2436
+
+The signed URL mount accepts the provenance bytes supplied by macOS.
+The service verifies the peer audit token, signing team, bundle identifier,
+runtime protections and FSKit entitlements once per open connection. It
+rejects changes to this key from ordinary RPC clients. The extension does
+not interpret provenance or use it to authorize access.
+
+When a native value is absent, a recognized provenance-only companion
+selects the system fallback for that key. FinderInfo and the resource fork
+can still use native storage. Other legacy layouts retain the broader
+fallback. No existing companion is migrated or removed by the driver.
+Unsupported attributes and legacy fallback can still return ENOTSUP.
+
+The extension logs per-volume aggregate counts for reads, writes, deletes,
+missing values, fallback and other errors. Progress records use fixed
+attribute classes at powers of two. Compare the summary after clean
+unmount with the FSKit connector errors for the same time interval.
+Do not infer a lost file or a particular attribute from errno alone.
+
 ## Development build 2435
 
 The build 2434 limited handler still produced different FinderInfo values

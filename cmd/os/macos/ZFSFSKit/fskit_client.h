@@ -14,6 +14,7 @@ int zfs_fskit_remote_probe(const char *, uint64_t *);
 /* Probe access without holding the service's single volume connection. */
 int zfs_fskit_remote_probe_access(const char *, uint64_t *, bool *);
 int zfs_fskit_remote_open(const char *, uint64_t, zfs_fskit_remote_t *_Nullable *_Nonnull);
+bool zfs_fskit_remote_provenance(const zfs_fskit_remote_t *);
 bool zfs_fskit_remote_readonly(const zfs_fskit_remote_t *);
 bool zfs_fskit_remote_failed(const zfs_fskit_remote_t *);
 void zfs_fskit_remote_close(zfs_fskit_remote_t *_Nullable);
@@ -29,7 +30,8 @@ int zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t *, zfs_item_attrs_t *, bool *);
 /* Resolved outputs hold ZFS_FSKIT_NAME_SIZE bytes including the NUL. */
 int zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *, uint64_t, const char *,
-    uint64_t *, zfs_item_attrs_t *, bool *, char *, bool *_Nullable);
+    uint64_t *, zfs_item_attrs_t *, bool *, char *,
+    zfs_fskit_companion_t *_Nullable);
 int zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *, uint64_t, uint64_t,
     zfs_dirent_t *, zfs_item_attrs_t *_Nullable);
 int zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *, uint64_t, uint64_t,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: CDDL-1.0
 #define FSKIT_NO_POSIX_WRAPPER
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/param.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -13,7 +14,7 @@
 
 struct zfs_fskit_remote {
 	int fd;
-	bool read_only;
+	bool read_only, provenance;
 	atomic_bool failed;
 	pthread_mutex_t send_lock, reply_lock;
 	pthread_cond_t turn;
@@ -147,6 +148,12 @@ zfs_fskit_remote_failed(const zfs_fskit_remote_t *r)
 }
 
 bool
+zfs_fskit_remote_provenance(const zfs_fskit_remote_t *r)
+{
+	return (r->provenance);
+}
+
+bool
 zfs_fskit_remote_readonly(const zfs_fskit_remote_t *r)
 {
 	return (r->read_only);
@@ -196,19 +203,21 @@ begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_onl
 		return (err);
 	}
 	r->fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (r->fd < 0 || connect(r->fd, (struct sockaddr *)&un, sizeof (un)))
+	if (r->fd < 0 || fcntl(r->fd, F_SETFD, FD_CLOEXEC) < 0 ||
+	    connect(r->fd, (struct sockaddr *)&un, sizeof (un)))
 		err = errno;
 	if (!err)
 		err = fsr_check_peer(r->fd);
 	if (!err)
 		err = exchange(r, &q, &p, NULL, NULL);
-	if (!err && p.value[1] > 1)
+	if (!err && (p.value[1] > 1 || p.value[2] > 1 || (!out && p.value[2])))
 		err = EPROTO;
 	if (!err && (!p.value[0] || (out && *guid != p.value[0])))
 		err = ESTALE;
 	if (!err) {
 		*guid = p.value[0];
 		r->read_only = p.value[1] != 0;
+		r->provenance = p.value[2] != 0;
 		if (read_only)
 			*read_only = r->read_only;
 	}
@@ -310,7 +319,7 @@ zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *r, uint64_t dir,
 int
 zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *r, uint64_t dir,
     const char *name, uint64_t *obj, zfs_item_attrs_t *attr, bool *absent,
-    char *resolved, bool *sidecar)
+    char *resolved, zfs_fskit_companion_t *sidecar)
 {
 	fsr_reply_t p = {0};
 	fsr_request_t q = { .op = FSR_LOOKUP, .obj = dir,
@@ -323,12 +332,13 @@ zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *r, uint64_t dir,
 		*absent = err == ENOENT && p.value[1] == 1;
 		return (err);
 	}
-	if (!p.value[0] || p.value[1] || p.value[2] > 1 ||
+	if (!p.value[0] || p.value[1] ||
+	    p.value[2] > ZFS_FSKIT_COMPANION_PROVENANCE ||
 	    (p.attr.obj_id && p.attr.obj_id != p.value[0]))
 		return (EPROTO);
 	(void) strlcpy(resolved, p.dirent.name, ZFS_FSKIT_NAME_SIZE);
 	if (sidecar)
-		*sidecar = p.value[2] != 0;
+		*sidecar = (zfs_fskit_companion_t)p.value[2];
 	*obj = p.value[0];
 	*attr = p.attr;
 	return (0);
