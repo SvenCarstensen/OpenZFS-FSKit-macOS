@@ -29,7 +29,7 @@ int zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *, uint64_t, const char *,
     uint64_t *, zfs_item_attrs_t *, bool *);
 /* Resolved outputs hold ZFS_FSKIT_NAME_SIZE bytes including the NUL. */
 int zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *, uint64_t, const char *,
-    uint64_t *, zfs_item_attrs_t *, bool *, char *);
+    uint64_t *, zfs_item_attrs_t *, bool *, char *, bool *_Nullable);
 int zfs_fskit_remote_readdir_next(zfs_fskit_remote_t *, uint64_t, uint64_t,
     zfs_dirent_t *, zfs_item_attrs_t *_Nullable);
 int zfs_fskit_remote_readdir_batch(zfs_fskit_remote_t *, uint64_t, uint64_t,

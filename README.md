@@ -285,12 +285,13 @@ mount rules or the visibility of any drive.
 
 ## Finder copies
 
-On a mounted build 2433 volume, FinderInfo written through one hard link
-was missing through the other. Only one name had an AppleDouble companion.
-Keep existing `._` files and verify metadata through every name before
-discarding the source. Development build 2434 reports limited extended
-attribute support on individual URL volume items. Its callback tests pass,
-but the change still needs verification through a signed macOS mount.
+On signed mounts of builds 2433 and 2434, FinderInfo could differ between
+two hard links even before a rename. macOS stored metadata in AppleDouble
+companions by filename. Build 2435 uses the standard FSKit xattr handler
+and stores supported metadata on the underlying ZFS object. Keep existing
+`._` companions and verify metadata through each name before discarding
+the source. Older aliases may already contain conflicting values. There is
+no automatic merge or migration.
 
 Build 2433 accepts creation times with nanosecond precision and the
 `UF_HIDDEN` and `UF_NODUMP` flags for files, directories and symbolic
@@ -392,10 +393,37 @@ metadata, last-used dates and quarantine data in ZFS system attributes.
 The packed attribute set must fit the ZFS SA limit.
 The service can read legacy directory attributes. In build 2434 a long key
 in such a directory no longer interrupts the listing of supported names.
-This path leaves the legacy entries unchanged. The extension advertises
-only the supported names to FSKit. Resource
-forks and other names are outside its native support. There is no automatic
-migration of existing AppleDouble files. Keep them with their data files.
+With extended attributes enabled, build 2435 stores `com.apple.ResourceFork`
+in the file's ZPL attribute directory. It supports whole values on regular
+files up to 1 MiB. Other individual values and lists are bounded at 64 KiB.
+Larger forks and ambiguous layouts can prevent changes or deletion. Keep
+the original file if a copy program reports any error. The endpoint for
+named streams (`..namedfork/rsrc`) depends on the macOS mount.
+
+### Preserving a macOS ACL
+
+With a matching standalone service running on a **disposable, unmounted**
+pool, the file CLI supports an explicit round trip for a regular file in
+the pool root. The service permits one client at a time. Never start a
+second service for an imported pool.
+
+```sh
+zfs-fskit-files put-mac POOL /absolute/path/source sample
+zfs-fskit-files get-mac POOL sample /absolute/path/new-file
+```
+
+These commands check FinderInfo, the resource fork and an ordered macOS
+ACL backup. Both require a new destination. The local restore starts
+with owner-only permissions and suppresses inherited access. Use
+`get-mac` only with trusted files because restoring an ACL can grant
+access. Ownership, original mode, directory trees, other xattrs and
+timestamps are outside this transfer. Check the reported error and the
+destination if a restore fails. Plain `put` and `get` transfer file data.
+
+FSKit on the tested macOS 27 SDK has no native ACL attribute interface.
+The private backup has no effect on access to the mounted file. Finder
+and rsync do not create or restore these backups automatically. Do not rely
+on this volume to enforce macOS ACLs. See the [Apple developer discussion](https://developer.apple.com/forums/thread/841771).
 
 The local protocol has changed. Update the service, client tools and
 extension together after copying finishes and the pool exports cleanly.

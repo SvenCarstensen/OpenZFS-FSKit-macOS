@@ -180,7 +180,7 @@ expect_resolved_name(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
 	uint64_t found;
 	bool absent;
 	EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, name, &found, &attr,
-	    &absent, resolved), 0);
+	    &absent, resolved, NULL), 0);
 	REQUIRE(!absent && found == expected_obj &&
 	    !strncmp(resolved, expected_name, sizeof (resolved)));
 }
@@ -229,6 +229,22 @@ test_unicode_names(zfs_fskit_remote_t *r, uint64_t parent)
 		REQUIRE(actual == sizeof (payload));
 		expect_resolved_name(r, dir, name, obj, name);
 		expect_resolved_name(r, dir, alternate, obj, name);
+		char sibling[ZFS_FSKIT_NAME_SIZE] = "._", resolved[ZFS_FSKIT_NAME_SIZE];
+		REQUIRE(strlcpy(sibling + 2, name, sizeof (sibling) - 2) <
+		    sizeof (sibling) - 2);
+		uint64_t sidecar;
+		zfs_item_attrs_t attr;
+		bool missing, companion = false;
+		EXPECT(zfs_fskit_remote_create(r, dir, sibling, S_IFREG | 0600,
+		    getuid(), getgid(), &sidecar), 0);
+		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, alternate,
+		    &found, &attr, &missing, resolved, &companion), 0);
+		REQUIRE(!missing && companion && found == obj);
+		EXPECT(zfs_fskit_remote_remove(r, dir, sibling, sidecar), 0);
+		EXPECT(zfs_fskit_remote_reclaim(r, sidecar), 0);
+		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, alternate,
+		    &found, &attr, &missing, resolved, &companion), 0);
+		REQUIRE(!missing && !companion && found == obj);
 		EXPECT(zfs_fskit_remote_create(r, dir, alternate, S_IFREG | 0600,
 		    getuid(), getgid(), &found), EEXIST);
 		EXPECT(zfs_fskit_remote_readdir_batch(r, dir, 0, false, entries,
@@ -610,6 +626,10 @@ main(int argc, char **argv)
 		    expected, 32, ZFS_FSKIT_XATTR_CREATE), 0);
 		EXPECT(zfs_fskit_remote_setxattr(r, obj, "com.apple.FinderInfo",
 		    expected, 32, ZFS_FSKIT_XATTR_CREATE), EEXIST);
+		EXPECT(zfs_fskit_remote_setxattr(r, obj, ZFS_FSKIT_RESOURCE_FORK,
+		    expected, ZFS_FSKIT_RESOURCE_FORK_MAX + 1, 0), E2BIG);
+		EXPECT(zfs_fskit_remote_setxattr(r, obj, ZFS_FSKIT_RESOURCE_FORK,
+		    expected, ZFS_FSKIT_RESOURCE_FORK_MAX, ZFS_FSKIT_XATTR_CREATE), 0);
 		EXPECT(zfs_fskit_remote_set_metadata(r, obj, &metadata, &attr), 0);
 		REQUIRE(attr.size == sizeof (expected));
 		EXPECT(zfs_fskit_remote_rename(r, dir, "part", obj, root, "data",
@@ -658,7 +678,20 @@ main(int argc, char **argv)
 	    &attr_len), 0);
 	REQUIRE(attr_len == 32 && !memcmp(got, expected, attr_len));
 	EXPECT(zfs_fskit_remote_listxattr(r, obj, NULL, &attr_len), 0);
-	REQUIRE(attr_len == sizeof ("com.apple.FinderInfo"));
+	REQUIRE(attr_len == sizeof ("com.apple.FinderInfo") +
+	    sizeof (ZFS_FSKIT_RESOURCE_FORK));
+	EXPECT(zfs_fskit_remote_getxattr(r, obj, ZFS_FSKIT_RESOURCE_FORK,
+	    NULL, &attr_len), 0);
+	REQUIRE(attr_len == ZFS_FSKIT_RESOURCE_FORK_MAX);
+	attr_len = ZFS_FSKIT_XATTR_MAX;
+	EXPECT(zfs_fskit_remote_getxattr(r, obj, ZFS_FSKIT_RESOURCE_FORK,
+	    got, &attr_len), ERANGE);
+	REQUIRE(attr_len == ZFS_FSKIT_RESOURCE_FORK_MAX);
+	memset(got, 0, sizeof (got));
+	EXPECT(zfs_fskit_remote_getxattr(r, obj, ZFS_FSKIT_RESOURCE_FORK,
+	    got, &attr_len), 0);
+	REQUIRE(attr_len == ZFS_FSKIT_RESOURCE_FORK_MAX &&
+	    !memcmp(got, expected, attr_len));
 	if (read_only) {
 		EXPECT(zfs_fskit_remote_set_metadata(r, obj, &metadata, &attr),
 		    EROFS);

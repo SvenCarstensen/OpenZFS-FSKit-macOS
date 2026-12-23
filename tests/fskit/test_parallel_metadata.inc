@@ -17,7 +17,7 @@ static const char metadata_tag[] = "com.apple.metadata:_kMDItemUserTags";
 static const char metadata_info[] = "com.apple.FinderInfo";
 static const char metadata_quarantine[] = "com.apple.quarantine";
 static const char metadata_list_with_unsupported[] =
-    "com.apple.FinderInfo\0com.apple.ResourceFork";
+    "com.apple.FinderInfo\0org.openzfs.fskit.macos.acl";
 
 static int
 fixture_parallel_xattr(struct fixture_parallel_metadata *fixture, uint64_t object,
@@ -121,13 +121,13 @@ test_object_metadata_cache(ZFSVolume *volume, zfs_fskit_remote_t *remote,
 		^{
 			[volume setXattrNamed:tag toData:payload onItem:child
 			    policy:FSSetXattrPolicyAlwaysSet replyHandler:^(NSError *error) {
-				expect_error(error, ENOTSUP);
+				expect_error(error, EPERM);
 			}];
 		},
 		^{
 			[volume setXattrNamed:tag toData:nil onItem:child
 			    policy:FSSetXattrPolicyDelete replyHandler:^(NSError *error) {
-				expect_error(error, ENOTSUP);
+				expect_error(error, EPERM);
 			}];
 		},
 	};

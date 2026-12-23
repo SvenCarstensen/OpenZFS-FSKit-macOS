@@ -140,4 +140,8 @@ if Path(sys.argv[1]).read_bytes() != bytes((i * 13 + i // 123) & 255 for i in ra
     raise SystemExit("Incorrect CLI payload after recovery")
 PYTHON
 stop_service
+service_mode=serve
+start_service "$@"
+python3 "$suite/test_mac_metadata.py" ./zfs-fskit-files fskit_lab --work-dir "$work"
+stop_service
 echo "FSKit four-file RAIDZ1 tests passed."

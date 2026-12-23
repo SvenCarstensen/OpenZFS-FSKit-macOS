@@ -147,6 +147,23 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		    zfs_fskit_lookup_resolved(pool, q->obj, q->name, v,
 		    &absent, p->dirent.name);
 		v[1] = absent;
+		/* Preserve earlier AppleDouble metadata. A companion is only
+		 * a hint for fallback, never an object handle or a file to edit. */
+		if (!err && q->op == FSR_LOOKUP && (q->flags & FSR_LOOKUP_SIDECAR) &&
+		    strcmp(q->name, ".") && strcmp(q->name, "..") &&
+		    strncmp(p->dirent.name, "._", 2) &&
+		    strlen(p->dirent.name) <= ZFS_FSKIT_NAME_SIZE - 3) {
+			char companion[ZFS_FSKIT_NAME_SIZE] = "._";
+			(void) strlcpy(companion + 2, p->dirent.name,
+			    sizeof (companion) - 2);
+			uint64_t ignored;
+			bool missing = false;
+			int status = zfs_fskit_lookup_checked(pool, q->obj,
+			    companion, &ignored, &missing);
+			if (status && !(status == ENOENT && missing))
+				return (status);
+			v[2] = status == 0;
+		}
 		return (err ? err : remember(pool, handles, *v, NULL, 0,
 		    &p->attr));
 	}
@@ -187,7 +204,8 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		int err = q->op == FSR_GETXATTR ?
 		    zfs_fskit_getxattr(pool, q->obj, q->name, buf, &len) :
 		    zfs_fskit_listxattr(pool, q->obj, buf, &len);
-		if (len > ZFS_FSKIT_XATTR_MAX)
+		if (len > zfs_fskit_xattr_limit(q->op == FSR_GETXATTR ?
+		    q->name : NULL))
 			return (E2BIG);
 		if (!err && buf && len > q->length)
 			return (EIO);
@@ -517,15 +535,16 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	    q.op != FSR_LISTXATTR && q.op != FSR_SETXATTR &&
 	    !metadata) ||
 	    (metadata && q.length != header) ||
-	    ((q.op == FSR_GETXATTR || q.op == FSR_LISTXATTR ||
-	    q.op == FSR_SETXATTR) && q.length > ZFS_FSKIT_XATTR_MAX) ||
+	    !memchr(q.name, 0, sizeof (q.name)) ||
+	    (q.op == FSR_LISTXATTR && q.length > ZFS_FSKIT_XATTR_MAX) ||
+	    ((q.op == FSR_GETXATTR || q.op == FSR_SETXATTR) &&
+	    q.length > zfs_fskit_xattr_limit(q.name)) ||
 	    (q.op == FSR_READDIR_BATCH && (!q.length ||
 	    q.length % sizeof (zfs_readdir_entry_t) ||
 	    (q.flags & ~FSR_READDIR_ATTRS))) ||
 	    (q.op == FSR_READLINK && (!q.length || q.length > FSR_MAX_LINK)) ||
 	    (q.op == FSR_SYMLINK && (q.length <= header ||
 	    q.length > header + FSR_MAX_LINK)) ||
-	    !memchr(q.name, 0, sizeof (q.name)) ||
 	    !memchr(q.other, 0, sizeof (q.other)))
 		return (EPROTO);
 	bool io = stream || q.op == FSR_READ || q.op == FSR_WRITE ||

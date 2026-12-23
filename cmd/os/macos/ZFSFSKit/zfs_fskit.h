@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 #include <time.h>
 #include <sys/types.h>	/* off_t */
 #include <sys/stat.h>	/* UF_* flags */
@@ -344,17 +345,30 @@ int zfs_fskit_reclaim(const char *_Nonnull pool, uint64_t obj);
 int zfs_fskit_drain_unlinked(const char *_Nonnull pool);
 
 #define	ZFS_FSKIT_XATTR_MAX	(64U * 1024U)
+#define	ZFS_FSKIT_RESOURCE_FORK	"com.apple.ResourceFork"
+#define	ZFS_FSKIT_RESOURCE_FORK_MAX	(1024U * 1024U)
+#define	ZFS_FSKIT_ACL_BACKUP	"org.openzfs.fskit.macos.acl"
 #define	ZFS_FSKIT_XATTR_NAME_MAX	127U
 #define	ZFS_FSKIT_XATTR_CREATE	1U
 #define	ZFS_FSKIT_XATTR_REPLACE	2U
+
+/* A resource fork is a separate file. Keep ordinary attributes and
+ * the aggregate list of names bounded independently. */
+static inline size_t
+zfs_fskit_xattr_limit(const char *_Nullable name)
+{
+	return (name != NULL && strcmp(name, ZFS_FSKIT_RESOURCE_FORK) == 0 ?
+	    ZFS_FSKIT_RESOURCE_FORK_MAX : ZFS_FSKIT_XATTR_MAX);
+}
 
 /*
  * GET and LIST take a size query when the buffer is NULL. Otherwise *size
  * is the buffer capacity on entry. Success and ERANGE report the required
  * size. LIST contains consecutive NUL-terminated names. The packed SA,
  * including its encoding overhead, is subject to a separate ZFS limit.
- * SET accepts zero, CREATE, or REPLACE. Mutations require xattr=sa.
- * Legacy directory attributes are readable and return ENOTSUP on changes.
+ * SET accepts zero, CREATE, or REPLACE. Inline writes require xattr=sa.
+ * The resource fork uses an xattr directory. Other directory-backed
+ * attributes remain read-only.
  */
 int zfs_fskit_getxattr(const char *_Nonnull pool, uint64_t obj,
     const char *_Nonnull name, void *_Nullable value, size_t *_Nonnull size);

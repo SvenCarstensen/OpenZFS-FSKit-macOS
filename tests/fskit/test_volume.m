@@ -50,8 +50,29 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 		CHECK(!err && attrs.count == 1 && [attrs[0].data isEqualToData:tag.data]);
 		called++;
 	}];
-	[volume setXattrNamed:fork toData:value onItem:file policy:FSSetXattrPolicyAlwaysSet
-	    replyHandler:^(NSError *err) { CHECK(err.code == ENOTSUP); called++; }];
+	CHECK(![volume respondsToSelector:@selector(supportedXattrNamesForItem:)]);
+	CHECK(volume.maximumXattrSize == 1024 * 1024);
+	NSMutableData *stream = [NSMutableData dataWithLength:70001];
+	memset(stream.mutableBytes, 0x9c, stream.length);
+	[volume setXattrNamed:fork toData:stream onItem:file policy:FSSetXattrPolicyMustCreate
+	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
+	[volume getXattrNamed:fork ofItem:file replyHandler:^(NSData *x, NSError *err) {
+		CHECK(!err && [x isEqualToData:stream]); called++;
+	}];
+	[volume listXattrsOfItem:file replyHandler:^(NSArray<FSFileName *> *attrs, NSError *err) {
+		CHECK(!err && attrs.count == 2 &&
+		    [[attrs valueForKey:@"data"] containsObject:fork.data]); called++;
+	}];
+	[volume setXattrNamed:fork toData:value onItem:file policy:FSSetXattrPolicyMustReplace
+	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
+	[volume setXattrNamed:fork toData:[NSMutableData dataWithLength:1024 * 1024 + 1]
+	    onItem:file policy:FSSetXattrPolicyAlwaysSet
+	    replyHandler:^(NSError *err) { CHECK(err.code == E2BIG); called++; }];
+	[volume getXattrNamed:fork ofItem:file replyHandler:^(NSData *x, NSError *err) {
+		CHECK(!err && [x isEqualToData:value]); called++;
+	}];
+	[volume setXattrNamed:fork toData:nil onItem:file policy:FSSetXattrPolicyDelete
+	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
 	[volume setXattrNamed:tag toData:[NSData data] onItem:file policy:FSSetXattrPolicyMustReplace
 	    replyHandler:^(NSError *err) { CHECK(!err); called++; }];
 	[volume getXattrNamed:tag ofItem:file replyHandler:^(NSData *x, NSError *err) {
@@ -62,9 +83,9 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 	[volume getXattrNamed:tag ofItem:file replyHandler:^(NSData *x, NSError *err) {
 		CHECK(!x && err.code == ENOATTR); called++;
 	}];
-	CHECK(called == 9);
+	CHECK(called == 15);
 
-	/* Limited support must agree across discovery, storage and listing. */
+	/* Native metadata must round-trip without exposing private keys. */
 	NSArray<NSString *> *keys = @[
 	    @"com.apple.metadata:kMDItemDownloadedDate",
 	    @"com.apple.metadata:kMDItemTextContentLanguage",
@@ -73,11 +94,8 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 	    @"com.apple.metadata:kMDItemScreenCaptureType",
 	    @"com.apple.metadata:kMDItemScreenCaptureGlobalRect"
 	];
-	NSArray<NSData *> *advertised =
-	    [[volume supportedXattrNamesForItem:file] valueForKey:@"data"];
 	for (NSString *key in keys) {
 		FSFileName *name = [FSFileName nameWithCString:key.UTF8String];
-		CHECK([advertised containsObject:name.data]);
 		[volume setXattrNamed:name toData:value onItem:file
 		    policy:FSSetXattrPolicyMustCreate replyHandler:^(NSError *err) {
 			CHECK(!err); called++;
@@ -95,16 +113,16 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 		}];
 	}
 	NSArray<NSString *> *reserved = @[@"com.apple.macl", @"com.apple.provenance",
-	    @"com.apple.decmpfs", @"com.apple.ResourceFork", @"com.apple.system.Security"];
+	    @"com.apple.decmpfs", @"org.openzfs.fskit.macos.acl", @"com.apple.system.Security"];
 	for (NSString *key in reserved) {
 		FSFileName *name = [FSFileName nameWithCString:key.UTF8String];
-		CHECK(![advertised containsObject:name.data]);
 		[volume setXattrNamed:name toData:value onItem:file
 		    policy:FSSetXattrPolicyAlwaysSet replyHandler:^(NSError *err) {
-			CHECK(err.code == ENOTSUP); called++;
+			CHECK(err.code == ([key isEqualToString:@"org.openzfs.fskit.macos.acl"] ?
+			    EPERM : ENOTSUP)); called++;
 		}];
 	}
-	CHECK(called == 9 + 4 * keys.count + reserved.count);
+	CHECK(called == 15 + 4 * keys.count + reserved.count);
 }
 
 static void
@@ -281,9 +299,7 @@ test_finder_info_hard_links(ZFSVolume *volume, FSItem *root, FSItem *file,
 		return (found);
 	};
 	void (^checkXattr)(FSItem *, NSData *) = ^(FSItem *item, NSData *expected) {
-		NSArray<NSData *> *supported = [[xattrs supportedXattrNamesForItem:item]
-		    valueForKey:@"data"];
-		CHECK([supported containsObject:finderInfo.data]);
+		CHECK(![volume respondsToSelector:@selector(supportedXattrNamesForItem:)]);
 		__block unsigned called = 0;
 		[xattrs listXattrsOfItem:item context:context
 		    replyHandler:^(FSListXattrsResult *result, NSError *error) {
@@ -364,7 +380,7 @@ test_finder_info_hard_links(ZFSVolume *volume, FSItem *root, FSItem *file,
 		[volume getAttributes:get ofItem:item
 		    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 			CHECK(!gotAttrs && !error && [attrs isValid:FSItemAttributeSupportsLimitedXAttrs]);
-			CHECK(attrs.supportsLimitedXAttrs && attrs.linkCount == 2);
+			CHECK(!attrs.supportsLimitedXAttrs && attrs.linkCount == 2);
 			gotAttrs = YES;
 		}];
 		CHECK(gotAttrs);

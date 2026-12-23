@@ -433,6 +433,28 @@ test_name_replies(void)
 	}
 }
 
+static void
+test_xattr_replies(void)
+{
+	fsr_reply_t replies[] = {
+		{ .version = FSR_VERSION, .value = { 0, 5 } },
+		{ .version = FSR_VERSION, .value = { 1, 2 } },
+		{ .version = FSR_VERSION, .error = ERANGE, .value = { 1, 9 } },
+		{ .version = FSR_VERSION, .value = { 0, ZFS_FSKIT_RESOURCE_FORK_MAX + 1 } },
+	};
+	for (size_t i = 0; i < sizeof (replies) / sizeof (replies[0]); i++) {
+		struct fixture f = fixture_open();
+		CHECK(fsr_send(f.peer, &replies[i], sizeof (replies[i])) == 0);
+		unsigned char buf[8] = { 0xab };
+		size_t len = sizeof (buf);
+		CHECK(zfs_fskit_remote_getxattr(f.remote, 1, ZFS_FSKIT_RESOURCE_FORK,
+		    i == 3 ? NULL : buf, &len) == EPROTO);
+		CHECK(zfs_fskit_remote_failed(f.remote) && buf[0] == 0xab);
+		zfs_fskit_remote_close(f.remote);
+		CHECK(close(f.peer) == 0);
+	}
+}
+
 #include "test_compact.inc"
 
 static void
@@ -458,6 +480,7 @@ main(void)
 	test_stream_boundary();
 	test_oversized_reply(false);
 	test_oversized_reply(true);
+	test_xattr_replies();
 	test_compact();
 	test_name_replies();
 	test_handle_replies();

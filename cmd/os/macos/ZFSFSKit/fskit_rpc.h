@@ -7,7 +7,7 @@
 
 /* Private, local protocol. Both peers must use the same build and ABI.
  * No pointers, file paths, ioctls, packed nvlists or device descriptors. */
-#define FSR_VERSION 0x5a46000bu
+#define FSR_VERSION 0x5a46000cu
 /* CREATE and SET_METADATA carry one zfs_fskit_metadata_t. SYMLINK appends
  * the NUL-terminated target to the same header. No extra round trip may
  * be needed to finish setting attributes on a newly published name. */
@@ -26,6 +26,7 @@ enum fsr_op {
 	FSR_SETXATTR, FSR_REMOVEXATTR, FSR_WRITE_STREAM, FSR_SET_METADATA
 };
 
+#define FSR_LOOKUP_SIDECAR 1u
 #define FSR_READDIR_ATTRS 1u
 /* Use the authorized target handle to select unlink vs rmdir. */
 #define FSR_UNLINK_BY_HANDLE 2u

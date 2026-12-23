@@ -53,6 +53,7 @@ struct zfs_fskit_remote {
 	bool drop_on_sync;
 	bool disconnected;
 	bool unconfirmed_lookup;
+	bool companion;
 	bool second_lookup;
 	bool second_unlinked;
 	int child_reclaim_error;
@@ -229,8 +230,10 @@ zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *remote, uint64_t dir,
 int
 zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *remote, uint64_t dir,
     const char *name, uint64_t *object, zfs_item_attrs_t *attrs, bool *missing,
-    char *resolved)
+    char *resolved, bool *sidecar)
 {
+	if (sidecar)
+		*sidecar = remote->companion;
 	int rc = zfs_fskit_remote_lookup_attrs(remote, dir, name, object, attrs, missing);
 	if (rc == ENOENT && *missing && (remote->linked || remote->second_lookup) &&
 	    remote->equivalent_name != NULL &&
@@ -603,7 +606,7 @@ zfs_fskit_lookup_resolved(const char *pool, uint64_t dir, const char *name,
 	assert(local_name_lookup != NULL && strcmp(pool, "Fixture") == 0);
 	zfs_item_attrs_t attrs;
 	return (zfs_fskit_remote_lookup_resolved(local_name_lookup, dir, name,
-	    object, &attrs, absent, resolved));
+	    object, &attrs, absent, resolved, NULL));
 }
 int zfs_fskit_readdir_batch(const char *pool, uint64_t dir, uint64_t cursor,
     bool with_attrs, zfs_readdir_entry_t *entries, size_t capacity,
@@ -765,7 +768,7 @@ test_url(FSTaskOptions *options)
 		get.wantedAttributes = FSItemAttributeSupportsLimitedXAttrs;
 		[zvol getAttributes:get ofItem:root replyHandler:^(FSItemAttributes *attrs, NSError *err) {
 			assert(err == nil && [attrs isValid:FSItemAttributeSupportsLimitedXAttrs]);
-			assert(attrs.supportsLimitedXAttrs);
+			assert(!attrs.supportsLimitedXAttrs);
 		}];
 		[zvol openItem:root withModes:FSVolumeOpenModesWrite replyHandler:^(NSError *err) {
 			expect_error(err, EROFS);
@@ -805,16 +808,22 @@ test_xattr_reads(ZFSVolume *volume, FSItem *file, zfs_fskit_remote_t *remote)
 	}];
 	assert(remote_getxattr_count == calls + 1);
 
-	NSArray<NSString *> *supported = [[volume supportedXattrNamesForItem:file]
-	    valueForKey:@"string"];
-	assert([supported containsObject:@"com.apple.FinderInfo"]);
+	assert(![volume respondsToSelector:@selector(supportedXattrNamesForItem:)]);
+	assert(volume.maximumXattrSize == ZFS_FSKIT_RESOURCE_FORK_MAX);
+	[volume getXattrNamed:[FSFileName nameWithCString:ZFS_FSKIT_RESOURCE_FORK]
+	    ofItem:file replyHandler:^(NSData *value, NSError *error) {
+		assert(value == nil);
+		expect_error(error, ENOATTR);
+	}];
+	assert(remote_getxattr_count == calls + 2);
 	calls = remote_getxattr_count;
-	for (NSString *key in @[@"com.apple.ResourceFork", @"org.openzfs.test.unsupported"]) {
-		assert(![supported containsObject:key]);
+	for (NSString *key in @[@"org.openzfs.fskit.macos.acl",
+	    @"com.apple.system.Security", @"org.openzfs.test.unsupported"]) {
 		[volume getXattrNamed:[FSFileName nameWithString:key] ofItem:file
 		    replyHandler:^(NSData *value, NSError *error) {
 			assert(value == nil);
-			expect_error(error, ENOTSUP);
+			expect_error(error, [key isEqualToString:@ZFS_FSKIT_ACL_BACKUP] ?
+			    ENOATTR : ENOTSUP);
 		}];
 	}
 	assert(remote_getxattr_count == calls);
@@ -915,7 +924,7 @@ test_operations(FSTaskOptions *options)
 	unsigned stats = remote_getattr_count;
 	[volume getAttributes:get ofItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(error == nil && attrs.size == 0 && attrs.mode == 0640);
-		assert([attrs isValid:FSItemAttributeSupportsLimitedXAttrs] && attrs.supportsLimitedXAttrs);
+		assert([attrs isValid:FSItemAttributeSupportsLimitedXAttrs] && !attrs.supportsLimitedXAttrs);
 	}];
 	assert(remote_getattr_count == stats);
 	expectChild(name);
@@ -959,6 +968,18 @@ test_operations(FSTaskOptions *options)
 	assert(set.consumedAttributes == FSItemAttributeSize);
 	assert(remote_getattr_count == stats && remote_truncate_getattr_count == truncates + 1);
 	test_xattr_reads(volume, child, remote);
+	remote->companion = true;
+	expectChild(name);
+	remote->companion = false;
+	FSFileName *legacyInfo = [FSFileName nameWithString:@"com.apple.FinderInfo"];
+	[volume getXattrNamed:legacyInfo ofItem:child replyHandler:^(NSData *value, NSError *err) {
+		assert(!value);
+		expect_error(err, ENOTSUP);
+	}];
+	[volume setXattrNamed:legacyInfo toData:[NSMutableData dataWithLength:32]
+	    onItem:child policy:FSSetXattrPolicyAlwaysSet replyHandler:^(NSError *err) {
+		expect_error(err, ENOTSUP);
+	}];
 
 	FixturePacker *packer = [[FixturePacker alloc] init];
 	packer.names = [[NSMutableArray alloc] init];

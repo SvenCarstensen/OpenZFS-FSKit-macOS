@@ -686,6 +686,22 @@ verify_legacy_xattr_long_name(const char *pool, uint64_t root)
 	CHECK(zfs_fskit_listxattr(pool, file, names, &size), 0);
 	REQUIRE(size == sizeof (names) &&
 	    memcmp(visible_name, names, size) == 0);
+	CHECK(zfs_fskit_setxattr(pool, file, ZFS_FSKIT_RESOURCE_FORK,
+	    finder_info, sizeof (finder_info), 0), 0);
+	fixture_move_key(pool, dir, "macos:" ZFS_FSKIT_RESOURCE_FORK,
+	    ZFS_FSKIT_RESOURCE_FORK);
+	CHECK(zfs_fskit_setxattr(pool, file, ZFS_FSKIT_RESOURCE_FORK,
+	    finder_info, sizeof (finder_info), ZFS_FSKIT_XATTR_REPLACE), 0);
+	size = sizeof (value);
+	CHECK(zfs_fskit_getxattr(pool, file, ZFS_FSKIT_RESOURCE_FORK, value,
+	    &size), 0);
+	REQUIRE(size == sizeof (value) && memcmp(finder_info, value, size) == 0);
+	CHECK(zfs_fskit_unlink(pool, root, file_name, file, false), ENOTSUP);
+	CHECK(zfs_fskit_removexattr(pool, file, ZFS_FSKIT_RESOURCE_FORK), 0);
+	CHECK(zfs_fskit_unlink(pool, root, file_name, file, false), ENOTSUP);
+	size = sizeof (value);
+	CHECK(zfs_fskit_getxattr(pool, file, visible_name, value, &size), 0);
+	REQUIRE(size == sizeof (value) && memcmp(finder_info, value, size) == 0);
 
 	/* Restore the staged directory for ordinary namespace cleanup. */
 	fixture_update_u64_sa(pool, file, ZPL_XATTR, NULL, 0);
@@ -1047,6 +1063,12 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_create(pool, root, "readonly", S_IFREG | 0400,
 	    uid, gid, &readonly_object), 0);
 	verify_xattr_engine(pool, file, readonly_object);
+	fork_test_objects_t fork = verify_resource_fork_engine(pool, root,
+	    readonly_object);
+	CHECK(zfs_fskit_setxattr(pool, pending, ZFS_FSKIT_RESOURCE_FORK,
+	    fork_test_value, sizeof (fork_test_value), 0), 0);
+	fork_test_objects_t pending_fork = inspect_resource_fork(pool, pending,
+	    sizeof (fork_test_value));
 	uint64_t large_directory_files[LARGE_DIRECTORY_FILES];
 	uint64_t large_directory = mutate_large_directory(pool, root,
 	    large_directory_files);
@@ -1085,6 +1107,15 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_sync(pool), 0);
 	CHECK(fskit_pool_export(pool), 0);
 	CHECK(fskit_pool_import(pool, paths), 0);
+	verify_entry(pool, root, "fork-destination", fork.owner);
+	verify_resource_fork_io_failure(pool, fork);
+	verify_resource_fork_freed(pool, pending_fork, true);
+	CHECK(zfs_fskit_unlink(pool, root, "fork-destination", fork.owner,
+	    false), 0);
+	verify_resource_fork_value(pool, fork.owner, sizeof (fork_test_value));
+	CHECK(zfs_fskit_reclaim(pool, fork.owner), 0);
+	CHECK(zfs_fskit_sync(pool), 0);
+	verify_resource_fork_freed(pool, fork, true);
 	verify_large_directory(pool, root, large_directory, large_directory_files);
 	verify_symlink_metadata(pool, root, &link_attrs, &link_target_attrs);
 	verify_created_metadata(pool, root, created_metadata);

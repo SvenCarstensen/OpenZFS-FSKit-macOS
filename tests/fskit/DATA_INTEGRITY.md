@@ -21,6 +21,28 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2435
+
+The build 2434 limited handler still produced different FinderInfo values
+through hard links on a signed mount. The standard handler now keeps its
+allowlist internal, recognizes older AppleDouble companions on lookup and
+leaves conflicting companions alone. Native values take precedence. Keep
+the companions and the source files until the signed mount test and a
+comparison of the files in your own transfer have both succeeded.
+
+The service stores a resource fork in its own ZPL data object, capped at
+1 MiB. It checks parent links, entry counts, object types and flags before
+changing a tree. It refuses final removal when an unfamiliar attribute
+tree would be lost. Tests check truncation, removal, handle reclamation,
+reimport and contents after replacing a member. Faults during physical
+writes or export can still leave the durable outcome uncertain.
+
+The optional single-file CLI stores a private ACL backup. A restore
+applies validated grants and denials to a newly created local file. It
+can leave a partial destination on failure. No mounted ACL enforcement,
+inheritance, Finder ACL copy or automatic repair is provided. Retain the
+source on a filesystem that enforces the required rights.
+
 ## Development build 2434
 
 A mounted build 2433 test returned `ENOATTR` when reading FinderInfo via
@@ -28,7 +50,7 @@ a second hard link. The file contents, flags and timestamps matched. A
 single AppleDouble companion existed for the first name. The symptom was
 reproducible whether the link was added before or after setting FinderInfo.
 
-The extension now marks full item attributes on URL volumes with
+That build marked full item attributes on URL volumes with
 `supportsLimitedXAttrs`. The supported names are unchanged. Test the
 [signed mount](test_signed_mount.py) on a disposable pool before relying
 on this change. Check that existing AppleDouble files and their resource

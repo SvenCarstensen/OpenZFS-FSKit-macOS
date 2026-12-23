@@ -34,6 +34,17 @@ PAYLOAD_MTIME_NS = 1_600_000_000_123_456_000
 FINDER_INFO_NAME = b"com.apple.FinderInfo"
 # The big-endian Finder flags include kIsInvisible, matching UF_HIDDEN.
 FINDER_INFO = b"TEXTttxt\x40\x00" + bytes(22)
+RESOURCE_FORK_NAME = b"com.apple.ResourceFork"
+LEGACY_DATA_NAME = "legacy-appledouble.bin"
+LEGACY_COMPANION_NAME = f"._{LEGACY_DATA_NAME}"
+LEGACY_DATA = b"legacy data fork\x00\xff"
+LEGACY_FINDER_INFO = b"TEXTttxt" + bytes(24)
+LEGACY_RESOURCE_FORK = b"legacy resource fork\x00\xff\x01"
+APPLEDOUBLE_HEADER = bytes.fromhex("0005160700020000")
+COPYFILE_XATTR = 1 << 2
+COPYFILE_EXCL = 1 << 17
+COPYFILE_NOFOLLOW = (1 << 18) | (1 << 19)
+COPYFILE_PACK = 1 << 22
 ATTR_BIT_MAP_COUNT = 5
 ATTR_CMN_CRTIME = 0x00000200
 O_SYMLINK = 0x00200000
@@ -164,6 +175,9 @@ class DarwinMetadata:
         self.libc.fchflags.argtypes = [ctypes.c_int, ctypes.c_uint32]
         self.libc.fgetxattr.argtypes = self.libc.fsetxattr.argtypes = xattr_args
         self.libc.fgetxattr.restype = ctypes.c_ssize_t
+        self.libc.fremovexattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        self.libc.copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+                                       ctypes.c_uint32]
 
     @staticmethod
     def check(result, operation):
@@ -191,15 +205,33 @@ class DarwinMetadata:
     def set_flags(self, fd, flags):
         self.check(self.libc.fchflags(fd, flags), "Setting BSD flags")
 
+    def set_xattr(self, fd, name, value):
+        self.check(self.libc.fsetxattr(fd, name, value, len(value), 0, 0),
+                   f"Setting {os.fsdecode(name)}")
+
+    def xattr(self, fd, name, length):
+        buf = ctypes.create_string_buffer(length)
+        size = self.check(self.libc.fgetxattr(fd, name, buf, len(buf), 0, 0),
+                          f"Reading {os.fsdecode(name)}")
+        return buf.raw[:size]
+
+    def xattr_size(self, fd, name):
+        return self.check(self.libc.fgetxattr(fd, name, None, 0, 0, 0),
+                          f"Reading the size of {os.fsdecode(name)}")
+
+    def remove_xattr(self, fd, name):
+        self.check(self.libc.fremovexattr(fd, name, 0), f"Removing {os.fsdecode(name)}")
+
     def set_finder_info(self, fd, value=FINDER_INFO):
-        self.check(self.libc.fsetxattr(fd, FINDER_INFO_NAME, value, len(value), 0, 0),
-                   "Setting FinderInfo")
+        self.set_xattr(fd, FINDER_INFO_NAME, value)
 
     def finder_info(self, fd):
-        buf = ctypes.create_string_buffer(len(FINDER_INFO))
-        size = self.check(self.libc.fgetxattr(fd, FINDER_INFO_NAME, buf, len(buf), 0, 0),
-                          "Reading FinderInfo")
-        return buf.raw[:size]
+        return self.xattr(fd, FINDER_INFO_NAME, len(FINDER_INFO))
+
+    def pack_appledouble(self, source, destination):
+        flags = COPYFILE_PACK | COPYFILE_XATTR | COPYFILE_EXCL | COPYFILE_NOFOLLOW
+        self.check(self.libc.copyfile(os.fsencode(source), os.fsencode(destination), None, flags),
+                   "Packing the legacy AppleDouble companion")
 
 
 def command(*args):
@@ -356,8 +388,9 @@ def verify_symlink_metadata(directory, target, read_only, metadata):
 
 
 def verify_hardlinked_payload(directory, payload, metadata):
+    names = (PAYLOAD_NAME, PAYLOAD_HARDLINK)
     stats = []
-    for name in (PAYLOAD_NAME, PAYLOAD_HARDLINK):
+    for name in names:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
         with os.fdopen(fd, "rb") as stream:
             stats.append(verify_payload_metadata(fd, name, metadata))
@@ -365,6 +398,7 @@ def verify_hardlinked_payload(directory, payload, metadata):
                 raise TestError(f"{name!r} returned different payload bytes.")
     if not os.path.samestat(*stats):
         raise TestError("The payload and its hard link refer to different files.")
+    verify_no_appledouble(directory, names)
 
 
 def verify_finder_info_rename(directory, read_only, metadata):
@@ -395,6 +429,13 @@ def verify_finder_info_rename(directory, read_only, metadata):
             os.fsync(fd)
         finally:
             os.close(fd)
+        for name in (original, alias):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                verify_finder_info(fd, name, metadata, updated)
+            finally:
+                os.close(fd)
+        verify_no_appledouble(directory, (original, alias))
         verify_names_absent(directory, (renamed,))
         os.rename(original, renamed, src_dir_fd=directory, dst_dir_fd=directory)
 
@@ -410,6 +451,97 @@ def verify_finder_info_rename(directory, read_only, metadata):
             or (before is not None and not os.path.samestat(before, stats[0]))):
         raise TestError("Renaming a hard link changed its identity or link count.")
     verify_names_absent(directory, (original,))
+    verify_no_appledouble(directory, (original, renamed, alias))
+
+
+def verify_resource_fork_links(directory, names, metadata, payload, expected, before):
+    stats = []
+    for name in names:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            stats.append(os.fstat(fd))
+            if stream.read(len(payload) + 1) != payload:
+                raise TestError(f"{name!r} returned different data fork bytes.")
+            try:
+                size = metadata.xattr_size(fd, RESOURCE_FORK_NAME)
+            except OSError as error:
+                if error.errno != errno.ENOATTR:
+                    raise
+                if expected is not None:
+                    raise TestError(f"{name!r} is missing its resource fork.") from error
+            else:
+                if expected is None:
+                    raise TestError(f"{name!r} still has a resource fork after removal.")
+                actual = metadata.xattr(fd, RESOURCE_FORK_NAME, len(expected) + 1)
+                if size != len(expected) or actual != expected:
+                    raise TestError(f"{name!r} returned different resource fork bytes.")
+    if (not os.path.samestat(*stats) or any(info.st_nlink != 2 for info in stats)
+            or (before is not None and not os.path.samestat(before, stats[0]))):
+        raise TestError("The resource fork hard links changed identity or link count.")
+    verify_no_appledouble(directory, names)
+
+
+def verify_named_resource_forks(directory, names, expected):
+    unavailable = []
+    for name in names:
+        try:
+            fd = os.open(f"{name}/..namedfork/rsrc", os.O_RDONLY | os.O_NOFOLLOW,
+                         dir_fd=directory)
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENOTSUP):
+                raise
+            unavailable.append(f"{name!r} ({error.strerror})")
+            continue
+        with os.fdopen(fd, "rb") as stream:
+            if stream.read(len(expected) + 1) != expected:
+                raise TestError(f"{name!r} returned different named resource fork bytes.")
+    if unavailable and len(unavailable) != len(names):
+        raise TestError(f"Named resource fork unavailable through {', '.join(unavailable)}.")
+    if unavailable:
+        print(f"Named resource fork opens unavailable through {', '.join(unavailable)}. "
+              "Verified the resource fork through fgetxattr.", file=sys.stderr)
+
+
+def verify_resource_fork_rename(directory, read_only, metadata):
+    original = "resource-fork-original"
+    alias = "resource-fork-alias"
+    renamed = "resource-fork-renamed"
+    payload = b"data fork\x00\xff"
+    # Distinct binary records across the 64 KiB boundary catch misplaced chunks.
+    record = bytes(range(256))
+    first = b"".join(struct.pack("!I", i) + record for i in range(300))
+    updated = first[::-1] + b"\x00\xff"
+    before = None
+    if not read_only:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(original, flags, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            metadata.set_xattr(fd, RESOURCE_FORK_NAME, first)
+            os.fsync(fd)
+            before = os.fstat(fd)
+        os.link(original, alias, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        names = (original, alias)
+        verify_resource_fork_links(directory, names, metadata, payload, first, before)
+        fd = os.open(alias, os.O_RDWR | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            metadata.remove_xattr(fd, RESOURCE_FORK_NAME)
+            os.fsync(fd)
+            verify_resource_fork_links(directory, names, metadata, payload, None, before)
+            metadata.set_xattr(fd, RESOURCE_FORK_NAME, updated)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        verify_resource_fork_links(directory, names, metadata, payload, updated, before)
+        verify_names_absent(directory, (renamed,))
+        os.rename(original, renamed, src_dir_fd=directory, dst_dir_fd=directory)
+
+    names = (renamed, alias)
+    verify_resource_fork_links(directory, names, metadata, payload, updated, before)
+    verify_named_resource_forks(directory, names, updated)
+    verify_names_absent(directory, (original,))
+    verify_no_appledouble(directory, (original, renamed, alias))
 
 
 def verify_unicode_file(directory, names, original, payload):
@@ -429,6 +561,65 @@ def verify_names_absent(directory, names):
         except FileNotFoundError:
             continue
         raise TestError(f"Unexpected directory entry {name!r}.")
+
+
+def verify_no_appledouble(directory, names):
+    verify_names_absent(directory, (f"._{name}" for name in names))
+
+
+def make_legacy_appledouble(work, metadata):
+    with tempfile.TemporaryDirectory(prefix="appledouble-", dir=work) as local:
+        source = Path(local) / LEGACY_DATA_NAME
+        companion = Path(local) / LEGACY_COMPANION_NAME
+        with source.open("xb") as stream:
+            stream.write(LEGACY_DATA)
+            stream.flush()
+            metadata.set_xattr(stream.fileno(), RESOURCE_FORK_NAME, LEGACY_RESOURCE_FORK)
+            metadata.set_finder_info(stream.fileno(), LEGACY_FINDER_INFO)
+        metadata.pack_appledouble(source, companion)
+        packed = companion.read_bytes()
+        if not packed.startswith(APPLEDOUBLE_HEADER):
+            raise TestError("copyfile did not produce an AppleDouble companion.")
+        return packed
+
+
+def seed_legacy_appledouble(directory, companion):
+    # Simulate files written when Finder metadata was stored in a separate companion.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    for name, value in ((LEGACY_DATA_NAME, LEGACY_DATA), (LEGACY_COMPANION_NAME, companion)):
+        fd = os.open(name, flags, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(value)
+            stream.flush()
+            os.fsync(fd)
+
+
+def verify_legacy_appledouble(directory, companion, metadata):
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    for name, expected in ((LEGACY_DATA_NAME, LEGACY_DATA), (LEGACY_COMPANION_NAME, companion)):
+        fd = os.open(name, flags, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode) or stream.read(len(expected) + 1) != expected:
+                raise TestError(f"Legacy AppleDouble fixture file {name!r} differs after reimport.")
+
+    failures = []
+    fd = os.open(LEGACY_DATA_NAME, flags, dir_fd=directory)
+    try:
+        for attr, expected in ((FINDER_INFO_NAME, LEGACY_FINDER_INFO),
+                               (RESOURCE_FORK_NAME, LEGACY_RESOURCE_FORK)):
+            try:
+                actual = metadata.xattr(fd, attr, len(expected) + 1)
+            except OSError as error:
+                failures.append(f"{os.fsdecode(attr)} could not be read "
+                                f"({os.strerror(error.errno)}, errno {error.errno})")
+            else:
+                if actual != expected:
+                    failures.append(f"{os.fsdecode(attr)} returned different bytes")
+    finally:
+        os.close(fd)
+    if failures:
+        raise TestError(f"Legacy AppleDouble companion bytes survived reimport for {LEGACY_DATA_NAME!r}. "
+                        + ". ".join(failures) + ".")
 
 
 def verify_unicode_names(root, payload):
@@ -478,6 +669,7 @@ class Fixture:
         self.helper = helper
         self.mounts = mounts
         self.metadata = DarwinMetadata()
+        self.legacy_appledouble = None
         self.service = None
         self.safe_to_remove = True
 
@@ -489,6 +681,7 @@ class Fixture:
 
     def create(self):
         self.require_absent()
+        self.legacy_appledouble = make_legacy_appledouble(self.work, self.metadata)
         # The helper creates each sparse image with O_EXCL and mode 0600.
         command(self.helper, "create", self.pool, *self.members)
         for member in self.members:
@@ -548,6 +741,7 @@ class Fixture:
             verify_symlink_metadata(fd, PAYLOAD_NAME, read_only, self.metadata)
             verify_hardlinked_payload(fd, payload, self.metadata)
             verify_finder_info_rename(fd, read_only, self.metadata)
+            verify_resource_fork_rename(fd, read_only, self.metadata)
             if read_only:
                 create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 try:
@@ -558,6 +752,9 @@ class Fixture:
                 else:
                     os.close(probe)
                     raise TestError("The read-only mount accepted an exclusive create.")
+                verify_legacy_appledouble(fd, self.legacy_appledouble, self.metadata)
+            else:
+                seed_legacy_appledouble(fd, self.legacy_appledouble)
         finally:
             os.close(fd)
 

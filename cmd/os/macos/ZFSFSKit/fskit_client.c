@@ -91,6 +91,13 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 	    ((dst || q->op == FSR_WRITE || q->op == FSR_WRITE_STREAM) &&
 	    p->value[0] > q->length)))
 		err = EPROTO;
+	/* Validate both lengths before consuming bytes or releasing the
+	 * next reader. A bad frame must never desynchronize the stream. */
+	if (!err && (q->op == FSR_GETXATTR || q->op == FSR_LISTXATTR) &&
+	    (p->value[1] > zfs_fskit_xattr_limit(q->op == FSR_GETXATTR ?
+	    q->name : NULL) ||
+	    p->value[0] != (p->error || !dst ? 0 : p->value[1])))
+		err = EPROTO;
 	if (!err && !p->error && (q->op == FSR_LOOKUP || q->op == FSR_RENAME) &&
 	    !fsr_name_matches(q->op == FSR_LOOKUP ? q->name : q->other,
 	    p->dirent.name))
@@ -297,16 +304,17 @@ zfs_fskit_remote_lookup_attrs(zfs_fskit_remote_t *r, uint64_t dir,
 {
 	char stored[ZFS_FSKIT_NAME_SIZE];
 	return (zfs_fskit_remote_lookup_resolved(r, dir, name, obj, attr,
-	    absent, stored));
+	    absent, stored, NULL));
 }
 
 int
 zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *r, uint64_t dir,
     const char *name, uint64_t *obj, zfs_item_attrs_t *attr, bool *absent,
-    char *resolved)
+    char *resolved, bool *sidecar)
 {
 	fsr_reply_t p = {0};
-	fsr_request_t q = { .op = FSR_LOOKUP, .obj = dir };
+	fsr_request_t q = { .op = FSR_LOOKUP, .obj = dir,
+	    .flags = sidecar ? FSR_LOOKUP_SIDECAR : 0 };
 	*absent = false;
 	memset(attr, 0, sizeof (*attr));
 	int err = request(r, q, name, NULL, &p);
@@ -315,10 +323,12 @@ zfs_fskit_remote_lookup_resolved(zfs_fskit_remote_t *r, uint64_t dir,
 		*absent = err == ENOENT && p.value[1] == 1;
 		return (err);
 	}
-	if (!p.value[0] || p.value[1] ||
+	if (!p.value[0] || p.value[1] || p.value[2] > 1 ||
 	    (p.attr.obj_id && p.attr.obj_id != p.value[0]))
 		return (EPROTO);
 	(void) strlcpy(resolved, p.dirent.name, ZFS_FSKIT_NAME_SIZE);
+	if (sidecar)
+		*sidecar = p.value[2] != 0;
 	*obj = p.value[0];
 	*attr = p.attr;
 	return (0);
@@ -610,19 +620,16 @@ static int
 remote_xattr(zfs_fskit_remote_t *r, uint64_t obj, const char *name,
     void *buf, size_t *size)
 {
+	const size_t limit = zfs_fskit_xattr_limit(name);
 	fsr_request_t q = { .op = name ? FSR_GETXATTR : FSR_LISTXATTR,
-	    .obj = obj, .length = buf ? MIN(*size, ZFS_FSKIT_XATTR_MAX) : 0,
+	    .obj = obj, .length = buf ? MIN(*size, limit) : 0,
 	    .flags = buf == NULL };
 	if (name && strlcpy(q.name, name, sizeof (q.name)) >= sizeof (q.name))
 		return (ENAMETOOLONG);
 	fsr_reply_t p;
 	int err = exchange(r, &q, &p, NULL, buf);
-	if (!err || err == ERANGE) {
-		if (p.value[1] > ZFS_FSKIT_XATTR_MAX ||
-		    (!err && p.value[0] != (buf ? p.value[1] : 0)))
-			return (EPROTO);
+	if (!err || err == ERANGE)
 		*size = p.value[1];
-	}
 	return (err);
 }
 
@@ -644,7 +651,7 @@ int
 zfs_fskit_remote_setxattr(zfs_fskit_remote_t *r, uint64_t obj,
     const char *name, const void *value, size_t size, uint32_t flags)
 {
-	if (size > ZFS_FSKIT_XATTR_MAX)
+	if (size > zfs_fskit_xattr_limit(name))
 		return (E2BIG);
 	if (size && !value)
 		return (EINVAL);

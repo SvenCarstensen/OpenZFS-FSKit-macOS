@@ -10,10 +10,20 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
-Build 2434 adds a legacy attribute directory with a 257-byte key beside
+Build 2435 exercises the standard FSKit xattr handler, hard links and a
+1 MiB resource fork across recovery and reimport. The [macOS CLI test](test_mac_metadata.py)
+runs against the isolated pool at the end of the suite. It compares native
+ACL bytes including entry order, tests inherited access, verifies both
+forks and FinderInfo, and rejects duplicate destinations and oversized
+forks. The [signed test](test_signed_mount.py) additionally requires
+matching FinderInfo and resource forks through both aliases before and
+after a rename and a read-only remount. It reports whether macOS exposes
+the optional named fork path. It must run separately on a signed app.
+
+Build 2434 added a legacy attribute directory with a 257-byte key beside
 `com.apple.FinderInfo` to the [storage tests](test_mutations.c). Both the
 list size and the returned names must describe just the visible attribute.
-The [frontend tests](test_frontend.m) check limited extended attribute
+The [frontend tests](test_frontend.m) check standard extended attribute
 support on writable and read-only URL volumes. The macOS 27 [volume
 test](test_volume.m) sets FinderInfo, renames a hard link, deletes the
 attribute through the new name and checks both names and the file data.

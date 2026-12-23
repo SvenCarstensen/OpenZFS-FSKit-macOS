@@ -24,6 +24,7 @@
 @property (nonatomic, strong) NSObject *attributeGate;
 @property (nonatomic) NSUInteger waitingReaders;
 @property (nonatomic) BOOL retiring;
+@property (nonatomic) BOOL hasCompanion;
 @property (nonatomic, strong) NSData *finalAttributes;
 @property (nonatomic) int finalAttributeError;
 @end
@@ -275,10 +276,8 @@ struct lookup_attributes {
 	attrs.flags = raw->flags;
 	attrs.linkCount = raw->nlink;
 	attrs.fileID = [self fileID:raw->obj_id];
-	/* URL volumes expose the names in supportedXattrNamesForItem:,
-	 * including on read-only mounts. */
 	if (_isURLVolume)
-		attrs.supportsLimitedXAttrs = YES;
+		attrs.supportsLimitedXAttrs = NO;
 	if (raw->obj_id == _root)
 		attrs.parentID = FSItemIDParentOfRoot;
 	else if (S_ISDIR(raw->mode) && raw->parent_id != 0)
@@ -553,6 +552,10 @@ struct lookup_attributes {
 - (uint64_t)maximumFileSize { return (INT64_MAX); }
 - (NSInteger)maximumLinkCount { return (32767); }
 - (NSInteger)maximumNameLength { return (NAME_MAX); }
+- (NSInteger)maximumXattrSize
+{
+	return (_isURLVolume ? ZFS_FSKIT_RESOURCE_FORK_MAX : 0);
+}
 - (BOOL)restrictsOwnershipChanges { return (YES); }
 - (BOOL)truncatesLongNames { return (NO); }
 
@@ -814,12 +817,12 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		if (rc == 0 && item == nil) {
 			uint64_t child = 0;
 			zfs_item_attrs_t raw = {0};
-			bool missing = false;
+			bool missing = false, companion = false;
 			char stored[ZFS_FSKIT_NAME_SIZE];
 			if (_remote != NULL) {
 				rc = zfs_fskit_remote_lookup_resolved(_remote,
 				    dir.object, component, &child, &raw, &missing,
-				    stored);
+				    stored, &companion);
 				if (rc == ENOENT && missing && key != nil) {
 					if (_negativeLookups.count >= metadataCacheLimit)
 						[_negativeLookups removeAllObjects];
@@ -834,6 +837,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				if (strcmp(component, stored) != 0)
 					name = [FSFileName nameWithCString:stored];
 				item = [self itemForObject:child parent:parent ? 0 : dir.object];
+				if (companion)
+					item.hasCompanion = YES;
 				if (raw.obj_id == child)
 					[self cacheAttributes:&raw];
 			}
@@ -1060,8 +1065,9 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 
 #pragma mark - Native Finder metadata
 
-/* Declare limited support: a ResourceFork is a named stream, not a
- * small SA. Never claim it or other unimplemented attributes to FSKit. */
+/* Implement the standard handler. Implementing the optional limited
+ * selector makes macOS route FinderInfo to per-name AppleDouble files.
+ * Keep the native allowlist private to this bridge. */
 - (BOOL)xattrOperationsInhibited
 {
 	@synchronized (self) {
@@ -1069,13 +1075,14 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	}
 }
 
-- (NSArray<FSFileName *> *)supportedXattrNamesForItem:(FSItem *)item
+- (NSArray<FSFileName *> *)nativeXattrNames
 {
 	static NSArray<FSFileName *> *names;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
 		names = @[
 		    [FSFileName nameWithCString:"com.apple.FinderInfo"],
+		    [FSFileName nameWithCString:ZFS_FSKIT_RESOURCE_FORK],
 		    [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"],
 		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemFinderComment"],
 		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemWhereFroms"],
@@ -1093,9 +1100,15 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	return (names);
 }
 
-- (FSFileName *)supportedXattr:(NSData *)data ofItem:(FSItem *)item
+- (BOOL)isPrivateXattr:(FSFileName *)name
 {
-	for (FSFileName *name in [self supportedXattrNamesForItem:item])
+	return ([name.data isEqualToData:
+	    [FSFileName nameWithCString:ZFS_FSKIT_ACL_BACKUP].data]);
+}
+
+- (FSFileName *)supportedXattr:(NSData *)data
+{
+	for (FSFileName *name in [self nativeXattrNames])
 		if ([data isEqualToData:name.data])
 			return (name);
 	return (nil);
@@ -1105,6 +1118,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 {
 	zfs_fskit_remote_t *remote;
 	uint64_t object;
+	BOOL companion;
 	char key[NAME_MAX + 1];
 	@synchronized (self) {
 		ZFSItem *live = [self liveItem:item];
@@ -1113,30 +1127,37 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			*err = live == nil ? ESTALE : ENOTSUP;
 			return (nil);
 		}
-		if (name && (![self supportedXattr:name.data ofItem:item] ||
+		if (name && (![self supportedXattr:name.data] ||
 		    copy_component(name, key, NO))) {
-			*err = ENOTSUP;
+			*err = [self isPrivateXattr:name] ? ENOATTR : ENOTSUP;
 			return (nil);
 		}
 		object = live.object;
+		companion = live.hasCompanion;
 		dispatch_group_enter(_activeIO);
 	}
 
-	void *buffer = malloc(ZFS_FSKIT_XATTR_MAX);
+	const size_t limit = zfs_fskit_xattr_limit(name ? key : NULL);
+	void *buffer = malloc(limit);
 	@try {
 		if (buffer == NULL) {
 			*err = ENOMEM;
 			return (nil);
 		}
-		size_t len = ZFS_FSKIT_XATTR_MAX;
+		size_t len = limit;
 		@synchronized (_ioLocks[object % 64]) {
 			*err = name ? zfs_fskit_remote_getxattr(remote, object,
 			    key, buffer, &len) : zfs_fskit_remote_listxattr(
 			    remote, object, buffer, &len);
 		}
+		/* Do not shadow a companion left by an older mount. Never
+		 * convert real read failures to a successful fallback. */
+		if (companion && *err == ENOATTR)
+			*err = ENOTSUP;
 		if (*err != 0)
 			return (nil);
-		if (len > ZFS_FSKIT_XATTR_MAX) {
+		if (len > limit || (name && !strcmp(key, "com.apple.FinderInfo") &&
+		    len != 32)) {
 			*err = EPROTO;
 			return (nil);
 		}
@@ -1169,10 +1190,16 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			break;
 		}
 		FSFileName *name = [self supportedXattr:[NSData
-		    dataWithBytes:bytes + n length:len] ofItem:item];
+		    dataWithBytes:bytes + n length:len]];
 		if (name)
 			[names addObject:name];
 		n += len + 1;
+	}
+	if (!rc && !names.count) {
+		@synchronized (self) {
+			if ([self liveItem:item].hasCompanion)
+				rc = ENOTSUP;
+		}
 	}
 	reply(rc ? nil : names, posix_error(rc));
 }
@@ -1188,13 +1215,24 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		char key[NAME_MAX + 1];
 		if (!rc && !live)
 			rc = ESTALE;
-		if (!rc && ![self supportedXattr:name.data ofItem:item])
-			rc = ENOTSUP;
+		if (!rc && ![self supportedXattr:name.data])
+			rc = [self isPrivateXattr:name] ? EPERM : ENOTSUP;
 		if (!rc)
 			rc = copy_component(name, key, NO);
+		if (!rc && live.hasCompanion) {
+			size_t length = 0;
+			rc = zfs_fskit_remote_getxattr(_remote, live.object, key,
+			    NULL, &length);
+			if (rc == ENOATTR)
+				rc = ENOTSUP;
+			else if (rc == ENOTSUP)
+				rc = EPERM;
+		}
 		if (!rc && policy == FSSetXattrPolicyDelete) {
 			[self invalidateAttributesForObject:live.object];
 			rc = zfs_fskit_remote_removexattr(_remote, live.object, key);
+			if (rc == ENOTSUP)
+				rc = EPERM;
 			[self invalidateMetadataIfRemoteFailed];
 		} else if (!rc) {
 			uint32_t flags = 0;
@@ -1206,10 +1244,16 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			}
 			if (!rc && !value)
 				rc = EINVAL;
+			if (!rc && value.length > zfs_fskit_xattr_limit(key))
+				rc = E2BIG;
 			if (!rc) {
 				[self invalidateAttributesForObject:live.object];
 				rc = zfs_fskit_remote_setxattr(_remote, live.object, key,
 				    value.bytes, value.length, flags);
+				/* Never split an existing, read-only native value
+				 * and a new AppleDouble value. */
+				if (rc == ENOTSUP)
+					rc = EPERM;
 				[self invalidateMetadataIfRemoteFailed];
 			}
 		}

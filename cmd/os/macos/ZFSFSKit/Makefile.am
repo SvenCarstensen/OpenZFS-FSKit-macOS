@@ -200,6 +200,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	scripts/fskit-disks.py tests/fskit/test_disks.py tests/fskit/DISKS.md \
 	tests/fskit/README.md tests/fskit/DATA_INTEGRITY.md \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
+	tests/fskit/test_mac_metadata.py \
 	tests/fskit/test_package.sh tests/fskit/test_package_profiles.py \
 	tests/fskit/test_ssds.py tests/fskit/test_sized.py tests/fskit/SSDS.md \
 	%D%/packaging/README.md scripts/fskit-installer.py \

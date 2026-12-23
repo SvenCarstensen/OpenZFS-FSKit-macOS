@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2434) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2435) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -103,6 +103,19 @@ interrupted rename and complete the local registration. For destroy, use the
 GUID from `inspect` and ensure all members are healthy and offline. Destroy deletes the pool’s data and snapshots.
 For a manual `serve` session, eject first, then press Ctrl-C in the serving Terminal
 and wait for export.
+
+### Single-file macOS metadata transfer
+
+For an unmounted test pool already served by a standalone helper, use
+`~/.local/bin/zfs-fskit-files put-mac POOL LOCAL_SOURCE NAME` and
+`~/.local/bin/zfs-fskit-files get-mac POOL NAME LOCAL_TARGET`.
+Only regular files at the pool root and new destinations are supported.
+These operations preserve FinderInfo, a resource fork up to 1 MiB and a
+private backup of the macOS ACL. They reject existing pool AppleDouble
+companions. Restore only trusted files, since the ACL can grant access.
+The mounted volume does not enforce these saved ACLs, and Finder does not
+perform this backup. Keep the original and verify the restored data and
+rights. A failed transfer can leave an incomplete destination.
 
 ## Build and distribute
 
