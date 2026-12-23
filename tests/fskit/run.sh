@@ -30,12 +30,12 @@ cleanup() {
     for file in "$work"/rpc-errors "$work"/security-worker "$work"/macl-probe \
         "$work"/download "$work"/[1-6] "$work"/lost.img "$work"/link "$work"/status "$work"/*.log \
         "$work"/pool/vdev?.img "$work"/fs/vdev-?.img "$work"/disks/vdev-?.img \
-        "$work"/pool/*/vdev?.img; do
+        "$work"/regular/vdev-?.img "$work"/mixed/vdev-?.img "$work"/pool/*/vdev?.img; do
         if [ -f "$file" ] || [ -L "$file" ]; then
             rm "$file"
         fi
     done
-    for subdir in "$work"/pool/* "$work"/pool "$work"/fs "$work"/disks "$work"; do
+    for subdir in "$work"/pool/* "$work"/pool "$work"/fs "$work"/disks "$work"/regular "$work"/mixed "$work"; do
         if [ -d "$subdir" ]; then
             rmdir "$subdir" || :
         fi
@@ -45,7 +45,7 @@ trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 
 if [ "$mode" != handles ]; then
-    mkdir "$work/pool" "$work/fs" "$work/disks"
+    mkdir "$work/pool" "$work/fs" "$work/disks" "$work/regular" "$work/mixed"
     ./fskit-frontend-test
     src="$suite/../../cmd/os/macos/ZFSFSKit"
     xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc -I"$src" \
@@ -69,7 +69,9 @@ if [ "$mode" != handles ]; then
         "$suite/test_package.sh" "$PWD"
     fi
     ./fskit-pool-test "$work/pool"
+    ./fskit-disk-pool-test "$work/regular" regular
     ./fskit-disk-pool-test "$work/disks"
+    ./fskit-disk-pool-test "$work/mixed" mixed
     ./fskit-mutations-test "$work/fs"
 fi
 

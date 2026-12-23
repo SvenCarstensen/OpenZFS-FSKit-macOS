@@ -1310,9 +1310,21 @@ zfs_fskit_disk_identity(const char *path, int fd, dev_t *device)
 
 /* The labels are checked by the pool service before opening the SPA. */
 static bool
+matches_disk_leaf(vdev_t *leaf, uint64_t id, uint64_t guid, const char *path)
+{
+	return (leaf != NULL && leaf->vdev_ops == &vdev_disk_ops &&
+	    leaf->vdev_children == 0 && leaf->vdev_path != NULL &&
+	    !leaf->vdev_islog && !leaf->vdev_isspare && !leaf->vdev_isl2cache &&
+	    (leaf->vdev_wholedisk == 0 || leaf->vdev_wholedisk == UINT64_MAX) &&
+	    leaf->vdev_id == id && leaf->vdev_guid == guid &&
+	    strcmp(leaf->vdev_path, path) == 0);
+}
+
+static bool
 disk_vdevs_match(spa_t *spa, uint64_t top_guid,
     zfs_fskit_disk_topology_t topology, const zfs_fskit_disk_t *disks,
-    uint64_t missing_guid, const char *rebuild_missing_path)
+    uint64_t missing_guid, const char *rebuild_missing_path,
+    const zfs_fskit_replacing_t *resume)
 {
 	vdev_t *root = spa->spa_root_vdev;
 
@@ -1337,17 +1349,29 @@ disk_vdevs_match(spa_t *spa, uint64_t top_guid,
 	    top->vdev_children != topology.count)
 		return (false);
 
-	bool missing = false;
+	bool missing = false, replacing = false;
 	for (size_t i = 0; i < topology.count; i++) {
 		vdev_t *leaf = top->vdev_child[i];
 		const zfs_fskit_disk_t *disk = &disks[i];
 
-		if (leaf == NULL || leaf->vdev_ops != &vdev_disk_ops ||
-		    leaf->vdev_children != 0 || leaf->vdev_path == NULL ||
-		    leaf->vdev_islog || leaf->vdev_isspare || leaf->vdev_isl2cache ||
-		    (leaf->vdev_wholedisk != 0 && leaf->vdev_wholedisk != UINT64_MAX) ||
-		    leaf->vdev_id != i || leaf->vdev_guid != disk->guid ||
-		    strcmp(leaf->vdev_path, disk->path) != 0)
+		uint64_t leaf_id = i;
+		if (resume && disk->guid == resume->new_leaf) {
+			if (replacing || leaf == NULL || leaf->vdev_id != i ||
+			    leaf->vdev_guid != resume->parent ||
+			    leaf->vdev_ops != &vdev_replacing_ops ||
+			    leaf->vdev_children != 2 || leaf->vdev_islog ||
+			    leaf->vdev_removing || leaf->vdev_noalloc)
+				return (false);
+			vdev_t *old = leaf->vdev_child[0];
+			if (!matches_disk_leaf(old, 0, resume->old_leaf,
+			    ZFS_FSKIT_DISK_REBUILD_MISSING_PATH) ||
+			    vdev_readable(old) || vdev_file_is_pinned_disk(old))
+				return (false);
+			leaf = leaf->vdev_child[1];
+			leaf_id = 1;
+			replacing = true;
+		}
+		if (!matches_disk_leaf(leaf, leaf_id, disk->guid, disk->path))
 			return (false);
 		if (disk->fd == -1) {
 			const char *missing_path = rebuild_missing_path != NULL ?
@@ -1366,19 +1390,20 @@ disk_vdevs_match(spa_t *spa, uint64_t top_guid,
 		    device != disk->device)
 			return (false);
 	}
-	return (missing == (missing_guid != 0));
+	return (missing == (missing_guid != 0) && replacing == (resume != NULL));
 }
 
 static int
 check_disk_pool(spa_t *spa, uint64_t guid, uint64_t top_guid,
     zfs_fskit_disk_topology_t topology, const zfs_fskit_disk_t *disks,
     uint64_t missing_guid,
-    const char *rebuild_missing_path)
+    const char *rebuild_missing_path,
+    const zfs_fskit_replacing_t *resume)
 {
 	spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
 	bool verified = spa_guid(spa) == guid &&
 	    disk_vdevs_match(spa, top_guid, topology, disks, missing_guid,
-	    rebuild_missing_path);
+	    rebuild_missing_path, resume);
 	spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
 	return (verified ? 0 : EPERM);
 }
@@ -1387,14 +1412,15 @@ static int
 check_disk_pool_mos(const char *pool, uint64_t guid, uint64_t top_guid,
     zfs_fskit_disk_topology_t topology, const zfs_fskit_disk_t *disks,
     uint64_t missing_guid,
-    const char *rebuild_missing_path)
+    const char *rebuild_missing_path,
+    const zfs_fskit_replacing_t *resume)
 {
 	spa_t *spa;
 	int error = spa_open(pool, &spa, FTAG);
 	if (error != 0)
 		return (error);
 	error = check_disk_pool(spa, guid, top_guid, topology, disks, missing_guid,
-	    rebuild_missing_path);
+	    rebuild_missing_path, resume);
 	if (error == 0) {
 		const char marker[] = ZFS_FSKIT_DISK_MARKER;
 		char value[sizeof (marker)] = { 0 };
@@ -1416,7 +1442,7 @@ zfs_fskit_check_disk_pool(const char *pool, uint64_t guid, uint64_t top_guid,
     uint64_t missing_guid)
 {
 	return (check_disk_pool_mos(pool, guid, top_guid, topology, disks,
-	    missing_guid, NULL));
+	    missing_guid, NULL, NULL));
 }
 
 int
@@ -1427,7 +1453,16 @@ zfs_fskit_check_disk_rebuild(const char *pool, uint64_t guid, uint64_t top_guid,
 	if (missing_guid == 0)
 		return (EINVAL);
 	return (check_disk_pool_mos(pool, guid, top_guid, topology, disks,
-	    missing_guid, ZFS_FSKIT_DISK_REBUILD_MISSING_PATH));
+	    missing_guid, ZFS_FSKIT_DISK_REBUILD_MISSING_PATH, NULL));
+}
+
+int
+zfs_fskit_check_disk_resume(const char *pool, uint64_t guid, uint64_t top_guid,
+    zfs_fskit_disk_topology_t topology, const zfs_fskit_disk_t *disks,
+    const zfs_fskit_replacing_t *resume)
+{
+	return (check_disk_pool_mos(pool, guid, top_guid, topology, disks,
+	    0, NULL, resume));
 }
 
 static int
@@ -1439,7 +1474,7 @@ verify_writable_pool(const writable_dataset_t *ds, spa_t *spa)
 		return (EIO);
 	if (ds->disk_count != 0)
 		return (check_disk_pool(spa, ds->guid, ds->top_guid,
-		    ds->disk_topology, ds->disks, 0, NULL));
+		    ds->disk_topology, ds->disks, 0, NULL, NULL));
 
 	spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
 	bool verified = spa_guid(spa) == ds->guid &&

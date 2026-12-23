@@ -896,12 +896,22 @@ private struct Commands {
                                capture: capture)
     }
 
-    private func inspect(_ pool: String, members: [String], layout: PoolLayout?) throws -> BrokerStatus {
-        let status = try BrokerStatus(broker("status", pool: pool, members: members), pool: pool, memberCount: members.count)
+    private func checkedStatus(_ data: Data, pool: String, memberCount: Int, layout: PoolLayout?,
+                               expectedGUID: String? = nil) throws -> BrokerStatus {
+        let status = try BrokerStatus(data, pool: pool, memberCount: memberCount)
         guard status.layout == (layout ?? .raidz1) else {
             throw CLIError("Das gelesene Layout stimmt nicht mit dem erwarteten Layout von \(pool) überein.")
         }
+        if let expectedGUID, String(status.guid) != expectedGUID {
+            throw CLIError("Die gelesene GUID stimmt nicht mit der gespeicherten GUID von \(pool) überein.")
+        }
         return status
+    }
+
+    private func inspect(_ pool: String, members: [String], layout: PoolLayout?,
+                         expectedGUID: String? = nil) throws -> BrokerStatus {
+        try checkedStatus(broker("status", pool: pool, members: members), pool: pool,
+                          memberCount: members.count, layout: layout, expectedGUID: expectedGUID)
     }
 
     private func inspect(_ record: PoolRecord) throws -> BrokerStatus {
@@ -909,11 +919,7 @@ private struct Commands {
     }
 
     private func inspect(_ record: PoolRecord, members: [String]) throws -> BrokerStatus {
-        let status = try inspect(record.pool, members: members, layout: record.layout)
-        guard String(status.guid) == record.guid else {
-            throw CLIError("Die gelesene GUID stimmt nicht mit der gespeicherten GUID von \(record.pool) überein.")
-        }
-        return status
+        try inspect(record.pool, members: members, layout: record.layout, expectedGUID: record.guid)
     }
 
     private func requireUnmounted(_ name: String, ignoringCase: Bool = false) throws {
@@ -1168,15 +1174,41 @@ private struct Commands {
             throw CLIError("Die aktuelle Gerätebelegung stimmt nicht mit dem offenen Laufwerkstausch überein.")
         }
         try requireUnclaimed([new], except: name)
-        var surviving = current.members
-        surviving[slot] = "-"
-        guard try inspect(current, members: surviving).healthySurvivors else {
-            throw CLIError("Der Pool muss genau ein fehlendes Mitglied haben. Alle verbliebenen Mitglieder müssen ONLINE und fehlerfrei sein.")
+        var scrubOnly = false
+        if pending == nil {
+            var surviving = current.members
+            surviving[slot] = "-"
+            guard try inspect(current, members: surviving).healthySurvivors else {
+                throw CLIError("Der Pool muss genau ein fehlendes Mitglied haben. Alle verbliebenen Mitglieder müssen ONLINE und fehlerfrei sein.")
+            }
+        } else if let data = try? broker("status", pool: name, members: targetMembers) {
+            // A successful status import verifies the complete native disk tree
+            // against the supplied partition UUIDs. Reject conflicting status data.
+            let status = try checkedStatus(data, pool: name, memberCount: targetMembers.count,
+                                           layout: target.layout, expectedGUID: target.guid)
+            guard status.healthy else {
+                throw CLIError("Der Zielsatz muss vollständig ONLINE und ohne Gerätefehler sein.")
+            }
+            if status.completedScrub {
+                print("Der Wiederaufbau für \(name) ist geprüft. Nutze --finalize, um die lokale Registrierung zu aktualisieren.")
+                return
+            }
+            scrubOnly = true
         }
-        _ = try broker("plan-rebuild", pool: name, members: targetMembers, extra: plan.brokerArguments)
+        if !scrubOnly {
+            // A replacing tree can fail ordinary status import. Its complete
+            // plan is verified by the broker before any rebuild is attempted.
+            _ = try broker("plan-rebuild", pool: name, members: targetMembers, extra: plan.brokerArguments)
+        }
         if mode.isEmpty {
-            print("Austauschplan für \(name) geprüft (Slot \(slot + 1), mindestens \(current.sizes[slot]) Byte).")
-            print("Führe denselben Aufruf mit --confirm-replace aus, um den Wiederaufbau zu starten.")
+            if scrubOnly {
+                print("Der Laufwerkstausch für \(name) ist abgeschlossen. Der abschließende Scrub steht aus.")
+                print("Führe denselben Aufruf mit --confirm-replace aus, um den Scrub zu starten.")
+            } else {
+                print("Austauschplan für \(name) geprüft (Slot \(slot + 1), mindestens \(current.sizes[slot]) Byte).")
+                let action = pending == nil ? "zu starten" : "fortzusetzen"
+                print("Führe denselben Aufruf mit --confirm-replace aus, um den Wiederaufbau \(action).")
+            }
             return
         }
         try requireUnmounted(name)
@@ -1185,24 +1217,38 @@ private struct Commands {
             defer { withExtendedLifetime(registry) {} }
             try requireUnclaimed([new], except: name)
             try store.requireCurrentRecord(current, in: poolFD)
+            guard try store.pendingReplacement(name, in: poolFD) == pending else {
+                throw CLIError("Die Wiederanlaufdatei von \(name) wurde geändert.")
+            }
             if pending == nil { try store.savePending(plan, in: poolFD) }
             else { try store.syncPending(in: poolFD) }
         }
         do {
-            _ = try broker("rebuild", pool: name, members: targetMembers, options: ["--confirm-replace"],
-                           extra: plan.brokerArguments, capture: false)
+            if scrubOnly {
+                try requireReplacementSizes(plan)
+                _ = try broker("scrub-checked", pool: name, members: targetMembers,
+                               extra: [target.guid], capture: false)
+            } else {
+                _ = try broker("rebuild", pool: name, members: targetMembers, options: ["--confirm-replace"],
+                               extra: plan.brokerArguments, capture: false)
+            }
             try finalize(plan, in: poolFD)
         } catch {
             writeNotice("Die Wiederanlaufdatei bleibt erhalten. Prüfe den Austausch mit demselben Aufruf und --finalize.")
+            writeNotice("Ein unterbrochener Wiederaufbau kann mit denselben UUIDs erneut geplant und bestätigt werden.")
             throw error
+        }
+    }
+
+    private func requireReplacementSizes(_ plan: PendingReplacement) throws {
+        guard try runtime.memberSizes(plan.target.members, absent: plan.oldUUID) == plan.target.sizes else {
+            throw CLIError("Die ermittelten GPT-Partitionsgrößen stimmen nicht mit dem geprüften Austauschplan überein.")
         }
     }
 
     private func finalize(_ plan: PendingReplacement, in poolFD: Descriptor) throws {
         let name = plan.original.pool
-        guard try runtime.memberSizes(plan.target.members, absent: plan.oldUUID) == plan.target.sizes else {
-            throw CLIError("Die ermittelten GPT-Partitionsgrößen stimmen nicht mit dem geprüften Austauschplan überein.")
-        }
+        try requireReplacementSizes(plan)
         let status = try inspect(plan.target)
         guard status.healthy, status.completedScrub else {
             throw CLIError("Der Wiederaufbau ist noch nicht bestätigt. Erforderlich sind alle Mitglieder ONLINE ohne Gerätefehler und ein abgeschlossener fehlerfreier Scrub.")
@@ -1351,10 +1397,11 @@ Terminalbefehle zum Starten des Dienstes und zum Einhängen eines registrierten 
 Scrub und Snapshot vergleichen die
 GUID vor einem getrennten Schreibaufruf. Der Broker bindet diese GUID dabei nicht an
 den Schreibaufruf. Lasse die Datenträger bis zum Abschluss angeschlossen.
-replace prüft ohne Zusatz die verbliebenen Mitglieder und die leere
-Ersatzpartition. --confirm-replace startet den Wiederaufbau. Nach einer
-Unterbrechung kann --finalize einen gesunden Pool mit abgeschlossenem Scrub
-nachträglich lokal registrieren.
+replace prüft ohne Zusatz die verbliebenen Mitglieder und die Ersatzpartition.
+--confirm-replace startet den Wiederaufbau oder setzt ihn nach erneuter Prüfung
+mit denselben UUIDs fort. Nach abgeschlossenem Laufwerkstausch kann es den
+ausstehenden Scrub durchführen. --finalize kann einen gesunden Pool mit
+abgeschlossenem Scrub nachträglich lokal registrieren.
 rename prüft beide Namen und den Offline-Pool. --confirm-rename ändert den Poolnamen.
 Nach einer Unterbrechung prüft --finalize den neuen Namen und aktualisiert die Registrierung.
 

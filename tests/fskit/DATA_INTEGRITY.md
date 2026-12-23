@@ -21,6 +21,30 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2439
+
+An interruption during a replacement can leave a `replacing` node on
+disk. Earlier builds rejected the retry as an invalid topology. During
+the initial read-only import RAIDZ can also reconstruct an incomplete
+column before it loads the new drive's dirty time log. This can charge
+a checksum mismatch to the temporary parent.
+
+The explicit retry verifies the pool, partition identities, sizes and
+journal. It requires the same topology on every member, allowing older
+copies of that exact transition on either side of the attach or detach
+commit. It checks the on-disk configuration and pinned devices before
+enabling writes. Only the verified temporary parent can report such
+mismatches at preflight, and only while a healthy new leaf has a pending
+dirty time log and a known resilver transaction. Device errors, persistent
+pool errors and conflicting identities still block recovery. The ordinary
+mount path does not accept a replacement tree.
+
+The retry waits for the current resilver and asks OpenZFS to recheck
+whether the previous member can be detached. The wait for detachment
+after the scan is bounded. An already completed replacement may need
+only its final scrub. Recheck all members on a fresh read-only import
+before updating the local registry. See the [recovery tests](README.md#build-2439-recovery-checks).
+
 ## Development build 2438
 
 The MACL read probe returns ENOATTR only when the native attribute and
@@ -225,14 +249,18 @@ The private protocol changed. The update does not rewrite existing files.
   privileged permission bits are outside this operation. A request to resize
   and set these metadata fields together fails before either change. Native
   resource fork support and arbitrary extended attributes remain incomplete.
-- A completed write may still be buffered. The crash test starts after an
-  explicit sync and keeps the host running. It cannot establish behavior on
-  power loss, controller cache failure or a cable disconnect. A blocked
-  device can delay a transaction or export.
+- A completed write may still be buffered. The service crash and volatile
+  cache tests cover selected points before and after a sync acknowledgment.
+  They keep the host running. Actual power loss, controller firmware,
+  disconnects and partial sector writes need separate hardware testing.
+  A blocked device can delay a transaction or export.
 - Verify target identities independently. Zeroed label areas alone cannot
   establish that the rest of a partition is empty. Creation and replacement
-  can overwrite existing data. Recovery tests cover one missing device and a
-  completed replacement. An interrupted resilver may require manual recovery.
+  can overwrite existing data. Recovery tests cover one missing device and specific
+  interruptions during and after a replacement. A candidate with only
+  initial TXG-zero labels, missing evidence of a published transaction or
+  conflicting membership still requires manual inspection. Never clear
+  those labels just to retry.
 - The [test suite](README.md) runs callbacks and disposable storage. Check
   signed Finder mounts, real copy tools, restart and restore separately on
   expendable media before using a new build for important data.

@@ -9,6 +9,8 @@
 #include <sys/dsl_scan.h>
 #include <sys/sa.h>
 #include <sys/spa.h>
+#include <sys/spa_impl.h>
+#include <sys/txg.h>
 #include <sys/vdev.h>
 #include <sys/vdev_impl.h>
 #include <sys/zap.h>
@@ -46,6 +48,7 @@ static const char lab_pool_comment[] = "openzfs-fskit-lab-v1";
 
 /* Control calls serialize separately from the I/O workers opening vdevs. */
 static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+extern boolean_t spa_mode_readable_spacemaps;
 static pthread_mutex_t files_lock = PTHREAD_MUTEX_INITIALIZER;
 static fskit_pool_file_t files[FSKIT_POOL_VDEVS + 1];
 static size_t file_count;
@@ -743,6 +746,7 @@ typedef struct disk_label {
 	uint64_t pool, top, leaf, txg, state;
 	zfs_fskit_disk_topology_t topology;
 	uint64_t members[FSKIT_POOL_VDEVS];
+	zfs_fskit_replacing_t replacing;
 } disk_label_t;
 
 static boolean_t
@@ -794,9 +798,57 @@ decode_disk_topology(nvlist_t *top, zfs_fskit_disk_topology_t *topology,
 }
 
 static int
-decode_disk_label(const char *pool, nvlist_t *config, disk_label_t *label)
+decode_disk_leaf(nvlist_t *leaf, size_t index, uint64_t *guid,
+    const char *required_path)
 {
-	const char *name, *comment, *type, *path;
+	const char *type, *path;
+	uint64_t id;
+	if (nvlist_nvflag(leaf) != NV_UNIQUE_NAME ||
+	    disk_config_has_aux(leaf) || nvlist_exists(leaf, ZPOOL_CONFIG_CHILDREN) ||
+	    nvlist_exists(leaf, ZPOOL_CONFIG_DEVID) ||
+	    nvlist_exists(leaf, ZPOOL_CONFIG_PHYS_PATH) ||
+	    !zero_or_absent(leaf, ZPOOL_CONFIG_WHOLE_DISK) ||
+	    nvlist_lookup_string(leaf, ZPOOL_CONFIG_TYPE, &type) != 0 ||
+	    strcmp(type, VDEV_TYPE_DISK) != 0 ||
+	    nvlist_lookup_string(leaf, ZPOOL_CONFIG_PATH, &path) != 0 ||
+	    !libzpool_disk_path(path) ||
+	    (required_path != NULL && strcmp(path, required_path) != 0) ||
+	    nvlist_lookup_uint64(leaf, ZPOOL_CONFIG_ID, &id) != 0 ||
+	    id != index || nvlist_lookup_uint64(leaf, ZPOOL_CONFIG_GUID, guid) ||
+	    *guid == 0)
+		return (EINVAL);
+	return (0);
+}
+
+/* Never accept a partially assembled tree on the ordinary import path.
+ * Only an explicit retry of a rebuild can select this configuration. */
+static int
+decode_replacing(nvlist_t *node, size_t index, zfs_fskit_replacing_t *r)
+{
+	nvlist_t **pair;
+	uint_t n;
+	uint64_t id;
+	if (r->parent != 0 || nvlist_nvflag(node) != NV_UNIQUE_NAME ||
+	    disk_config_has_aux(node) || nvlist_exists(node, ZPOOL_CONFIG_PATH) ||
+	    nvlist_exists(node, ZPOOL_CONFIG_DEVID) ||
+	    nvlist_exists(node, ZPOOL_CONFIG_PHYS_PATH) ||
+	    nvlist_lookup_uint64(node, ZPOOL_CONFIG_ID, &id) || id != index ||
+	    nvlist_lookup_uint64(node, ZPOOL_CONFIG_GUID, &r->parent) ||
+	    r->parent == 0 ||
+	    nvlist_lookup_nvlist_array(node, ZPOOL_CONFIG_CHILDREN, &pair, &n) ||
+	    n != 2 || decode_disk_leaf(pair[0], 0, &r->old_leaf, rebuild_missing_path) ||
+	    decode_disk_leaf(pair[1], 1, &r->new_leaf, NULL) ||
+	    r->old_leaf == r->parent || r->new_leaf == r->parent ||
+	    r->old_leaf == r->new_leaf)
+		return (EINVAL);
+	return (0);
+}
+
+static int
+decode_disk_label(const char *pool, nvlist_t *config, disk_label_t *label,
+    boolean_t resuming)
+{
+	const char *name, *comment, *type;
 	nvlist_t *top, **leaves;
 	uint64_t value;
 	boolean_t found = B_FALSE;
@@ -833,24 +885,19 @@ decode_disk_label(const char *pool, nvlist_t *config, disk_label_t *label)
 	    decode_disk_topology(top, &label->topology, &leaves) != 0)
 		return (EINVAL);
 
+	zfs_fskit_replacing_t *r = &label->replacing;
 	for (size_t i = 0; i < label->topology.count; i++) {
-		nvlist_t *leaf = leaves[i];
 		uint64_t *guid = &label->members[i];
-
-		if (nvlist_nvflag(leaf) != NV_UNIQUE_NAME ||
-		    disk_config_has_aux(leaf) ||
-		    nvlist_exists(leaf, ZPOOL_CONFIG_CHILDREN) ||
-		    nvlist_exists(leaf, ZPOOL_CONFIG_DEVID) ||
-		    nvlist_exists(leaf, ZPOOL_CONFIG_PHYS_PATH) ||
-		    !zero_or_absent(leaf, ZPOOL_CONFIG_WHOLE_DISK) ||
-		    nvlist_lookup_string(leaf, ZPOOL_CONFIG_TYPE, &type) != 0 ||
-		    strcmp(type, VDEV_TYPE_DISK) != 0 ||
-		    nvlist_lookup_string(leaf, ZPOOL_CONFIG_PATH, &path) != 0 ||
-		    !libzpool_disk_path(path) ||
-		    nvlist_lookup_uint64(leaf, ZPOOL_CONFIG_ID, &value) != 0 ||
-		    value != i ||
-		    nvlist_lookup_uint64(leaf, ZPOOL_CONFIG_GUID, guid) != 0 ||
-		    *guid == 0 || *guid == label->top || *guid == label->pool)
+		if (nvlist_lookup_string(leaves[i], ZPOOL_CONFIG_TYPE, &type))
+			return (EINVAL);
+		if (resuming && strcmp(type, VDEV_TYPE_REPLACING) == 0) {
+			if (decode_replacing(leaves[i], i, r) != 0)
+				return (EINVAL);
+			*guid = r->new_leaf;
+		} else if (decode_disk_leaf(leaves[i], i, guid, NULL) != 0) {
+			return (EINVAL);
+		}
+		if (*guid == label->top || *guid == label->pool)
 			return (EINVAL);
 		for (size_t j = 0; j < i; j++) {
 			if (*guid == label->members[j])
@@ -858,7 +905,73 @@ decode_disk_label(const char *pool, nvlist_t *config, disk_label_t *label)
 		}
 		found |= *guid == label->leaf;
 	}
+	if (r->parent != 0) {
+		if (r->parent == label->pool || r->parent == label->top ||
+		    r->old_leaf == label->pool || r->old_leaf == label->top)
+			return (EINVAL);
+		for (size_t i = 0; i < label->topology.count; i++) {
+			if (label->members[i] == r->parent || label->members[i] == r->old_leaf)
+				return (EINVAL);
+		}
+	}
 	return (found ? 0 : EINVAL);
+}
+
+typedef struct disk_resume {
+	zfs_fskit_replacing_t pair;
+	boolean_t detached;
+} disk_resume_t;
+
+typedef struct disk_label_group {
+	disk_label_t newest;
+	nvlist_t *config;
+	uint64_t first_txg;
+	size_t members;
+} disk_label_group_t;
+
+/* A label group must describe a single topology, even on a retry. */
+static boolean_t
+same_label_tree(const disk_label_t *a, const disk_label_t *b)
+{
+	return (a->pool == b->pool && a->top == b->top &&
+	    a->topology.parity == b->topology.parity &&
+	    a->replacing.parent == b->replacing.parent &&
+	    a->replacing.old_leaf == b->replacing.old_leaf &&
+	    a->replacing.new_leaf == b->replacing.new_leaf &&
+	    memcmp(a->members, b->members, sizeof (a->members)) == 0);
+}
+
+/*
+ * Even and odd labels can straddle the attach or detach commit. On an
+ * explicit retry require the newer configuration on every pinned member.
+ * The only permitted difference is the exact old -> new transition.
+ */
+static int
+select_rebuild_labels(disk_label_group_t *transition, disk_label_group_t *flat,
+    uint64_t replacement_guid, size_t count, disk_resume_t *resume)
+{
+	const disk_label_t *r = &transition->newest;
+	const disk_label_t *f = &flat->newest;
+	if (!transition->config || r->replacing.new_leaf != replacement_guid)
+		return (EPERM);
+	resume->pair = r->replacing;
+	resume->detached = flat->config && flat->first_txg > r->txg;
+	if ((resume->detached ? flat : transition)->members != count)
+		return (EINVAL);
+	if (flat->config == NULL)
+		return (0);
+	if ((!resume->detached && f->txg >= transition->first_txg) ||
+	    f->pool != r->pool || f->top != r->top ||
+	    f->topology.parity != r->topology.parity)
+		return (EINVAL);
+	for (size_t j = 0; j < count; j++) {
+		uint64_t member = r->members[j];
+		if (!resume->detached && member == r->replacing.new_leaf)
+			member = r->replacing.old_leaf;
+		if (f->members[j] != member)
+			return (EINVAL);
+	}
+	return (0);
 }
 
 /*
@@ -866,12 +979,12 @@ decode_disk_label(const char *pool, nvlist_t *config, disk_label_t *label)
  * The SPA verifies label checksums and loads the MOS during read-only import.
  */
 static int
-read_disk_config(const char *pool, size_t count, const char *absent,
-    boolean_t require_exported, nvlist_t **config)
+read_disk_config_impl(const char *pool, size_t count, const char *absent,
+    boolean_t require_exported, nvlist_t **config, disk_resume_t *resume)
 {
 	vdev_phys_t *phys;
-	nvlist_t *best = NULL;
-	disk_label_t newest = { 0 };
+	disk_label_group_t main = { .first_txg = UINT64_MAX };
+	disk_label_group_t flat = { .first_txg = UINT64_MAX };
 	uint64_t leaf_guids[FSKIT_POOL_VDEVS] = { 0 };
 	if (count < 2 || count > FSKIT_POOL_VDEVS ||
 	    file_count != count - (absent != NULL))
@@ -883,6 +996,7 @@ read_disk_config(const char *pool, size_t count, const char *absent,
 	for (size_t i = 0; i < file_count && error == 0; i++) {
 		uint64_t size = P2ALIGN_TYPED(files[i].bytes, sizeof (vdev_label_t),
 		    uint64_t);
+		boolean_t main_seen = B_FALSE, flat_seen = B_FALSE;
 		for (int l = 0; l < VDEV_LABELS; l++) {
 			uint64_t offset = vdev_label_offset(size, l,
 			    offsetof(vdev_label_t, vl_vdev_phys));
@@ -905,16 +1019,16 @@ read_disk_config(const char *pool, size_t count, const char *absent,
 			}
 
 			disk_label_t label = { 0 };
-			error = decode_disk_label(pool, candidate, &label);
+			error = decode_disk_label(pool, candidate, &label, resume != NULL);
 			if (error == 0 && label.topology.count != count)
 				error = EINVAL;
 			if (error == 0 && require_exported &&
 			    label.state != POOL_STATE_EXPORTED)
 				error = EBUSY;
-			if (error == 0 && best != NULL &&
-			    (label.pool != newest.pool || label.top != newest.top ||
-			    label.topology.parity != newest.topology.parity ||
-			    memcmp(label.members, newest.members, sizeof (label.members))))
+			boolean_t separate = resume != NULL && !label.replacing.parent;
+			disk_label_group_t *group = separate ? &flat : &main;
+			if (error == 0 && group->config != NULL &&
+			    !same_label_tree(&label, &group->newest))
 				error = EINVAL;
 			if (error == 0 && leaf_guids[i] != 0 &&
 			    leaf_guids[i] != label.leaf)
@@ -925,14 +1039,21 @@ read_disk_config(const char *pool, size_t count, const char *absent,
 			}
 
 			leaf_guids[i] = label.leaf;
-			if (label.txg > newest.txg) {
-				nvlist_free(best);
-				best = candidate;
-				newest = label;
+			if (separate)
+				flat_seen = B_TRUE;
+			else
+				main_seen = B_TRUE;
+			group->first_txg = MIN(group->first_txg, label.txg);
+			if (label.txg > group->newest.txg) {
+				nvlist_free(group->config);
+				group->config = candidate;
+				group->newest = label;
 			} else {
 				nvlist_free(candidate);
 			}
 		}
+		main.members += main_seen;
+		flat.members += flat_seen;
 		if (error == 0 && leaf_guids[i] == 0)
 			error = ENOENT;
 		for (size_t j = 0; j < i && error == 0; j++) {
@@ -941,11 +1062,18 @@ read_disk_config(const char *pool, size_t count, const char *absent,
 		}
 	}
 	free(phys);
+	if (error == 0 && resume != NULL)
+		error = absent != NULL ? EINVAL : select_rebuild_labels(&main,
+		    &flat, leaf_guids[count - 1], count, resume);
 	if (error != 0) {
-		nvlist_free(best);
+		nvlist_free(main.config);
+		nvlist_free(flat.config);
 		return (error);
 	}
-
+	boolean_t detached = resume != NULL && resume->detached;
+	disk_label_t newest = detached ? flat.newest : main.newest;
+	nvlist_t *best = detached ? flat.config : main.config;
+	nvlist_free(detached ? main.config : flat.config);
 	nvlist_t *top = fnvlist_lookup_nvlist(best, ZPOOL_CONFIG_VDEV_TREE);
 	nvlist_t **leaves;
 	uint_t leaf_count;
@@ -973,7 +1101,15 @@ read_disk_config(const char *pool, size_t count, const char *absent,
 				.device = files[i].raw_device, .guid = leaf_guids[i]
 			};
 		}
-		fnvlist_add_string(leaves[j], ZPOOL_CONFIG_PATH, disk_manifest[j].path);
+		nvlist_t *leaf = leaves[j];
+		if (resume && !detached && newest.members[j] == resume->pair.new_leaf) {
+			nvlist_t **pair;
+			uint_t n;
+			VERIFY0(nvlist_lookup_nvlist_array(leaf,
+			    ZPOOL_CONFIG_CHILDREN, &pair, &n));
+			leaf = pair[1];
+		}
+		fnvlist_add_string(leaf, ZPOOL_CONFIG_PATH, disk_manifest[j].path);
 	}
 
 	nvlist_t *root = new_vdev(VDEV_TYPE_ROOT);
@@ -989,6 +1125,14 @@ read_disk_config(const char *pool, size_t count, const char *absent,
 	disk_topology = newest.topology;
 	*config = best;
 	return (0);
+}
+
+static int
+read_disk_config(const char *pool, size_t count, const char *absent,
+    boolean_t require_exported, nvlist_t **config)
+{
+	return (read_disk_config_impl(pool, count, absent, require_exported,
+	    config, NULL));
 }
 
 static int
@@ -1446,6 +1590,16 @@ fskit_pool_scrub(const char *pool)
 		error = spa_open(pool, &spa, FTAG);
 	if (error == 0) {
 		error = spa_scan(spa, POOL_SCAN_SCRUB);
+		/* A scrub can already be in progress after reimport. The caller
+		 * still waits for it and checks the final scan result. */
+		if (error == EBUSY && files[0].disk) {
+			pool_scan_stat_t scan;
+			if (spa_scan_get_stats(spa, &scan) == 0 &&
+			    scan.pss_func == POOL_SCAN_SCRUB &&
+			    scan.pss_state == DSS_SCANNING &&
+			    scan.pss_pass_scrub_pause == 0 && scan.pss_errors == 0)
+				error = 0;
+		}
 		spa_close(spa, FTAG);
 	}
 	pthread_mutex_unlock(&pool_lock);
@@ -1939,6 +2093,9 @@ wait_disk_rebuild_scan(const char *pool, pool_scan_func_t expected,
 	dsl_pool_t *dp = spa_get_dsl(spa);
 	const char *name = expected == POOL_SCAN_RESILVER ? "resilver" : "scrub";
 	hrtime_t report_at = 0;
+	/* On import the async worker can dequeue a resilver before its
+	 * first scan transaction is observable. Bound this startup gap. */
+	hrtime_t start_deadline = gethrtime() + SEC2NSEC(15);
 	for (;;) {
 		pool_scan_stat_t scan;
 		if (spa_suspended(spa)) {
@@ -1973,9 +2130,48 @@ wait_disk_rebuild_scan(const char *pool, pool_scan_func_t expected,
 				break;
 			}
 		} else if (expected != POOL_SCAN_RESILVER ||
-		    !dsl_scan_resilver_scheduled(dp)) {
+		    (!dsl_scan_resilver_scheduled(dp) && gethrtime() >= start_deadline)) {
 			error = ENOENT;
 			break;
+		}
+		(void) usleep(250000);
+	}
+	spa_close(spa, FTAG);
+	return (error);
+}
+
+/*
+ * A crash can persist the finished scan before the asynchronous detach.
+ * Ask OpenZFS to recheck the DTLs, never force a detach. Bound the wait
+ * for the wrapping vdev to disappear, not the resilver itself.
+ */
+static int
+finish_disk_replacement(const char *pool)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	hrtime_t deadline = gethrtime() + SEC2NSEC(120);
+	boolean_t requested = B_FALSE;
+	for (;;) {
+		if (spa_suspended(spa)) {
+			error = EIO;
+			break;
+		}
+		spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
+		boolean_t pending = vdev_replace_in_progress(spa->spa_root_vdev);
+		spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+		if (!pending)
+			break;
+		if (gethrtime() >= deadline) {
+			error = ETIMEDOUT;
+			break;
+		}
+		if (!requested) {
+			spa_async_request(spa, SPA_ASYNC_RESILVER_DONE);
+			txg_kick(spa_get_dsl(spa), spa_last_synced_txg(spa) + 2);
+			requested = B_TRUE;
 		}
 		(void) usleep(250000);
 	}
@@ -2035,15 +2231,55 @@ verify_disk_rebuild_result(const char *pool, size_t replacement)
 	return (error);
 }
 
+/*
+ * During the initial read-only load RAIDZ can reconstruct a column before
+ * the in-progress replacement has populated it. Only the replacing parent
+ * may report such mismatches. Require a clean, healthy new device with
+ * an outstanding dirty time log before attributing anything to this case.
+ */
 static int
-check_disk_io_errors(const char *pool, boolean_t require_online)
+check_replacement_leaf(const char *pool, const zfs_fskit_replacing_t *resume,
+    uint64_t *resilver_txg)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	spa_config_enter(spa, SCL_CONFIG | SCL_STATE, FTAG, RW_READER);
+	vdev_t *leaf = vdev_lookup_by_guid(spa->spa_root_vdev, resume->new_leaf);
+	if (spa_mode(spa) != SPA_MODE_READ || leaf == NULL ||
+	    leaf->vdev_parent == NULL || leaf->vdev_parent->vdev_guid != resume->parent ||
+	    leaf->vdev_parent->vdev_ops != &vdev_replacing_ops) {
+		error = EIO;
+	} else {
+		vdev_stat_t stats;
+		vdev_get_stats(leaf, &stats);
+		if (stats.vs_state != VDEV_STATE_HEALTHY || stats.vs_read_errors ||
+		    stats.vs_write_errors || stats.vs_checksum_errors)
+			error = EIO;
+		if (!vdev_dtl_empty(leaf, DTL_MISSING)) {
+			*resilver_txg = leaf->vdev_resilver_txg;
+			if (*resilver_txg == 0)
+				error = EIO;
+		}
+	}
+	spa_config_exit(spa, SCL_CONFIG | SCL_STATE, FTAG);
+	spa_close(spa, FTAG);
+	return (error);
+}
+
+static int
+check_disk_io_errors_impl(const char *pool, boolean_t require_online,
+    uint64_t incomplete_parent)
 {
 	nvlist_t *config = NULL, **leaves;
 	uint64_t count;
 	int error = spa_get_stats(pool, &config, NULL, 0);
 	if (error == 0 && (nvlist_lookup_uint64(config, ZPOOL_CONFIG_ERRCOUNT,
-	    &count) != 0 || count != 0 || nvlist_exists(config, ZPOOL_CONFIG_SUSPENDED)))
+	    &count) != 0 || count != 0 || nvlist_exists(config, ZPOOL_CONFIG_SUSPENDED))) {
+		fprintf(stderr, "%s: unsafe disk pool status or persistent errors\n", pool);
 		error = EIO;
+	}
 	if (error == 0)
 		error = disk_stats_leaves(config, &leaves);
 	for (size_t i = 0; error == 0 && i < disk_topology.count; i++) {
@@ -2056,12 +2292,50 @@ check_disk_io_errors(const char *pool, boolean_t require_online)
 			break;
 		}
 		const vdev_stat_t *vdev = (const vdev_stat_t *)stats;
+		uint64_t guid;
+		boolean_t rebuilding = incomplete_parent != 0 &&
+		    nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_GUID, &guid) == 0 &&
+		    guid == incomplete_parent;
+		if (rebuilding && vdev->vs_checksum_errors != 0)
+			fprintf(stderr, "%s: %llu checksum mismatches on the incomplete "
+			    "replacement group, full scrub required\n", pool,
+			    (u_longlong_t)vdev->vs_checksum_errors);
 		if ((require_online && vdev->vs_state != VDEV_STATE_HEALTHY) ||
 		    vdev->vs_read_errors != 0 || vdev->vs_write_errors != 0 ||
-		    vdev->vs_checksum_errors != 0)
+		    (vdev->vs_checksum_errors != 0 && !rebuilding)) {
+			fprintf(stderr, "%s: member %zu state %llu, read %llu, "
+			    "write %llu, checksum %llu\n", pool, i,
+			    (u_longlong_t)vdev->vs_state, (u_longlong_t)vdev->vs_read_errors,
+			    (u_longlong_t)vdev->vs_write_errors, (u_longlong_t)vdev->vs_checksum_errors);
 			error = EIO;
+		}
 	}
 	nvlist_free(config);
+	return (error);
+}
+
+static int
+check_disk_io_errors(const char *pool, boolean_t require_online)
+{
+	return (check_disk_io_errors_impl(pool, require_online, 0));
+}
+
+static int
+verify_rebuild_scrub(const char *pool)
+{
+	spa_t *spa;
+	int error = spa_open(pool, &spa, FTAG);
+	if (error != 0)
+		return (error);
+	uint64_t before_txg;
+	fprintf(stderr, "%s: starting verification scrub\n", pool);
+	before_txg = spa_last_synced_txg(spa);
+	error = spa_scan(spa, POOL_SCAN_SCRUB);
+	spa_close(spa, FTAG);
+	if (error == 0)
+		error = wait_disk_rebuild_scan(pool, POOL_SCAN_SCRUB, before_txg);
+	if (error == 0)
+		error = check_disk_io_errors(pool, B_FALSE);
 	return (error);
 }
 
@@ -2096,42 +2370,34 @@ run_disk_rebuild(const char *pool, nvlist_t *config, size_t replacement)
 	error = attach_replacement(pool, disk_missing_guid, replacement);
 	if (error == 0)
 		error = wait_disk_rebuild_scan(pool, POOL_SCAN_RESILVER, before_txg);
-	boolean_t waited;
 	if (error == 0)
-		error = spa_wait(pool, ZPOOL_WAIT_REPLACE, &waited);
+		error = finish_disk_replacement(pool);
 	if (error == 0)
 		error = verify_disk_rebuild_result(pool, replacement);
 	if (error == 0)
 		error = check_disk_descriptors(B_FALSE);
-	if (error == 0)
-		error = spa_open(pool, &spa, FTAG);
-	if (error != 0)
-		return (error);
-
-	fprintf(stderr, "%s: starting verification scrub\n", pool);
-	before_txg = spa_last_synced_txg(spa);
-	error = spa_scan(spa, POOL_SCAN_SCRUB);
-	spa_close(spa, FTAG);
-	if (error == 0)
-		error = wait_disk_rebuild_scan(pool, POOL_SCAN_SCRUB, before_txg);
-	if (error == 0)
-		error = check_disk_io_errors(pool, B_FALSE);
-	return (error);
+	return (error ? error : verify_rebuild_scrub(pool));
 }
 
 /* Re-read the same complete pool on the same pinned members. */
 static int
-read_disk_config_same_members(const char *pool, boolean_t require_exported,
-    nvlist_t **config)
+read_same_disk_tree(const char *pool, boolean_t require_exported,
+    nvlist_t **config, const disk_resume_t *resume)
 {
 	zfs_fskit_disk_t expected[FSKIT_POOL_VDEVS];
 	memcpy(expected, disk_manifest, sizeof (expected));
 	uint64_t expected_guid = disk_pool_guid, expected_top = disk_top_guid;
 	zfs_fskit_disk_topology_t topology = disk_topology;
+	disk_resume_t next = { 0 };
 	int error = check_disk_descriptors(B_FALSE);
 	if (error == 0)
-		error = read_disk_config(pool, topology.count, NULL, require_exported,
-		    config);
+		error = read_disk_config_impl(pool, topology.count, NULL, require_exported,
+		    config, resume ? &next : NULL);
+	if (!error && resume && (next.detached != resume->detached ||
+	    next.pair.parent != resume->pair.parent ||
+	    next.pair.old_leaf != resume->pair.old_leaf ||
+	    next.pair.new_leaf != resume->pair.new_leaf))
+		error = EIO;
 	if (error == 0 && (disk_pool_guid != expected_guid ||
 	    disk_top_guid != expected_top || disk_topology.parity != topology.parity))
 		error = EIO;
@@ -2142,6 +2408,49 @@ read_disk_config_same_members(const char *pool, boolean_t require_exported,
 			error = EIO;
 	}
 	return (error);
+}
+
+static int
+read_disk_config_same_members(const char *pool, boolean_t require_exported,
+    nvlist_t **config)
+{
+	return (read_same_disk_tree(pool, require_exported, config, NULL));
+}
+
+/* The read-only import must have validated the original MOS and the
+ * replacement before we enable any writes. Use only its existing DTL,
+ * never re-attach the candidate or start a second replacement. */
+static int
+resume_disk_rebuild(const char *pool, const disk_resume_t *resume,
+    uint64_t resilver_txg)
+{
+	nvlist_t *config = NULL;
+	int error = check_disk_descriptors(B_TRUE);
+	if (error == 0)
+		error = read_same_disk_tree(pool, B_FALSE, &config, resume);
+	if (error == 0) {
+		set_disk_writes(B_TRUE);
+		error = resume->detached ?
+		    disk_maintenance_import_healthy(pool, config, B_FALSE) :
+		    disk_maintenance_import(pool, config, B_FALSE);
+	}
+	nvlist_free(config);
+	if (error != 0)
+		return (error);
+	if (resume->detached)
+		return (verify_rebuild_scrub(pool));
+	fprintf(stderr, "%s: resuming interrupted resilver\n", pool);
+	/* The completed scan of an earlier replacement is not evidence
+	 * that this new leaf has been rebuilt. */
+	error = wait_disk_rebuild_scan(pool, POOL_SCAN_RESILVER,
+	    resilver_txg == 0 ? 0 : resilver_txg - 1);
+	if (error == 0)
+		error = finish_disk_replacement(pool);
+	if (error == 0)
+		error = check_disk_pool(pool);
+	if (error == 0)
+		error = check_disk_descriptors(B_FALSE);
+	return (error ? error : verify_rebuild_scrub(pool));
 }
 
 static int
@@ -2185,32 +2494,69 @@ rebuild_disks(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
 		if (i != target)
 			error = remember_disk(paths[i], fds[i], plan, B_TRUE);
 	}
-	if (error == 0)
+	disk_resume_t prior = { 0 };
+	boolean_t resuming = B_FALSE;
+	if (error == 0) {
 		error = read_disk_config(pool, count, rebuild_missing_path, B_FALSE,
 		    &config);
-	if (error == 0 && (disk_pool_guid != expected_guid || disk_missing_guid == 0))
+		if (error == EINVAL) {
+			/* A transition is not a normal missing-device topology.
+			 * Require all members to name the same replacement pair. */
+			resuming = B_TRUE;
+			error = remember_disk(paths[target], fds[target], plan, B_TRUE);
+			if (error == 0)
+				error = read_disk_config_impl(pool, count, NULL,
+				    B_FALSE, &config, &prior);
+		}
+	}
+	if (error == 0 && (disk_pool_guid != expected_guid ||
+	    (disk_missing_guid == 0) != resuming))
 		error = EPERM;
-	if (error == 0)
+	if (error == 0 && !resuming)
 		error = remember_disk(paths[target], fds[target], plan, B_FALSE);
 	if (error == 0 && files[replacement].bytes < minimum_bytes)
 		error = EOVERFLOW;
-	if (error == 0)
+	if (error == 0 && !resuming)
 		error = check_disk_blank(&files[replacement]);
 	if (error == 0)
 		error = check_disk_descriptors(B_FALSE);
 	if (error == 0) {
 		fprintf(stderr, "%s: checking labels and on-disk configuration read-only\n",
 		    pool);
+		/* Read-only libzpool skips loading the DTL by default. Have
+		 * spa_activate snapshot this setting only for the resume check.
+		 * This service serializes all imports under pool_lock. */
+		boolean_t saved = spa_mode_readable_spacemaps;
+		if (resuming)
+			spa_mode_readable_spacemaps = B_TRUE;
 		error = disk_maintenance_import(pool, config, B_TRUE);
+		spa_mode_readable_spacemaps = saved;
+		if (error != 0)
+			fprintf(stderr, "%s: read-only rebuild import failed: %s\n",
+			    pool, strerror(error));
+	}
+	if (error == 0) {
+		if (!resuming)
+			error = check_disk_rebuild_sources(pool);
+		else if (prior.detached)
+			error = check_disk_pool(pool);
+		else
+			error = zfs_fskit_check_disk_resume(pool, disk_pool_guid,
+			    disk_top_guid, disk_topology, disk_manifest, &prior.pair);
 	}
 	if (error == 0)
-		error = check_disk_rebuild_sources(pool);
-	if (error == 0)
 		error = check_disk_descriptors(B_FALSE);
+	uint64_t resilver_txg = 0;
+	if (error == 0 && resuming && !prior.detached)
+		error = check_replacement_leaf(pool, &prior.pair, &resilver_txg);
+	if (error == 0)
+		error = check_disk_io_errors_impl(pool, prior.detached,
+		    resilver_txg != 0 ? prior.pair.parent : 0);
 	error = disk_maintenance_export(pool, error);
 
 	if (error == 0 && !plan) {
-		error = run_disk_rebuild(pool, config, replacement);
+		error = resuming ? resume_disk_rebuild(pool, &prior, resilver_txg) :
+		    run_disk_rebuild(pool, config, replacement);
 		if (pool_name[0] != '\0')
 			fprintf(stderr, "%s: %s\n", pool, error == 0 ?
 			    "exporting after rebuild and scrub" : "exporting after rebuild failure");

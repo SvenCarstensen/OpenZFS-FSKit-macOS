@@ -117,6 +117,11 @@ typedef struct zfs_fskit_disk {
 	uint64_t guid;
 } zfs_fskit_disk_t;
 
+/* The only non-flat disk topology accepted during recovery. */
+typedef struct zfs_fskit_replacing {
+	uint64_t parent, old_leaf, new_leaf;
+} zfs_fskit_replacing_t;
+
 typedef struct zfs_fskit_disk_topology {
 	size_t count;
 	uint64_t parity;	/* Zero for a mirror, one to three for RAIDZ. */
@@ -142,6 +147,10 @@ int zfs_fskit_check_disk_pool(const char *_Nonnull pool, uint64_t guid,
 int zfs_fskit_check_disk_rebuild(const char *_Nonnull pool, uint64_t guid,
     uint64_t top_guid, zfs_fskit_disk_topology_t topology,
     const zfs_fskit_disk_t *_Nonnull disks, uint64_t missing_guid);
+int zfs_fskit_check_disk_resume(const char *_Nonnull pool, uint64_t guid,
+    uint64_t top_guid, zfs_fskit_disk_topology_t topology,
+    const zfs_fskit_disk_t *_Nonnull disks,
+    const zfs_fskit_replacing_t *_Nonnull resume);
 /* Registers the pinned writable members. Disable before export. */
 int zfs_fskit_enable_disk_writes(const char *_Nonnull pool, uint64_t guid,
     uint64_t top_guid, zfs_fskit_disk_topology_t topology,

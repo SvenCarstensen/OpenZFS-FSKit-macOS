@@ -199,6 +199,8 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_xattr_engine.h tests/fskit/test_rpc_errors.c \
 	tests/fskit/test_security_worker.c tests/fskit/test_macl_probe.c \
 	tests/fskit/test_copy_perf.c tests/fskit/test_copy_perf.sh \
+	tests/fskit/endurance.py tests/fskit/soak_batch.py tests/fskit/soak_io.c \
+	tests/fskit/powercut.mk tests/fskit/powercut_cache.c tests/fskit/test_powercut.py \
 	scripts/fskit-package.sh scripts/fskit-package.py scripts/fskit-ssds.py \
 	scripts/fskit-local.py tests/fskit/test_local.py tests/fskit/LOCAL.md \
 	scripts/fskit-disks.py tests/fskit/test_disks.py tests/fskit/DISKS.md \

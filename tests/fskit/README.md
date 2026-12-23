@@ -10,6 +10,50 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+## Build 2439 recovery checks
+
+The [simulated member test](test_disk_pool.c) runs three times with
+independent image sets. It covers a normal replacement, a process exit
+during reconstructed payload I/O, and successive mixed generations of
+attach and detach labels. The last case also withholds the transition
+from one survivor and requires rejection without writes. Every successful
+retry must survive a fresh read-only import and a payload comparison.
+The [installer tests](test_installer_cli.sh) exercise the local replacement
+journal, confirmation and finalization against a synthetic broker.
+
+Run these additional experiments from an in-tree lab build, as the
+ordinary owner of the checkout. They allocate new files in `.local-build`
+and use private sockets. None of these commands takes a device, mount
+point or an existing pool as input.
+
+```sh
+make -f Makefile -f tests/fskit/powercut.mk powercut-lab
+python3 -B tests/fskit/test_powercut.py
+python3 -B tests/fskit/soak_batch.py --seed 24384000
+python3 -B tests/fskit/endurance.py --hours 0 --seed 24384000
+python3 -B tests/fskit/endurance.py --hours 48 --seed 24384000
+```
+
+The [power cut lab](test_powercut.py) links a private libzpool I/O
+adapter into a separate test binary. It discards volatile writes at
+specified boundaries. Recovery uses the unmodified lab service. Each
+case verifies previously synced files and checks whether the upload
+must be complete or may have a shorter, byte-exact prefix.
+
+The [endurance test](endurance.py) snapshots the two lab executables and
+records their SHA-256 digests. Zero hours runs one full cycle. A longer
+run uses four 96 MiB images, checks for 8 GiB of free space between
+phases, and replaces one of 64 files roughly every five seconds. It
+compares the complete directory, data, FinderInfo and resource forks
+against generated expectations, then scrubs and repeats the checks on
+read-only reimport. Each cycle also tests a newly seeded CLI transfer
+in a separate pool. The log contains one `verified` and one `batch`
+record per cycle. Compare matching cycles by manifest and seed, excluding
+elapsed time. Only a final `passed` record confirms the entire run.
+Keep the host and the build volume available for the requested duration.
+
+## Earlier checks
+
 Build 2438 checks whether a MACL query can return a confirmed miss.
 The [storage probe tests](test_macl_probe.c) inject lookup, identity,
 access and I/O results without reading real macOS access labels. Remote

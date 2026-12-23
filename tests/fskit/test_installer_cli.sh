@@ -146,6 +146,8 @@ STUB
 cat > "$TERRACLI_TEST_BROKER" <<'STUB'
 #!/bin/bash
 set -eu
+rebuild_state=
+if [[ -f "$TERRACLI_TEST_REBUILD_STATE" ]]; then rebuild_state=$(< "$TERRACLI_TEST_REBUILD_STATE"); fi
 case "${1:-}" in
   status)
     [[ "$#" == 6 ]]
@@ -157,12 +159,21 @@ case "${1:-}" in
     [[ "$#" == "$expected" ]]
     (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
     [[ "${!#}" == "${TERRACLI_TEST_WRITE_GUID:-$TERRACLI_TEST_GUID}" ]] || exit 77
+    if [[ "$1" == scrub-checked && "$rebuild_state" == attached && "${TERRACLI_TEST_SCRUB_INCOMPLETE:-}" != yes ]]; then
+        printf 'rebuilt\n' > "$TERRACLI_TEST_REBUILD_STATE"
+    fi
     ;;
   plan-rebuild|--confirm-replace|--confirm-destroy|--confirm-destroy-pool|--confirm-rename)
     (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
     case "$1" in
       plan-rebuild)
-        [[ "$#" == 10 && ! -e "$TERRACLI_TEST_REBUILD_STATE" ]] || exit 9
+        [[ "$#" == 10 && ( ! -e "$TERRACLI_TEST_REBUILD_STATE" || "$rebuild_state" == replacing ) ]] || exit 9
+        if [[ "${TERRACLI_TEST_EDIT_REPLACEMENT_JOURNAL:-}" == yes ]]; then
+          pending="$TERRACLI_TEST_HOME/Library/Application Support/OpenZFS-FSKit/$2/replace-pending.json"
+          /usr/bin/sed "s/$TERRACLI_TEST_GUID/3/" "$pending" > "$pending.changed"
+          /bin/cat "$pending.changed" > "$pending"
+          /bin/rm "$pending.changed"
+        fi
         ;;
       --confirm-replace)
         [[ "$#" == 11 && "$2" == rebuild ]]
@@ -173,6 +184,10 @@ case "${1:-}" in
           zfs-fskit zpool replace "$3" "$9" "$5" --finalize > "$TERRACLI_TEST_REBUILD_STATE.lock" 2>&1 || status=$?
           [[ "$status" == 1 ]]
           /usr/bin/grep -Fq 'läuft bereits eine Pool-Operation' "$TERRACLI_TEST_REBUILD_STATE.lock"
+        fi
+        if [[ "$TERRACLI_TEST_MODE" == interrupted-replacing ]]; then
+          printf 'replacing\n' > "$TERRACLI_TEST_REBUILD_STATE"
+          exit 7
         fi
         printf 'rebuilt\n' > "$TERRACLI_TEST_REBUILD_STATE"
         if [[ "${TERRACLI_TEST_EDIT_CONFIG:-}" == yes ]]; then
@@ -220,17 +235,21 @@ if [[ "$1" == status ]]; then
         done < "$TERRACLI_TEST_RENAME_STATE"
     fi
     if [[ "$2" == "${TERRACLI_TEST_UNRENAMED_TARGET:-}" ]]; then exit 7; fi
+    health=$TERRACLI_TEST_HEALTH
+    if [[ "$3" == - || "$4" == - || "$5" == - || "$6" == - ]]; then
+        # A replacing tree needs the dedicated broker plan.
+        [[ "$rebuild_state" != replacing ]] || exit 7
+        health=DEGRADED
+    else
+        [[ "$rebuild_state" != replacing && "$rebuild_state" != nonblank ]] || exit 7
+    fi
     reported_layout=${TERRACLI_TEST_REPORTED_LAYOUT:-$TERRACLI_TEST_LAYOUT}
     printf '%s guid=%s %s\n' "$2" "$TERRACLI_TEST_GUID" "$reported_layout"
-    health=$TERRACLI_TEST_HEALTH
-    if [[ "$3" == - || "$4" == - || "$5" == - || "$6" == - ]]; then health=DEGRADED; fi
     printf 'root  %s read=0 write=0 checksum=0\n' "$health"
-    if [[ -f "$TERRACLI_TEST_REBUILD_STATE" ]]; then
-        case "$(/bin/cat "$TERRACLI_TEST_REBUILD_STATE")" in
-          rebuilt) printf 'scan scrub finished errors=0 processed=8192\n' ;;
-          pending) printf 'scan resilver in progress errors=0 processed=4096\n' ;;
-        esac
-    fi
+    case "$rebuild_state" in
+      rebuilt) printf 'scan scrub finished errors=0 processed=8192\n' ;;
+      attached) printf 'scan resilver finished errors=0 processed=4096\n' ;;
+    esac
     vdev=raidz
     if [[ "$TERRACLI_TEST_LAYOUT" == MIRROR ]]; then vdev=mirror; fi
     if [[ "$TERRACLI_TEST_MODE" == wrong-vdev ]]; then vdev=raidz; fi
@@ -583,26 +602,64 @@ missing "$pending"
 match "$(printf 'status\ttestpool\t%s\t-\t%s\t%s\t' "$uuid1" "$uuid3" "$uuid4")" "$TERRACLI_TEST_LOG"
 match "$(printf 'plan-rebuild\ttestpool\t%s\t%s\t%s\t%s\t2\t%s\t%s\t134217728' "$uuid1" "$new" "$uuid3" "$uuid4" "$uuid2" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
 
+: > "$TERRACLI_TEST_LOG"
+printf 'replacing\n' > "$TERRACLI_TEST_REBUILD_STATE"
+rejected 7 "${replace[@]}" --confirm-replace
+missing "$pending"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'First replacement must inspect the survivors even in a replacing tree'
+
 printf 'nonblank\n' > "$TERRACLI_TEST_REBUILD_STATE"
 rejected 9 "${replace[@]}" --confirm-replace
 missing "$pending"
 rm "$TERRACLI_TEST_REBUILD_STATE"
 : > "$TERRACLI_TEST_LOG"
-TERRACLI_TEST_MODE=interrupted TERRACLI_TEST_CHECK_LOCK=yes rejected 7 "${replace[@]}" --confirm-replace
+TERRACLI_TEST_MODE=interrupted-replacing TERRACLI_TEST_CHECK_LOCK=yes rejected 7 "${replace[@]}" --confirm-replace
 match 'Wiederanlaufdatei bleibt erhalten' "$err"
 match "$new" "$pending"
 cmp "$fixture/original-registration.json" "$config"
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace' ]] || fail 'Interrupted rebuild must keep old registration'
 match "$(printf '%s\trebuild\ttestpool\t%s\t%s\t%s\t%s\t2\t%s\t%s\t134217728' --confirm-replace "$uuid1" "$new" "$uuid3" "$uuid4" "$uuid2" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+cp "$pending" "$fixture/original-replacement-journal.json"
 
 : > "$TERRACLI_TEST_LOG"
-rejected 9 "${replace[@]}" --confirm-replace
-[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild' ]] || fail 'Nonblank replacement must never be written again'
-printf 'pending\n' > "$TERRACLI_TEST_REBUILD_STATE"
-rejected 1 "${replace[@]}" --finalize
-match 'fehlerfreier Scrub' "$err"
+rejected 1 zfs-fskit zpool replace testpool "$uuid2" "$newer" --confirm-replace
+match 'anderer offener Laufwerkstausch' "$err"
+/usr/bin/sed "s/$TERRACLI_TEST_GUID/3/" "$fixture/original-registration.json" > "$config"
+rejected 1 "${replace[@]}" --confirm-replace
+match 'Gerätebelegung stimmt nicht' "$err"
+cat "$fixture/original-registration.json" > "$config"
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Mismatched replacement journals must prevent broker calls'
+cmp "$fixture/original-replacement-journal.json" "$pending"
+
+"${replace[@]}" > "$out"
+match 'um den Wiederaufbau fortzusetzen' "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild' ]] || fail 'Matching replacement preview must use the full broker plan without writing'
+match "$(printf 'plan-rebuild\ttestpool\t%s\t%s\t%s\t%s\t2\t%s\t%s\t134217728' "$uuid1" "$new" "$uuid3" "$uuid4" "$uuid2" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
+cmp "$fixture/original-replacement-journal.json" "$pending"
 cmp "$fixture/original-registration.json" "$config"
-printf 'rebuilt\n' > "$TERRACLI_TEST_REBUILD_STATE"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_EDIT_REPLACEMENT_JOURNAL=yes rejected 1 "${replace[@]}" --confirm-replace
+match 'Wiederanlaufdatei von testpool wurde geändert' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild' ]] || fail 'Journal changes during planning must prevent write confirmation'
+cat "$fixture/original-replacement-journal.json" > "$pending"
+
+: > "$TERRACLI_TEST_LOG"
+printf 'nonblank\n' > "$TERRACLI_TEST_REBUILD_STATE"
+rejected 9 "${replace[@]}" --confirm-replace
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild' ]] || fail 'A rejected replacement plan must prevent writes'
+printf 'replacing\n' > "$TERRACLI_TEST_REBUILD_STATE"
+: > "$TERRACLI_TEST_LOG"
+rejected 7 "${replace[@]}" --finalize
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Finalization of a partial resilver must only read status'
+cmp "$fixture/original-registration.json" "$config"
+cmp "$fixture/original-replacement-journal.json" "$pending"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_MODE=interrupted rejected 7 "${replace[@]}" --confirm-replace
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace' ]] || fail 'Confirmed retry must run only after the broker accepts the full plan'
+cmp "$fixture/original-registration.json" "$config"
+cmp "$fixture/original-replacement-journal.json" "$pending"
 : > "$TERRACLI_TEST_LOG"
 "${replace[@]}" --finalize > "$out"
 match 'lokale Registrierung aktualisiert' "$out"
@@ -622,13 +679,60 @@ match "$newer" "$pending"
 rejected 1 "${replace[@]}" --finalize
 match 'keine passende Wiederanlaufdatei' "$err"
 cat "$fixture/first-replacement.json" > "$config"
-rm "$TERRACLI_TEST_REBUILD_STATE"
+cp "$pending" "$fixture/second-replacement-journal.json"
+printf 'replacing\n' > "$TERRACLI_TEST_REBUILD_STATE"
 : > "$TERRACLI_TEST_LOG"
 "${replace[@]}" --confirm-replace > "$out"
 match 'lokale Registrierung aktualisiert' "$out"
 match "$newer" "$config"
 missing "$pending"
-[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace\nstatus' ]] || fail 'Confirmed rebuild must end with read-only verification'
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nplan-rebuild\n--confirm-replace\nstatus' ]] || fail 'Confirmed rebuild retry must end with read-only verification'
+
+# Model an independent interruption after resilver and before the final scrub.
+cat "$fixture/first-replacement.json" > "$config"
+cp -p "$fixture/second-replacement-journal.json" "$pending"
+printf 'attached\n' > "$TERRACLI_TEST_REBUILD_STATE"
+: > "$TERRACLI_TEST_LOG"
+"${replace[@]}" > "$out"
+match 'Der abschließende Scrub steht aus' "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Scrub preview must only read the complete target status'
+match "$(printf 'status\ttestpool\t%s\t%s\t%s\t%s\t' "$uuid1" "$newer" "$uuid3" "$uuid4")" "$TERRACLI_TEST_LOG"
+cmp "$fixture/first-replacement.json" "$config"
+cmp "$fixture/second-replacement-journal.json" "$pending"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_GUID=3 rejected 1 "${replace[@]}" --confirm-replace
+match 'GUID stimmt nicht' "$err"
+TERRACLI_TEST_REPORTED_LAYOUT=MIRROR rejected 1 "${replace[@]}" --confirm-replace
+match 'Layout stimmt nicht' "$err"
+TERRACLI_TEST_MODE=damaged-leaf rejected 1 "${replace[@]}" --confirm-replace
+match 'vollständig ONLINE und ohne Gerätefehler' "$err"
+rejected 1 "${replace[@]}" --finalize
+match 'fehlerfreier Scrub' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nstatus\nstatus\nstatus' ]] || fail 'Bad identity, health or incomplete finalization must only read status'
+cmp "$fixture/first-replacement.json" "$config"
+cmp "$fixture/second-replacement-journal.json" "$pending"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_WRITE_GUID=3 rejected 77 "${replace[@]}" --confirm-replace
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nscrub-checked' ]] || fail 'Checked scrub must reject changed identity before finalization'
+cmp "$fixture/first-replacement.json" "$config"
+cmp "$fixture/second-replacement-journal.json" "$pending"
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_SCRUB_INCOMPLETE=yes rejected 1 "${replace[@]}" --confirm-replace
+match 'fehlerfreier Scrub' "$err"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nscrub-checked\nstatus' ]] || fail 'Scrub confirmation must verify successful completion before registration'
+cmp "$fixture/first-replacement.json" "$config"
+cmp "$fixture/second-replacement-journal.json" "$pending"
+
+: > "$TERRACLI_TEST_LOG"
+"${replace[@]}" --confirm-replace > "$out"
+match 'lokale Registrierung aktualisiert' "$out"
+match "$newer" "$config"
+missing "$pending"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nscrub-checked\nstatus' ]] || fail 'Confirmed scrub retry must only scrub and verify'
+match "$(printf 'scrub-checked\ttestpool\t%s\t%s\t%s\t%s\t%s' "$uuid1" "$newer" "$uuid3" "$uuid4" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_LOG"
 
 : > "$TERRACLI_TEST_LOG"
 rejected 2 zpool create createpool "${members[@]}"

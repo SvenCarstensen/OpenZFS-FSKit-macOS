@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2438) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2439) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -47,7 +47,12 @@ check is needed. The menu also supports scrub, root dataset snapshots, renaming,
 destruction and replacement of a failed drive. Disable automatic startup before
 changing the registered drives or name, destroying a pool or updating. Keep an
 independent backup. Rebuilding requires an empty GPT ZFS partition at least as
-large as the old one. Use **Finalize replacement…** to check an interrupted operation.
+large as the old one. After an interruption keep the same drives and partition
+UUIDs. Preview the original replacement command again before confirming it.
+The retry can continue a recorded replacement or perform the outstanding
+verification scrub. Use **Finalize replacement…** or `--finalize` only to
+register a healthy completed replacement with a successful scrub. If the
+identity checks fail, preserve the media and recovery journal for inspection.
 
 ## Drive selection and pool names
 

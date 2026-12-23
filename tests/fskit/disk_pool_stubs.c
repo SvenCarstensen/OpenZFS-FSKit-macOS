@@ -39,6 +39,9 @@ static atomic_size_t write_at_flush_slot = FSKIT_TEST_DISK_FIXTURES;
 static const void *write_at_flush_data;
 static size_t write_at_flush_length;
 static off_t write_at_flush_offset;
+static atomic_size_t interrupt_slot = FSKIT_TEST_DISK_FIXTURES;
+static const void *interrupt_pattern;
+static size_t interrupt_pattern_length;
 
 int
 fskit_test_disk_register(size_t slot, int fd)
@@ -96,6 +99,15 @@ fskit_test_disk_dirty_at_flush(size_t slot)
 {
 	static const unsigned char sector[FSKIT_TEST_SECTOR_BYTES] = { 1 };
 	fskit_test_disk_write_at_flush(slot, sector, sizeof (sector), 0);
+}
+
+void
+fskit_test_disk_interrupt_on_write(size_t slot, const void *pattern,
+    size_t length)
+{
+	interrupt_pattern = pattern;
+	interrupt_pattern_length = length;
+	atomic_store(&interrupt_slot, slot);
 }
 
 static bool
@@ -245,14 +257,23 @@ mock_pwrite(int fd, const void *buf, size_t length, off_t offset)
 	struct stat st;
 	if (fstat(fd, &st) != 0)
 		return (-1);
-	if (fixture_slot(&st) < FSKIT_TEST_DISK_FIXTURES) {
+	size_t slot = fixture_slot(&st);
+	if (slot < FSKIT_TEST_DISK_FIXTURES) {
 		(void) atomic_fetch_add(&write_requests, 1);
 		if (!sector_io(length, offset)) {
 			errno = EINVAL;
 			return (-1);
 		}
 	}
-	return (pwrite(fd, buf, length, offset));
+	ssize_t written = pwrite(fd, buf, length, offset);
+	if (written > 0 && slot < FSKIT_TEST_DISK_FIXTURES &&
+	    slot == atomic_load(&interrupt_slot) &&
+	    memmem(buf, (size_t)written, interrupt_pattern,
+	    interrupt_pattern_length) != NULL) {
+		/* Leave the reconstructed bytes on disk with the repair in flight. */
+		_exit(fsync(fd) == 0 ? FSKIT_TEST_REBUILD_INTERRUPTED : 1);
+	}
+	return (written);
 }
 
 #define	INTERPOSE(replacement, original)					\
