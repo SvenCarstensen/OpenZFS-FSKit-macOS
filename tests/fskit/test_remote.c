@@ -185,6 +185,60 @@ expect_resolved_name(zfs_fskit_remote_t *r, uint64_t dir, const char *name,
 	    !strncmp(resolved, expected_name, sizeof (resolved)));
 }
 
+/* A stock 4 KiB macOS AppleDouble with only a system provenance
+ * entry. Use big-endian fields and dummy values for its private data. */
+static void
+test_provenance_companion(zfs_fskit_remote_t *r, uint64_t dir,
+    const char *name, uint64_t sidecar, uint64_t owner)
+{
+	unsigned char bytes[4096] = {0, 5, 0x16, 7, 0, 2};
+#define PUT16(at, n) do { bytes[at] = (n) >> 8; bytes[(at) + 1] = (n) & 255; } while (0)
+	PUT16(24, 2);
+	PUT16(28, 9);
+	PUT16(32, 50);
+	PUT16(36, 3760);
+	PUT16(40, 2);
+	PUT16(44, 3810);
+	PUT16(48, 286);
+	memcpy(bytes + 84, "ATTR", 4);
+	PUT16(94, 3810);
+	PUT16(98, 152);
+	PUT16(102, 11);
+	PUT16(118, 1);
+	PUT16(122, 152);
+	PUT16(126, 11);
+	bytes[130] = 21;
+	memcpy(bytes + 131, "com.apple.provenance", 21);
+	memset(bytes + 152, 0x5e, 11);
+	PUT16(3812, 256);
+	PUT16(3816, 256);
+	PUT16(3824, 30);
+	memcpy(bytes + 3826, "This resource fork intentionally left blank   ", 46);
+	memcpy(bytes + 4066, bytes + 3810, 16);
+	PUT16(4090, 28);
+	PUT16(4092, 30);
+	PUT16(4094, 65535);
+#undef PUT16
+	const size_t mutation[] = {0, 50, 81, 102, 132, 3811, 3960, 4095};
+	for (size_t i = 0; i < sizeof (mutation) / sizeof (mutation[0]); i++) {
+		uint64_t found;
+		zfs_item_attrs_t attr;
+		char stored[ZFS_FSKIT_NAME_SIZE];
+		bool absent, fallback = false;
+		size_t actual;
+		if (i)
+			bytes[mutation[i]] ^= 1;
+		EXPECT(zfs_fskit_remote_write(r, sidecar, 0, sizeof (bytes),
+		    bytes, &actual), 0);
+		REQUIRE(actual == sizeof (bytes));
+		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, name, &found,
+		    &attr, &absent, stored, &fallback), 0);
+		REQUIRE(found == owner && !absent && fallback == (i != 0));
+		if (i)
+			bytes[mutation[i]] ^= 1;
+	}
+}
+
 static void
 test_unicode_names(zfs_fskit_remote_t *r, uint64_t parent)
 {
@@ -240,6 +294,7 @@ test_unicode_names(zfs_fskit_remote_t *r, uint64_t parent)
 		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, alternate,
 		    &found, &attr, &missing, resolved, &companion), 0);
 		REQUIRE(!missing && companion && found == obj);
+		test_provenance_companion(r, dir, alternate, sidecar, obj);
 		EXPECT(zfs_fskit_remote_remove(r, dir, sibling, sidecar), 0);
 		EXPECT(zfs_fskit_remote_reclaim(r, sidecar), 0);
 		EXPECT(zfs_fskit_remote_lookup_resolved(r, dir, alternate,

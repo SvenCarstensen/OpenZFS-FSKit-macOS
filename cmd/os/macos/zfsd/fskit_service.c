@@ -107,6 +107,78 @@ reclaim_handle(const char *pool, const struct handle *h, bool *retained)
 	return (err);
 }
 
+/* A macOS program can create an AppleDouble file just to record
+ * provenance. That does not make the empty FinderInfo and resource
+ * slots authoritative. Recognize only the standard empty layout and
+ * never modify the companion. All other layouts keep legacy fallback. */
+static bool
+provenance_only(const unsigned char *data)
+{
+	static const unsigned char header[] = {
+		0, 5, 0x16, 7, 0, 2, 0, 0, /* AppleDouble v2 */
+	};
+	static const unsigned char descriptors[] = {
+		0, 2,
+		0, 0, 0, 9, 0, 0, 0, 50, 0, 0, 0x0e, 0xb0,
+		0, 0, 0, 2, 0, 0, 0x0e, 0xe2, 0, 0, 1, 0x1e
+	};
+	/* One packed entry at 120, followed by its name and 11 bytes
+	 * of opaque provenance. No user metadata in the unused space. */
+	static const unsigned char attributes[] = {
+		'A', 'T', 'T', 'R', 0, 0, 0, 0, 0, 0, 0x0e, 0xe2,
+		0, 0, 0, 152, 0, 0, 0, 11,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+		0, 0, 0, 152, 0, 0, 0, 11, 0, 0, 21
+	};
+	static const char key[] = "com.apple.provenance";
+	static const char label[] = "This resource fork intentionally left blank   ";
+	static const unsigned char empty_map[30] = {
+		[2] = 1, [6] = 1, [15] = 30,
+		[25] = 28, [27] = 30, [28] = 255, [29] = 255
+	};
+	static const unsigned char zeros[3810] = {0};
+	const unsigned char *fork = data + 3810;
+	return (memcmp(data, header, sizeof (header)) == 0 &&
+	    memcmp(data + 24, descriptors, sizeof (descriptors)) == 0 &&
+	    memcmp(data + 50, zeros, 34) == 0 &&
+	    memcmp(data + 84, attributes, sizeof (attributes)) == 0 &&
+	    memcmp(data + 131, key, sizeof (key)) == 0 &&
+	    memcmp(data + 163, zeros, 3810 - 163) == 0 &&
+	    memcmp(fork, empty_map, 16) == 0 &&
+	    memcmp(fork + 16, label, sizeof (label)) == 0 &&
+	    memcmp(fork + 16 + sizeof (label), zeros, 240 - sizeof (label)) == 0 &&
+	    memcmp(fork + 256, empty_map, sizeof (empty_map)) == 0);
+}
+
+static int
+legacy_companion(const char *pool, uint64_t parent, const char *name,
+    uint64_t *fallback)
+{
+	char companion[ZFS_FSKIT_NAME_SIZE] = "._";
+	if (strlcpy(companion + 2, name, sizeof (companion) - 2) >=
+	    sizeof (companion) - 2)
+		return (0);
+	uint64_t obj;
+	bool missing = false;
+	int error = zfs_fskit_lookup_checked(pool, parent, companion,
+	    &obj, &missing);
+	if (error)
+		return (error == ENOENT && missing ? 0 : error);
+	*fallback = 1;
+	zfs_item_attrs_t attr;
+	error = zfs_fskit_getattr(pool, obj, &attr);
+	unsigned char data[4096];
+	if (error || !S_ISREG(attr.mode) || attr.nlink != 1 ||
+	    attr.size != sizeof (data) || attr.uid != geteuid() ||
+	    !(attr.mode & S_IRUSR))
+		return (error);
+	size_t actual = 0;
+	error = zfs_fskit_read(pool, obj, 0, sizeof (data), data, &actual);
+	if (!error && actual == sizeof (data) && provenance_only(data))
+		*fallback = 0;
+	return (error);
+}
+
 static int
 dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
     fsr_reply_t *p, void *data)
@@ -151,19 +223,8 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		 * a hint for fallback, never an object handle or a file to edit. */
 		if (!err && q->op == FSR_LOOKUP && (q->flags & FSR_LOOKUP_SIDECAR) &&
 		    strcmp(q->name, ".") && strcmp(q->name, "..") &&
-		    strncmp(p->dirent.name, "._", 2) &&
-		    strlen(p->dirent.name) <= ZFS_FSKIT_NAME_SIZE - 3) {
-			char companion[ZFS_FSKIT_NAME_SIZE] = "._";
-			(void) strlcpy(companion + 2, p->dirent.name,
-			    sizeof (companion) - 2);
-			uint64_t ignored;
-			bool missing = false;
-			int status = zfs_fskit_lookup_checked(pool, q->obj,
-			    companion, &ignored, &missing);
-			if (status && !(status == ENOENT && missing))
-				return (status);
-			v[2] = status == 0;
-		}
+		    strncmp(p->dirent.name, "._", 2))
+			err = legacy_companion(pool, q->obj, p->dirent.name, &v[2]);
 		return (err ? err : remember(pool, handles, *v, NULL, 0,
 		    &p->attr));
 	}

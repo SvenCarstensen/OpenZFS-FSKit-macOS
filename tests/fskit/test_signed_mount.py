@@ -41,6 +41,12 @@ LEGACY_DATA = b"legacy data fork\x00\xff"
 LEGACY_FINDER_INFO = b"TEXTttxt" + bytes(24)
 LEGACY_RESOURCE_FORK = b"legacy resource fork\x00\xff\x01"
 APPLEDOUBLE_HEADER = bytes.fromhex("0005160700020000")
+APPLEDOUBLE_MAX_SIZE = 64 * 1024 + 286
+# XNU's empty resource fork consists of the header, padded sentinel and an empty map.
+EMPTY_FORK_HEADER = struct.pack(">4I", 256, 256, 0, 30)
+EMPTY_RESOURCE_FORK = (EMPTY_FORK_HEADER
+                       + b"This resource fork intentionally left blank   ".ljust(240, b"\x00")
+                       + EMPTY_FORK_HEADER + struct.pack(">I5H", 0, 0, 0, 28, 30, 0xffff))
 COPYFILE_XATTR = 1 << 2
 COPYFILE_EXCL = 1 << 17
 COPYFILE_NOFOLLOW = (1 << 18) | (1 << 19)
@@ -398,7 +404,7 @@ def verify_hardlinked_payload(directory, payload, metadata):
                 raise TestError(f"{name!r} returned different payload bytes.")
     if not os.path.samestat(*stats):
         raise TestError("The payload and its hard link refer to different files.")
-    verify_no_appledouble(directory, names)
+    verify_no_appledouble_payload(directory, names)
 
 
 def verify_finder_info_rename(directory, read_only, metadata):
@@ -435,7 +441,7 @@ def verify_finder_info_rename(directory, read_only, metadata):
                 verify_finder_info(fd, name, metadata, updated)
             finally:
                 os.close(fd)
-        verify_no_appledouble(directory, (original, alias))
+        verify_no_appledouble_payload(directory, (original, alias))
         verify_names_absent(directory, (renamed,))
         os.rename(original, renamed, src_dir_fd=directory, dst_dir_fd=directory)
 
@@ -451,7 +457,7 @@ def verify_finder_info_rename(directory, read_only, metadata):
             or (before is not None and not os.path.samestat(before, stats[0]))):
         raise TestError("Renaming a hard link changed its identity or link count.")
     verify_names_absent(directory, (original,))
-    verify_no_appledouble(directory, (original, renamed, alias))
+    verify_no_appledouble_payload(directory, (original, renamed, alias))
 
 
 def verify_resource_fork_links(directory, names, metadata, payload, expected, before):
@@ -478,7 +484,7 @@ def verify_resource_fork_links(directory, names, metadata, payload, expected, be
     if (not os.path.samestat(*stats) or any(info.st_nlink != 2 for info in stats)
             or (before is not None and not os.path.samestat(before, stats[0]))):
         raise TestError("The resource fork hard links changed identity or link count.")
-    verify_no_appledouble(directory, names)
+    verify_no_appledouble_payload(directory, names)
 
 
 def verify_named_resource_forks(directory, names, expected):
@@ -541,7 +547,7 @@ def verify_resource_fork_rename(directory, read_only, metadata):
     verify_resource_fork_links(directory, names, metadata, payload, updated, before)
     verify_named_resource_forks(directory, names, updated)
     verify_names_absent(directory, (original,))
-    verify_no_appledouble(directory, (original, renamed, alias))
+    verify_no_appledouble_payload(directory, (original, renamed, alias))
 
 
 def verify_unicode_file(directory, names, original, payload):
@@ -563,8 +569,62 @@ def verify_names_absent(directory, names):
         raise TestError(f"Unexpected directory entry {name!r}.")
 
 
-def verify_no_appledouble(directory, names):
-    verify_names_absent(directory, (f"._{name}" for name in names))
+def verify_system_appledouble(directory, name):
+    companion = f"._{name}"
+    try:
+        fd = os.open(companion, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 82 <= info.st_size <= APPLEDOUBLE_MAX_SIZE:
+            raise TestError(f"Invalid AppleDouble file or size for {companion!r}.")
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size or not data.startswith(APPLEDOUBLE_HEADER):
+        raise TestError(f"Invalid AppleDouble header for {companion!r}.")
+
+    count, finder_id, finder_offset, finder_length, fork_id, fork_offset, fork_length = (
+        struct.unpack_from(">H6I", data, 24))
+    if (count != 2 or finder_id != 9 or finder_offset != 50 or finder_length < 32
+            or fork_id != 2 or finder_offset + finder_length != fork_offset
+            or fork_offset + fork_length != len(data)):
+        raise TestError(f"Invalid AppleDouble entries for {companion!r}.")
+    if any(data[finder_offset:finder_offset + 32]):
+        raise TestError(f"{companion!r} contains FinderInfo data.")
+    fork = data[fork_offset:]
+    if fork not in (b"", EMPTY_RESOURCE_FORK):
+        raise TestError(f"{companion!r} contains resource fork data.")
+
+    if finder_length == 32:
+        return
+    # macOS places the ATTR block after FinderInfo and its two alignment bytes.
+    if fork_offset < 120 or any(data[82:84]):
+        raise TestError(f"Invalid AppleDouble attribute header for {companion!r}.")
+    magic, _, total, start, length, reserved, flags, count = struct.unpack_from(
+        ">4s4I12s2H", data, 84)
+    if (magic != b"ATTR" or total != fork_offset or start < 120 or start + length > total
+            or any(reserved) or flags or count > 1):
+        raise TestError(f"Invalid or unexpected AppleDouble attributes for {companion!r}.")
+    if count == 0:
+        if length or any(data[120:total]):
+            raise TestError(f"Unaccounted AppleDouble attribute data for {companion!r}.")
+        return
+
+    if start < 131:
+        raise TestError(f"Truncated AppleDouble attribute entry for {companion!r}.")
+    offset, size, flags, name_length = struct.unpack_from(">IIHB", data, 120)
+    name_end = 131 + name_length
+    entry_end = (name_end + 3) & ~3
+    # A blank file can carry macOS's 11-byte provenance record.
+    if (offset != start or size != 11 or size != length or flags or entry_end > start
+            or data[131:name_end] != b"com.apple.provenance\x00"
+            or any(data[name_end:start]) or any(data[start + length:total])):
+        raise TestError(f"Invalid or unexpected AppleDouble attribute data for {companion!r}.")
+
+
+def verify_no_appledouble_payload(directory, names):
+    for name in names:
+        verify_system_appledouble(directory, name)
 
 
 def make_legacy_appledouble(work, metadata):
@@ -586,7 +646,7 @@ def make_legacy_appledouble(work, metadata):
 def seed_legacy_appledouble(directory, companion):
     # Simulate files written when Finder metadata was stored in a separate companion.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    for name, value in ((LEGACY_DATA_NAME, LEGACY_DATA), (LEGACY_COMPANION_NAME, companion)):
+    for name, value in ((LEGACY_COMPANION_NAME, companion), (LEGACY_DATA_NAME, LEGACY_DATA)):
         fd = os.open(name, flags, 0o600, dir_fd=directory)
         with os.fdopen(fd, "wb") as stream:
             stream.write(value)

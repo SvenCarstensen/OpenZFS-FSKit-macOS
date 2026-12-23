@@ -26,7 +26,10 @@ be lost with the enclosure.
 The build 2434 limited handler still produced different FinderInfo values
 through hard links on a signed mount. The standard handler now keeps its
 allowlist internal, recognizes older AppleDouble companions on lookup and
-leaves conflicting companions alone. Native values take precedence. Keep
+leaves conflicting companions alone. Native values take precedence. An AppleDouble
+file containing only the recognized macOS provenance record with empty
+FinderInfo and a canonical empty resource map does not select legacy
+storage. A change to either slot or to the format retains the fallback. Keep
 the companions and the source files until the signed mount test and a
 comparison of the files in your own transfer have both succeeded.
 
