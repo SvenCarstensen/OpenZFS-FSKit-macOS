@@ -3408,7 +3408,8 @@ static int
 xattr_list_legacy(objset_t *os, uint64_t dir, nvlist_t *names, size_t *length)
 {
 	zap_cursor_t cursor;
-	zap_attribute_t *entry = zap_attribute_alloc();
+	/* Read the full stored name before applying the xattr name limit. */
+	zap_attribute_t *entry = zap_attribute_long_alloc();
 	zap_cursor_init(&cursor, os, dir);
 	int error;
 	while ((error = zap_cursor_retrieve(&cursor, entry)) == 0) {

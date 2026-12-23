@@ -607,8 +607,8 @@ test_created_metadata(const char *pool, uint64_t root,
 	verify_created_metadata(pool, root, snapshots);
 }
 
-/* Reproduce two distinct keys from an older, byte-sensitive writer.
- * Only change the spelling of a regular fixture file in the same directory. */
+/* Seed a name an older or foreign writer could have stored.
+ * Only change the key of a regular fixture file in the same directory. */
 static void
 fixture_move_key(const char *pool, uint64_t dir, const char *from, const char *to)
 {
@@ -634,6 +634,72 @@ fixture_move_key(const char *pool, uint64_t dir, const char *from, const char *t
 	CHECK(zap_remove(os, dir, from, tx), 0);
 	dmu_tx_commit(tx);
 	dmu_objset_rele(os, FTAG);
+}
+
+static void
+verify_legacy_xattr_long_name(const char *pool, uint64_t root)
+{
+	const char file_name[] = "legacy-xattr-owner";
+	const char dir_name[] = "legacy-xattr-dir";
+	const char short_key[] = "macos:com.apple.FinderInfo";
+	const char visible_name[] = "com.apple.FinderInfo";
+	const char staged_key[] = "unsupported";
+	const unsigned char finder_info[32] = { 'T', 'E', 'X', 'T' };
+	const uint64_t xattr_flag = ZFS_XATTR;
+	uid_t uid = geteuid();
+	gid_t gid = getegid();
+	uint64_t file, dir, visible, unsupported;
+	CHECK(zfs_fskit_create(pool, root, file_name, S_IFREG | 0600, uid, gid,
+	    &file), 0);
+	CHECK(zfs_fskit_create(pool, root, dir_name, S_IFDIR | 0700, uid, gid,
+	    &dir), 0);
+	CHECK(zfs_fskit_create(pool, dir, short_key, S_IFREG | 0600, uid, gid,
+	    &visible), 0);
+	CHECK(zfs_fskit_create(pool, dir, staged_key, S_IFREG | 0600, uid, gid,
+	    &unsupported), 0);
+	size_t size;
+	CHECK(zfs_fskit_write(pool, visible, 0, sizeof (finder_info),
+	    finder_info, &size), 0);
+	REQUIRE(size == sizeof (finder_info));
+
+	char long_key[ZAP_MAXNAMELEN + 2];
+	memset(long_key, 'x', sizeof (long_key) - 1);
+	long_key[sizeof (long_key) - 1] = '\0';
+	/* Seed a legacy directory, including a key beyond the FSKit limit. */
+	fixture_move_key(pool, dir, staged_key, long_key);
+	fixture_update_u64_sa(pool, visible, ZPL_FLAGS, &xattr_flag, UINT64_MAX);
+	fixture_update_u64_sa(pool, unsupported, ZPL_FLAGS, &xattr_flag,
+	    UINT64_MAX);
+	fixture_update_u64_sa(pool, dir, ZPL_FLAGS, &xattr_flag, UINT64_MAX);
+	fixture_update_u64_sa(pool, dir, ZPL_PARENT, &file, 0);
+	fixture_update_u64_sa(pool, file, ZPL_XATTR, &dir, 0);
+
+	unsigned char value[sizeof (finder_info)];
+	size = sizeof (value);
+	CHECK(zfs_fskit_getxattr(pool, file, visible_name, value, &size), 0);
+	REQUIRE(size == sizeof (value) &&
+	    memcmp(finder_info, value, size) == 0);
+	size = 0;
+	CHECK(zfs_fskit_listxattr(pool, file, NULL, &size), 0);
+	REQUIRE(size == sizeof (visible_name));
+	char names[sizeof (visible_name)];
+	CHECK(zfs_fskit_listxattr(pool, file, names, &size), 0);
+	REQUIRE(size == sizeof (names) &&
+	    memcmp(visible_name, names, size) == 0);
+
+	/* Restore the staged directory for ordinary namespace cleanup. */
+	fixture_update_u64_sa(pool, file, ZPL_XATTR, NULL, 0);
+	fixture_update_u64_sa(pool, dir, ZPL_PARENT, &root, 0);
+	const uint64_t clear = 0;
+	fixture_update_u64_sa(pool, dir, ZPL_FLAGS, &clear, ~ZFS_XATTR);
+	fixture_update_u64_sa(pool, visible, ZPL_FLAGS, &clear, ~ZFS_XATTR);
+	fixture_update_u64_sa(pool, unsupported, ZPL_FLAGS, &clear, ~ZFS_XATTR);
+	fixture_move_key(pool, dir, long_key, staged_key);
+	CHECK(zfs_fskit_unlink(pool, dir, short_key, visible, false), 0);
+	CHECK(zfs_fskit_unlink(pool, dir, staged_key, unsupported, false), 0);
+	CHECK(zfs_fskit_unlink(pool, root, dir_name, dir, true), 0);
+	CHECK(zfs_fskit_unlink(pool, root, file_name, file, false), 0);
+	CHECK(zfs_fskit_drain_unlinked(pool), 0);
 }
 
 static void
@@ -760,6 +826,7 @@ main(int argc, char **argv)
 	verify_entry(pool, root, "..", root);
 	test_unicode_conflicts(pool, root);
 	verify_legacy_xattr_removal_guard(pool, root);
+	verify_legacy_xattr_long_name(pool, root);
 
 	uint32_t uid = getuid(), gid = getgid();
 	/* A cached snapshot must reflect inheritance, not the caller's GID. */
