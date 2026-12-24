@@ -72,13 +72,24 @@ zfs_fskit_disks_CPPFLAGS = -I$(srcdir)/cmd/os/macos/zfsd
 zfs_fskit_disks_CFLAGS = -Wall -Wextra -std=gnu99 -fblocks
 zfs_fskit_disks_LDFLAGS = -framework IOKit -framework CoreFoundation -framework DiskArbitration -framework Security
 
+# Only the Swift overlay exposes SecTask validation against live code
+# requirements. Use the same architecture and deployment target as the C host.
+fskit_swift_sdk = $(shell xcrun --sdk macosx --show-sdk-path)
+fskit_swift_arch = $(subst aarch64,arm64,$(host_cpu))
+fskit_swift_target = $(if $(MACOSX_DEPLOYMENT_TARGET),-target $(fskit_swift_arch)-apple-macos$(MACOSX_DEPLOYMENT_TARGET))
+dist_noinst_DATA += cmd/os/macos/zfsd/FSKitPeerTask.swift
+CLEANFILES += FSKitPeerTask.$(OBJEXT)
+FSKitPeerTask.$(OBJEXT): cmd/os/macos/zfsd/FSKitPeerTask.swift
+	$(AM_V_GEN)xcrun --sdk macosx swiftc -parse-as-library -O -swift-version 6 \
+	    $(fskit_swift_target) -emit-object -o $@ "$<"
+
 zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c \
 	cmd/os/macos/zfsd/fskit_extension_peer.h cmd/os/macos/zfsd/fskit_macl_probe.h
 zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
 zfs_fskit_pool_CFLAGS = $(AM_CFLAGS) -fblocks
 zfs_fskit_pool_OBJCFLAGS = -fobjc-arc
-zfs_fskit_pool_LDADD = $(ZFSFSKit_LDADD)
-zfs_fskit_pool_LDFLAGS = -framework Foundation $(zfs_fskit_disks_LDFLAGS)
+zfs_fskit_pool_LDADD = FSKitPeerTask.$(OBJEXT) $(ZFSFSKit_LDADD) -lbsm
+zfs_fskit_pool_LDFLAGS = -L"$(fskit_swift_sdk)/usr/lib/swift" -framework Foundation $(zfs_fskit_disks_LDFLAGS)
 
 # The receiver fixture includes the service with a synthetic write backend.
 fskit_rpc_write_stream_test_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) \
@@ -86,7 +97,7 @@ fskit_rpc_write_stream_test_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_commo
 fskit_rpc_write_stream_test_CPPFLAGS = $(fskit_flags)
 fskit_rpc_write_stream_test_CFLAGS = $(zfs_fskit_pool_CFLAGS)
 fskit_rpc_write_stream_test_OBJCFLAGS = -fobjc-arc
-fskit_rpc_write_stream_test_LDADD = $(ZFSFSKit_LDADD)
+fskit_rpc_write_stream_test_LDADD = $(zfs_fskit_pool_LDADD)
 fskit_rpc_write_stream_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
 
 fskit_taskq_test_SOURCES = tests/fskit/test_taskq.c
@@ -198,6 +209,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_compact.inc \
 	tests/fskit/test_xattr_engine.h tests/fskit/test_rpc_errors.c \
 	tests/fskit/test_security_worker.c tests/fskit/test_macl_probe.c \
+	tests/fskit/test_peer_task.sh tests/fskit/test_peer_task.c \
 	tests/fskit/test_copy_perf.c tests/fskit/test_copy_perf.sh \
 	tests/fskit/endurance.py tests/fskit/soak_batch.py tests/fskit/soak_io.c \
 	tests/fskit/powercut.mk tests/fskit/powercut_cache.c tests/fskit/test_powercut.py \

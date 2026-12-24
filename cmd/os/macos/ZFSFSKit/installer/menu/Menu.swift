@@ -53,7 +53,8 @@ private final class DetailsWindow: NSWindow {
 final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
-    private var jobs: [ObjectIdentifier: () throws -> Void] = [:]
+    private var jobs: [ObjectIdentifier: @MainActor () async throws -> Void] = [:]
+    private var performingJob = false
     private var catalog: Catalog?
     private var failure: String?
     private var refreshing = false
@@ -123,16 +124,16 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let pool = selectedPool, detailsWindow?.isVisible == true {
                 updateDetails(pool)
             }
-            if failure == nil, !bootSetup, let catalog { checkRenameOffers(catalog) }
+            if failure == nil, !bootSetup, !performingJob, let catalog { checkRenameOffers(catalog) }
         }
     }
 
     @discardableResult
     private func add(_ menu: NSMenu, _ text: String, _ symbol: String? = nil, enabled: Bool = true,
-                     job: (() throws -> Void)? = nil) -> NSMenuItem {
+                     job: (@MainActor () async throws -> Void)? = nil) -> NSMenuItem {
         let entry = NSMenuItem(title: text, action: job == nil ? nil : #selector(performJob(_:)), keyEquivalent: "")
         entry.target = self
-        entry.isEnabled = enabled && job != nil
+        entry.isEnabled = enabled && job != nil && !performingJob
         if let symbol { entry.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         if let job { jobs[ObjectIdentifier(entry)] = job }
         menu.addItem(entry)
@@ -140,11 +141,14 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func performJob(_ sender: NSMenuItem) {
-        guard let job = jobs[ObjectIdentifier(sender)] else { return }
+        guard !performingJob, let job = jobs[ObjectIdentifier(sender)] else { return }
+        performingJob = true
         NSApp.activate()
-        do { try job() }
-        catch { show("OpenZFS FSKit",error.localizedDescription) }
-        refresh()
+        Task {
+            defer { performingJob = false; refresh() }
+            do { try await job() }
+            catch { show("OpenZFS FSKit",error.localizedDescription) }
+        }
     }
 
     private func show(_ title: String, _ detail: String) {
@@ -155,9 +159,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
-    private func reveal(_ volume: Mounted) throws {
+    private func reveal(_ volume: Mounted) async throws {
         let tools = Tools.installed
-        try tools.verify()
+        _ = try await Task.detached(priority: .userInitiated) {
+            try tools.verify()
+        }.value
         tools.refreshFinder(volume)
         guard try Mounted.all().contains(volume),
               NSWorkspace.shared.open(URL(fileURLWithPath: volume.path)) else {
@@ -177,8 +183,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let view = PoolDetails(row: row, record: record, pending: catalog?.pending[pool],
                                refreshed: lastScan, openFinder: { [weak self] in
-            guard let volume = row.mount else { return }
-            do { try self?.reveal(volume) } catch { self?.show(pool, error.localizedDescription) }
+            guard let self, let volume = row.mount, !self.performingJob else { return }
+            self.performingJob = true
+            Task {
+                defer { self.performingJob = false }
+                do { try await self.reveal(volume) }
+                catch { self.show(pool, error.localizedDescription) }
+            }
         }, close: { [weak self] in self?.detailsWindow?.close() })
         if pool == selectedPool, let window = detailsWindow, window.isVisible,
            let controller = window.contentViewController as? NSHostingController<PoolDetails> {
@@ -229,20 +240,23 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try self?.create()
         }
         add(menu,word("Pool übernehmen…","Register existing pool…","Enregistrer un pool…","Registrar pool existente…"),
-            "square.and.arrow.down") { [weak self] in try self?.registerPool() }
+            "square.and.arrow.down") { [weak self] in try await self?.registerPool() }
         add(menu,word("Aktualisieren","Refresh","Actualiser","Actualizar"),"arrow.clockwise") { [weak self] in self?.refresh() }
         menu.addItem(.separator())
         add(menu,word("OpenZFS öffnen…","Open OpenZFS…","Ouvrir OpenZFS…","Abrir OpenZFS…"),"macwindow") { [weak self] in
-            try self?.openHost()
+            try await self?.openHost()
         }
         add(menu,word("Menü beenden","Quit menu","Quitter le menu","Salir del menú"),"power") {
             NSApp.terminate(nil)
         }
     }
 
-    private func openHost() throws {
-        let tools = Tools.installed
-        try tools.verify()
+    private func openHost() async throws {
+        let tools = try await Task.detached(priority: .userInitiated) {
+            let tools = Tools.installed
+            try tools.verify()
+            return tools
+        }.value
         let workspace = NSWorkspace.shared
         let host = workspace.runningApplications.first {
             !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == tools.host.path
@@ -265,7 +279,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .launch:
             let config = NSWorkspace.OpenConfiguration()
             config.allowsRunningApplicationSubstitution = false
-            workspace.openApplication(at: tools.host, configuration: config)
+            workspace.openApplication(at: tools.host, configuration: config, completionHandler: nil)
             return
         case .overview:
             break
@@ -370,7 +384,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           try Mounted.all().isEmpty else { throw PoolFailure("OpenZFS – \(record.pool)") }
                     if configured { try plan.disable() }
                 }.value
-                try Request.launch(["rename", record.pool, target, record.guid])
+                try await Request.launch(["rename", record.pool, target, record.guid])
                 if configured { restoreStartup = (target, record.guid, Date()) }
             } catch { show(renameTitle, error.localizedDescription) }
         }
@@ -380,7 +394,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let name = row.pool
         if let volume = row.mount {
             add(sub,word("Im Finder öffnen","Open in Finder","Afficher dans le Finder","Abrir en Finder"),"folder") { [weak self] in
-                try self?.reveal(volume)
+                try await self?.reveal(volume)
             }
             add(sub,word("Auswerfen…","Eject…","Éjecter…","Expulsar…"),"eject") { [weak self] in
                 try volume.eject()
@@ -419,25 +433,25 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in self?.renamePool(record) }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
-            "checkmark.shield",enabled:all) { try Request.launch(["status",name]) }
+            "checkmark.shield",enabled:all) { try await Request.launch(["status",name]) }
         add(sub,word("Daten prüfen (Scrub)…","Scrub pool…","Vérifier les données (scrub)…","Verificar datos (scrub)…"),
-            "stethoscope",enabled:all) { try Request.launch(["scrub",name]) }
+            "stethoscope",enabled:all) { try await Request.launch(["scrub",name]) }
         add(sub,word("Snapshot anlegen…","Create snapshot…","Créer un instantané…","Crear instantánea…"),
             "camera",enabled:all) { [weak self] in
             if let label = self?.input("Snapshot · \(name)", "Snapshot", initial:"snapshot-\(Int(Date().timeIntervalSince1970))") {
-                try Request.launch(["snapshot",name,label])
+                try await Request.launch(["snapshot",name,label])
             }
         }
         if let pending {
             let pair = [pending.original.members[pending.slot],pending.target.members[pending.slot]]
             add(sub,word("Wiederaufbau abschließen…","Finalize replacement…","Finaliser le remplacement…","Finalizar sustitución…"),
                 "checkmark.circle",enabled:idle) {
-                try Request.launch(["finalize",name] + pair)
+                try await Request.launch(["finalize",name] + pair)
             }
         }
         add(sub,word("Auf Ersatzlaufwerk wiederaufbauen…","Rebuild on replacement drive…","Reconstruire sur un disque de remplacement…",
                      "Reconstruir en una unidad de repuesto…"),"arrow.triangle.2.circlepath",enabled:idle && !configured && row.missing.count == 1) { [weak self] in
-                try self?.replace(row, record, pending)
+                try await self?.replace(row, record, pending)
         }
         if row.mount != nil {
             add(sub,word("Für Wartung zuerst auswerfen","Eject before maintenance","Éjecter avant la maintenance","Expulsar antes del mantenimiento"))
@@ -453,7 +467,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                "Les données et instantanés de ce pool seront perdus. Les tables de partition seront conservées.",
                                "Se perderán todos los datos y las instantáneas de este pool. Se conservan las tablas de particiones.")
             if self?.confirm(name,message + "\n\nGUID \(record.guid)\n" + record.members.joined(separator:"\n")) == true {
-                try Request.launch(["destroy",name,record.guid])
+                try await Request.launch(["destroy",name,record.guid])
             }
         }
     }
@@ -546,8 +560,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.setContentSize(NSSize(width: 614, height: 636))
         window.center()
         model.close = { [weak window] in window?.close() }
-        model.proceed = { [weak self, weak window] proposed in
-            guard let self, let window, window.isVisible else { return }
+        model.proceed = { [weak self, weak window, weak model] proposed in
+            guard let self, let window, let model, window.isVisible, !self.performingJob else { return }
+            self.performingJob = true
+            defer { self.performingJob = false }
             let message = word("Diese Laufwerke werden für den neuen Pool initialisiert. Vorhandene Daten können verloren gehen.",
                                "These drives will be initialized for the new pool. Existing data may be lost.",
                                "Ces disques seront initialisés pour le nouveau pool. Les données existantes risquent d’être perdues.",
@@ -558,20 +574,24 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 proposed.drives.map(\.description).joined(separator: "\n") + "\n\n" + message
             guard self.confirm(proposed.name, detail) else { return }
             do {
-                guard proposed.matches(try Catalog.scan(choose:true)) else {
-                    throw PoolFailure(self.noCandidate)
+                try await Request.launch(["create", proposed.name, proposed.layout.rawValue.lowercased()] +
+                                         proposed.drives.map(\.uuid)) {
+                    guard window.isVisible else { throw CancellationError() }
+                    guard proposed == model.proposal, proposed.matches(try Catalog.scan(choose:true)) else {
+                        throw PoolFailure(self.noCandidate)
+                    }
                 }
-                try Request.launch(["create", proposed.name, proposed.layout.rawValue.lowercased()] +
-                                   proposed.drives.map(\.uuid))
                 window.close()
-            } catch { self.show(proposed.name, error.localizedDescription) }
+            } catch {
+                if window.isVisible { self.show(proposed.name, error.localizedDescription) }
+            }
         }
         creationWindow = window
         window.makeKeyAndOrderFront(nil)
         model.scan()
     }
 
-    private func replace(_ row: Row, _ record: PoolRecord, _ pending: Pending?) throws {
+    private func replace(_ row: Row, _ record: PoolRecord, _ pending: Pending?) async throws {
         guard row.missing.count == 1, let old = row.missing.first, let i = record.members.firstIndex(of:old) else { return }
         let slot = i + 1
         let title = row.pool + " · " + word("Laufwerk \(slot)", "Drive \(slot)", "Disque \(slot)", "Unidad \(slot)")
@@ -595,9 +615,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let selected = try choose(title,from:options,count:1) else { return }
             replacement = selected[0]
         }
-        func launch(_ operation: String) throws {
-            guard try candidates().contains(replacement) else { throw PoolFailure(noCandidate) }
-            try Request.launch([operation, row.pool, old, replacement.uuid])
+        func launch(_ operation: String) async throws {
+            try await Request.launch([operation, row.pool, old, replacement.uuid]) {
+                guard try candidates().contains(replacement) else { throw PoolFailure(noCandidate) }
+            }
         }
         let new = replacement.uuid
         let message = word("Die neue Partition wird nach erfolgreicher Prüfung überschrieben. Während des Wiederaufbaus weder Terminal schließen noch das Gehäuse trennen.",
@@ -611,16 +632,16 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: word("Nur prüfen","Check only","Vérifier seulement","Solo comprobar"))
         alert.addButton(withTitle: word("Wiederaufbauen…","Rebuild…","Reconstruire…","Reconstruir…"))
         switch alert.runModal() {
-        case .alertSecondButtonReturn: try launch("plan")
+        case .alertSecondButtonReturn: try await launch("plan")
         case .alertThirdButtonReturn:
             if confirm(row.pool, "\(old)\n→ \(new)\n\n" + message) {
-                try launch("replace")
+                try await launch("replace")
             }
         default: break
         }
     }
 
-    private func registerPool() throws {
+    private func registerPool() async throws {
         let dialog = NSOpenPanel()
         dialog.allowedContentTypes = [.json]
         dialog.allowsMultipleSelection = false
@@ -645,7 +666,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle:word("Übernehmen","Register","Enregistrer","Registrar"))
         alert.addButton(withTitle:cancelTitle)
         if alert.runModal() == .alertFirstButtonReturn {
-            try Request.launch(["register-config",record.pool,url.path])
+            try await Request.launch(["register-config",record.pool,url.path])
         }
     }
 }

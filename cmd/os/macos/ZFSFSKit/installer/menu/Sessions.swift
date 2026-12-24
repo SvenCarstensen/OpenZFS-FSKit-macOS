@@ -2,8 +2,10 @@
 import AppKit
 import Darwin
 import Foundation
+import LightweightCodeRequirements
 import OSLog
 import Security
+import Synchronization
 
 struct Tools: Sendable {
     let host: URL
@@ -18,6 +20,21 @@ struct Tools: Sendable {
 
     @discardableResult
     func verify() throws -> String {
+        guard Thread.isMainThread else { return try checkSignature() }
+
+        // Headless commands keep their calling thread for terminal and signal
+        // handling. The code-signing checks run on an explicitly queued worker.
+        let result = Mutex<Result<String, Error>>(.failure(PoolFailure("OpenZFS Menu – signature")))
+        let work = DispatchWorkItem {
+            let checked = Result { try checkSignature() }
+            result.withLock { $0 = checked }
+        }
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
+        work.wait()
+        return try result.withLock { try $0.get() }
+    }
+
+    private func checkSignature() throws -> String {
         let expected = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications/ZFSFSKit.app").resolvingSymlinksInPath()
         guard host.path == expected.path, host.path == host.resolvingSymlinksInPath().path,
@@ -27,28 +44,51 @@ struct Tools: Sendable {
                                    "Installez d’abord OpenZFS.", "Instala OpenZFS primero."))
         }
         let base = String(id.dropLast(5))
-        var own: SecCode?
-        var ownStatic: SecStaticCode?
-        var data: CFDictionary?
-        guard SecCodeCopySelf([], &own) == errSecSuccess, let own,
-              SecCodeCheckValidity(own, [], nil) == errSecSuccess,
-              SecCodeCopyStaticCode(own, [], &ownStatic) == errSecSuccess, let ownStatic,
-              SecCodeCopySigningInformation(ownStatic, SecCSFlags(rawValue: kSecCSSigningInformation), &data) == errSecSuccess,
-              let team = (data as? [String:Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
-              team.range(of: #"\A[A-Z0-9]{10}\z"#, options: .regularExpression) != nil else {
-            throw PoolFailure("OpenZFS Menu – signature")
-        }
+        let checks = SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+        let team = try verifiedMenuTeam(id: id, checks: checks)
         for (url, suffix) in [(host,""), (cli,".cli"), (broker,".pool.disks")] {
             let rule = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier \"\(base + suffix)\""
             var req: SecRequirement?
             var code: SecStaticCode?
-            let checks = SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate | kSecCSCheckAllArchitectures)
             guard url.resolvingSymlinksInPath().path == url.path,
                   SecRequirementCreateWithString(rule as CFString, [], &req) == errSecSuccess,
                   let req, SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
                   let code, SecStaticCodeCheckValidity(code, checks, req) == errSecSuccess else {
                 throw PoolFailure("\(url.lastPathComponent) – signature")
             }
+        }
+        return team
+    }
+
+    // Bind the running task to the exact, verified menu on disk. A matching
+    // path, identifier or signing team alone would also match another build.
+    private func verifiedMenuTeam(id: String, checks: SecCSFlags) throws -> String {
+        let menu = Bundle.main.bundleURL
+        let rule = "anchor apple generic and identifier \"\(id)\""
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        var data: CFDictionary?
+        guard menu.path == host.appendingPathComponent("Contents/Helpers/OpenZFSMenu.app").path,
+              menu.resolvingSymlinksInPath().path == menu.path,
+              SecStaticCodeCreateWithPath(menu as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCheckValidity(code, checks, requirement) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &data) == errSecSuccess,
+              let info = data as? [String: Any],
+              let hash = info[kSecCodeInfoUnique as String] as? Data, hash.count == 20,
+              let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              team.range(of: #"\A[A-Z0-9]{10}\z"#, options: .regularExpression) != nil,
+              let task = SecTaskCreateFromSelf(nil) else {
+            throw PoolFailure("OpenZFS Menu – signature")
+        }
+        let current = try ProcessCodeRequirement.allOf {
+            SigningIdentifier(id)
+            TeamIdentifier(team)
+            CodeDirectoryHash(hash)
+            ProcessCodeSigningFlags.isSuperset(of: [.isSigned, .isDynamicallyValid, .isHardenedRuntimeEnforced])
+        }
+        guard try SecTaskValidateForRequirement(task: task, requirement: current) else {
+            throw PoolFailure("OpenZFS Menu – signature")
         }
         return team
     }

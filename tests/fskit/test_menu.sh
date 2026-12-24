@@ -3,11 +3,10 @@
 set -eu
 umask 077
 cd "$(dirname "$0")/../.."
-mkdir -p .local-build
-fixture=$(mktemp -d .local-build/menu-tests.XXXXXXXX)
+# Keep the /tmp spelling used by Foundation when resolving synthetic home paths.
+fixture=$(mktemp -d /tmp/openzfs-menu-tests.XXXXXXXX)
 cleanup() {
-    rm -f "$fixture/test-menu" "$fixture/test-boot-broker" "$fixture/test-disk-transport"
-    rmdir "$fixture"
+    python3 -B -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$fixture"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
@@ -24,12 +23,91 @@ xcrun clang -Wall -Wextra -Werror -fblocks -std=gnu99 \
 
 installer=cmd/os/macos/ZFSFSKit/installer
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+    -module-cache-path "$fixture/swift-cache" \
     -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
     "$installer/menu/Actions.swift" "$installer/menu/CreatePool.swift" \
     "$installer/menu/Boot.swift" "$installer/menu/BootInstall.swift" \
     tests/fskit/test_menu.swift -o "$fixture/test-menu"
 "$fixture/test-menu"
+
+# Exercise the compiled LaunchAgent entry point in a private synthetic home.
+# Reject at the first signature call, before opening a pool or starting a job.
+menu_bundle="$fixture/home/Applications/ZFSFSKit.app/Contents/Helpers/OpenZFSMenu.app"
+menu_worker="$menu_bundle/Contents/MacOS/OpenZFSMenu"
+mkdir -p "$menu_bundle/Contents/MacOS"
+xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
+    -module-cache-path "$fixture/swift-cache" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" \
+    "$installer"/menu/*.swift -o "$menu_worker"
+xcrun clang -Wall -Wextra -Werror -target arm64-apple-macos27.0 -dynamiclib -framework Security \
+    -x c - -o "$fixture/menu-signature-probe.dylib" <<'C'
+#include <Security/Security.h>
+#include <pthread.h>
+#include <stdio.h>
+
+static OSStatus reject_signature(void)
+{
+    fputs(pthread_main_np() ? "signature on main thread\n" :
+        "signature on worker thread\n", stderr);
+    return errSecCSUnsigned;
+}
+
+static OSStatus reject_dynamic_code(SecCSFlags flags, SecCodeRef *code)
+{
+    (void)flags;
+    (void)code;
+    return reject_signature();
+}
+
+static OSStatus reject_static_code(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *code)
+{
+    (void)path;
+    (void)flags;
+    (void)code;
+    return reject_signature();
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct {
+    const void *replacement;
+    const void *original;
+} probes[] = {
+    { (const void *)reject_dynamic_code, (const void *)SecCodeCopySelf },
+    { (const void *)reject_static_code, (const void *)SecStaticCodeCreateWithPath },
+};
+C
+python3 -B - "$fixture" "$menu_worker" <<'PY'
+from pathlib import Path
+import os
+import plistlib
+import subprocess
+import sys
+
+if os.getuid() == 0 or os.geteuid() != os.getuid():
+    print("FSKit menu login worker signature test requires an unprivileged user. Skipping.")
+    sys.exit(0)
+
+fixture, executable = map(Path, sys.argv[1:])
+home = fixture / "home"
+(executable.parents[1] / "Info.plist").write_bytes(plistlib.dumps({
+    "CFBundleExecutable": executable.name,
+    "CFBundleIdentifier": "org.example.fskit-test.menu",
+    "CFBundlePackageType": "APPL",
+}))
+result = subprocess.run([executable, "--boot-mount", "login", "menu-test"],
+                        env={"HOME": str(home), "CFFIXED_USER_HOME": str(home),
+                             "DYLD_INSERT_LIBRARIES": str(fixture / "menu-signature-probe.dylib")},
+                        cwd=fixture, capture_output=True, timeout=15)
+expected = "signature on worker thread\n✗ OpenZFS Menu – signature\n".encode()
+if result.returncode != 1 or result.stdout or result.stderr != expected:
+    raise SystemExit(f"Login worker must reject the signature off the main thread (exit {result.returncode}): "
+                     f"{result.stderr.decode(errors='replace').strip()}")
+if (home / "Library").exists():
+    raise SystemExit("Login worker accessed the pool registry before validating its signature")
+print("FSKit menu login worker signature test passed.")
+PY
+
 python3 -B - "$fixture/test-menu" <<'PY'
 import errno
 import os

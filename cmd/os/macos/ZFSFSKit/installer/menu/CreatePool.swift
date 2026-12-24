@@ -31,7 +31,7 @@ final class CreationModel: ObservableObject {
     @Published private(set) var catalog: Catalog?
     @Published private(set) var working = false
     @Published private(set) var issue: String?
-    var proceed: ((PoolProposal) -> Void)?
+    var proceed: (@MainActor (PoolProposal) async -> Void)?
     var close: (() -> Void)?
 
     private let load: @Sendable () throws -> Catalog
@@ -91,7 +91,7 @@ final class CreationModel: ObservableObject {
                                      "Sélection modifiée. Vérifiez-la.", "La selección ha cambiado. Revísala.")
                         return
                     }
-                    proceed?(original)
+                    await proceed?(original)
                 }
             case .failure:
                 catalog = nil

@@ -21,6 +21,28 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2440
+
+The menu checks its signed bundle on a worker and binds its CDHash, team
+and signing identifier to the live task using Apple's
+[Lightweight Code Requirements](https://developer.apple.com/documentation/lightweightcoderequirements).
+The running code must have a valid signature and hardened runtime. GUI
+actions await the result. Command-line operations retain their original
+terminal, signal handling and execution order.
+
+The pool service uses the kernel's socket audit token to locate the
+extension and to verify its running task. It checks the Apple signing
+chain, identifiers, runtime, entitlements and CDHashes of both endpoints.
+A debugged task fails validation. An unverified client cannot opt in
+to native provenance handling.
+
+The privileged broker continues to authenticate each XPC request and
+reply with the message's audit token, including the path of the running
+broker. The status client, listener and serve client can each trigger
+a system lookup of `/private/var/db/DetachedSignatures`. A missing database
+during that lookup is distinct from a failed signature check. Keep these
+events visible and check the actual authentication and mount results.
+
 ## Development build 2439
 
 An interruption during a replacement can leave a `replacing` node on

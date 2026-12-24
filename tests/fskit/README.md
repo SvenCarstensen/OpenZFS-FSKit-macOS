@@ -10,6 +10,27 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+## Build 2440 signature checks
+
+Run `tests/fskit/test_menu.sh` as an ordinary user. It runs the login
+worker with a private home and rejects its first signature request.
+The test requires that request to occur off the main thread and checks
+that startup stops before accessing a registry.
+
+Run `sh tests/fskit/test_peer_task.sh` to check the Swift task validator
+from C. Set `FSKIT_PEER_TASK_SIGN_IDENTITY` to a local Apple Development
+signing identity to include the positive and negative signed cases.
+The test uses temporary executables with timestamping disabled.
+
+For a signed menu comparison, invoke each build's `OpenZFSMenu` with
+`--list-registered-pools` in a fresh process in its expected home layout.
+Require successful exit and valid JSON. Filter the unified log by that
+process ID and count Security diagnostics under `com.apple.runtime-issues`
+and path-specific `DetachedSignatures` messages separately. A failed
+verification or an unsigned fixture cannot establish a clean startup.
+Check the broker and pool service separately during a signed test mount.
+The serve client and pool service can share a PID across exec.
+
 ## Build 2439 recovery checks
 
 The [simulated member test](test_disk_pool.c) runs three times with

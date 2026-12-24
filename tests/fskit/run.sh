@@ -55,6 +55,7 @@ if [ "$mode" != handles ]; then
     xcrun clang -O2 -Wall -Wextra -Werror -pthread -I"$src/../zfsd" \
         "$suite/test_security_worker.c" -o "$work/security-worker"
     "$work/security-worker"
+    /bin/sh "$suite/test_peer_task.sh"
     xcrun clang -O2 -Wall -Wextra -Werror -I"$src" -I"$src/../zfsd" \
         "$suite/test_macl_probe.c" -o "$work/macl-probe"
     "$work/macl-probe"

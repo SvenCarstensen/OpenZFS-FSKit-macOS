@@ -55,11 +55,13 @@ enum Request {
     // Only the interactive Terminal session can request sudo. No passwords,
     // shell startup files or CLI tools from PATH are used by the menu.
     @MainActor
-    static func launch(_ args: [String]) throws {
+    static func launch(_ args: [String], recheck: () throws -> Void = {}) async throws {
         try validate(args)
-        try Catalog.prepare()
-        let tools = Tools.installed
-        try tools.verify()
+        try await Task.detached(priority: .userInitiated) {
+            try Catalog.prepare()
+            try Tools.installed.verify()
+        }.value
+        try recheck()
         guard let executable = Bundle.main.executableURL,
               let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal"),
               terminal.path == "/System/Applications/Utilities/Terminal.app" else {

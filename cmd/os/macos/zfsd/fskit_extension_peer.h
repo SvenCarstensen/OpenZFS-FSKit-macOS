@@ -4,12 +4,17 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <libproc.h>
 #include <mach/message.h>
 #include <Security/Security.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include "fskit_security_worker.h"
+
+extern bool fskit_peer_task_matches(const audit_token_t *, const char *,
+    const char *, const uint8_t *, size_t);
 
 static bool
 fskit_peer_signing_string(CFDictionaryRef info, CFStringRef key, char *out,
@@ -33,11 +38,9 @@ fskit_peer_signing_number(CFDictionaryRef info, CFStringRef key, int64_t *out)
 static bool
 fskit_peer_hardened(CFDictionaryRef info, bool extension)
 {
-	int64_t flags, status;
+	int64_t flags;
 	if (!fskit_peer_signing_number(info, kSecCodeInfoFlags, &flags) ||
-	    !(flags & kSecCodeSignatureRuntime) ||
-	    !fskit_peer_signing_number(info, kSecCodeInfoStatus, &status) ||
-	    !(status & kSecCodeStatusValid) || (status & kSecCodeStatusDebugged))
+	    !(flags & kSecCodeSignatureRuntime))
 		return (false);
 
 	CFDictionaryRef entitlements = CFDictionaryGetValue(info,
@@ -69,7 +72,8 @@ fskit_peer_hardened(CFDictionaryRef info, bool extension)
 }
 
 static bool
-fskit_peer_matches(SecCodeRef code, const char *team, const char *identifier)
+fskit_peer_matches(SecStaticCodeRef code, const char *team,
+    const char *identifier)
 {
 	/* Use the Apple Development and Developer ID Application certificate
 	 * extensions also required by the packager. */
@@ -87,9 +91,34 @@ fskit_peer_matches(SecCodeRef code, const char *team, const char *identifier)
 	CFRelease(expression);
 	if (result != errSecSuccess)
 		return (false);
-	result = SecCodeCheckValidity(code, kSecCSNoNetworkAccess, requirement);
+	result = SecStaticCodeCheckValidity(code, kSecCSNoNetworkAccess,
+	    requirement);
 	CFRelease(requirement);
 	return (result == errSecSuccess);
+}
+
+static SecStaticCodeRef
+fskit_peer_static_code(const char *path)
+{
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL,
+	    (const UInt8 *)path, strlen(path), false);
+	if (!url)
+		return (NULL);
+	SecStaticCodeRef code = NULL;
+	OSStatus result = SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags,
+	    &code);
+	CFRelease(url);
+	return (result == errSecSuccess ? code : NULL);
+}
+
+static bool
+fskit_peer_matches_task(CFDictionaryRef info, const audit_token_t *token,
+    const char *team, const char *identifier)
+{
+	CFTypeRef hash = CFDictionaryGetValue(info, kSecCodeInfoUnique);
+	return (hash && CFGetTypeID(hash) == CFDataGetTypeID() &&
+	    fskit_peer_task_matches(token, team, identifier,
+	    CFDataGetBytePtr(hash), (size_t)CFDataGetLength(hash)));
 }
 
 static bool
@@ -101,16 +130,15 @@ fskit_verify_extension_peer(int fd)
 	    length != sizeof (token))
 		return (false);
 
-	const SecCSFlags information = kSecCSSigningInformation |
-	    kSecCSDynamicInformation;
-	SecCodeRef self = NULL, peer = NULL;
-	CFDictionaryRef self_info = NULL, peer_info = NULL, attributes = NULL;
-	CFDataRef audit_data = NULL;
+	SecStaticCodeRef self = NULL, peer = NULL;
+	CFDictionaryRef self_info = NULL, peer_info = NULL;
 	bool verified = false;
 	char team[11], service[256], extension[sizeof (service) + 1];
-	if (SecCodeCopySelf(kSecCSDefaultFlags, &self) != errSecSuccess ||
-	    SecCodeCheckValidity(self, kSecCSNoNetworkAccess, NULL) != errSecSuccess ||
-	    SecCodeCopySigningInformation((SecStaticCodeRef)self, information,
+	char self_path[PROC_PIDPATHINFO_MAXSIZE];
+	char peer_path[PROC_PIDPATHINFO_MAXSIZE], current_path[sizeof (peer_path)];
+	if (proc_pidpath(getpid(), self_path, sizeof (self_path)) <= 0 ||
+	    !(self = fskit_peer_static_code(self_path)) ||
+	    SecCodeCopySigningInformation(self, kSecCSSigningInformation,
 	    &self_info) != errSecSuccess || !fskit_peer_hardened(self_info, false) ||
 	    !fskit_peer_signing_string(self_info, kSecCodeInfoTeamIdentifier, team,
 	    sizeof (team), "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") ||
@@ -125,32 +153,28 @@ fskit_verify_extension_peer(int fd)
 		goto out;
 	size_t base = service_length - strlen(".pool");
 	if (strcmp(service + base, ".pool") ||
-	    !fskit_peer_matches(self, team, service))
+	    !fskit_peer_matches(self, team, service) ||
+	    !fskit_peer_matches_task(self_info, NULL, team, service))
 		goto out;
 	memcpy(extension, service, base);
 	memcpy(extension + base, ".fsext", sizeof (".fsext"));
 
-	audit_data = CFDataCreate(NULL, (const UInt8 *)&token, sizeof (token));
-	if (!audit_data)
-		goto out;
-	const void *key = kSecGuestAttributeAudit, *value = audit_data;
-	attributes = CFDictionaryCreate(NULL, &key, &value, 1,
-	    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-	verified = attributes && SecCodeCopyGuestWithAttributes(NULL, attributes,
-	    kSecCSDefaultFlags, &peer) == errSecSuccess &&
+	/* Resolve the live executable with the same kernel token used for the
+	 * task check. The signed file's CDHash must match the running code. */
+	verified = proc_pidpath_audittoken(&token, peer_path, sizeof (peer_path)) > 0 &&
+	    (peer = fskit_peer_static_code(peer_path)) &&
 	    fskit_peer_matches(peer, team, extension) &&
-	    SecCodeCopySigningInformation((SecStaticCodeRef)peer, information,
-	    &peer_info) == errSecSuccess && fskit_peer_hardened(peer_info, true);
+	    SecCodeCopySigningInformation(peer, kSecCSSigningInformation,
+	    &peer_info) == errSecSuccess && fskit_peer_hardened(peer_info, true) &&
+	    fskit_peer_matches_task(peer_info, &token, team, extension) &&
+	    proc_pidpath_audittoken(&token, current_path, sizeof (current_path)) > 0 &&
+	    strcmp(peer_path, current_path) == 0;
 
 out:
 	if (peer_info)
 		CFRelease(peer_info);
 	if (self_info)
 		CFRelease(self_info);
-	if (attributes)
-		CFRelease(attributes);
-	if (audit_data)
-		CFRelease(audit_data);
 	if (peer)
 		CFRelease(peer);
 	if (self)
