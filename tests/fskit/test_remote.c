@@ -662,12 +662,26 @@ main(int argc, char **argv)
 		expected[i] = (unsigned char)(i * 13 + i / 123);
 	if (!strcmp(argv[1], "write")) {
 		zfs_fskit_metadata_t initial = {
-		    .fields = ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS,
+		    .fields = ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS |
+		    ZFS_FSKIT_META_UID | ZFS_FSKIT_META_GID,
+		    .uid = geteuid(), .gid = getegid(),
 		    .flags = UF_HIDDEN, .btime = { 1234567890, 123456789 } };
+		zfs_fskit_metadata_t wrong_identity = initial;
+		wrong_identity.uid++;
+		EXPECT(zfs_fskit_remote_create_attrs(r, root, "refused", S_IFREG | 0600,
+		    getuid(), getgid(), &wrong_identity, &obj, &attr), EPERM);
+		wrong_identity = initial;
+		wrong_identity.gid++;
+		EXPECT(zfs_fskit_remote_create_attrs(r, root, "refused", S_IFREG | 0600,
+		    getuid(), getgid(), &wrong_identity, &obj, &attr), EPERM);
+		EXPECT(zfs_fskit_remote_create_attrs(r, root, "refused", S_IFREG | 04700,
+		    getuid(), getgid(), &initial, &obj, &attr), ENOTSUP);
+		EXPECT(zfs_fskit_remote_lookup(r, root, "refused", &obj), ENOENT);
 		EXPECT(zfs_fskit_remote_create_attrs(r, root, "folder", S_IFDIR | 0700,
 		    getuid(), getgid(), &initial, &dir, &attr), 0);
 		REQUIRE(attr.btime.tv_nsec == initial.btime.tv_nsec &&
-		    attr.flags == initial.flags);
+		    attr.flags == initial.flags && attr.uid == initial.uid &&
+		    attr.gid == initial.gid);
 		check_created(r, dir, &attr);
 		test_macl_companion(r, 0, root, NULL, "._.");
 		test_macl_companion(r, root, dir, "folder", "._folder");

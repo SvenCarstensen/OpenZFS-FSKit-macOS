@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2442) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2443) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -155,18 +155,11 @@ A dash or a message in the overview indicates unavailable or stale data.
 For an exported pool, the CLI obtains both counters during its existing
 read-only status check.
 
-### Single-file macOS metadata transfer
+### Restore macOS permissions
 
-For an unmounted test pool already served by a standalone helper, use
-`~/.local/bin/zfs-fskit-files put-mac POOL LOCAL_SOURCE NAME` and
-`~/.local/bin/zfs-fskit-files get-mac POOL NAME LOCAL_TARGET`.
-Only regular files at the pool root and new destinations are supported.
-These operations preserve FinderInfo, a resource fork up to 1 MiB and a
-private backup of the macOS ACL. They reject existing pool AppleDouble
-companions. Restore only trusted files, since the ACL can grant access.
-The mounted volume does not enforce these saved ACLs, and Finder does not
-perform this backup. Keep the original and verify the restored data and
-rights. A failed transfer can leave an incomplete destination.
+Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture a native directory tree on the mounted pool. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
+
+A compatible standalone pool service also supports `zfs-fskit-files put-mac-full POOL LOCAL_SOURCE NAME` and `zfs-fskit-files get-mac-full POOL NAME LOCAL_TARGET` for single regular files. The full command fails if the source lacks a complete supported record or the target cannot reproduce it. Legacy `get-mac` uses mode 0600 and the stored ACL. The mounted FSKit volume does not implement native macOS ACL enforcement.
 
 ## Build and distribute
 

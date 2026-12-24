@@ -41,6 +41,10 @@ metadata_payload(zfs_fskit_metadata_t *payload,
 		payload->btime = change->btime;
 	if (change->fields & ZFS_FSKIT_META_FLAGS)
 		payload->flags = change->flags;
+	if (change->fields & ZFS_FSKIT_META_UID)
+		payload->uid = change->uid;
+	if (change->fields & ZFS_FSKIT_META_GID)
+		payload->gid = change->gid;
 }
 
 /* A mismatched reply cannot confirm a change or supply cached attributes. */
@@ -49,6 +53,8 @@ metadata_matches(uint64_t obj, const zfs_fskit_metadata_t *change,
     const zfs_item_attrs_t *attr)
 {
 	return (attr->obj_id == obj &&
+	    (!(change->fields & ZFS_FSKIT_META_UID) || attr->uid == change->uid) &&
+	    (!(change->fields & ZFS_FSKIT_META_GID) || attr->gid == change->gid) &&
 	    (!(change->fields & ZFS_FSKIT_META_MODE) ||
 	    (attr->mode & ALLPERMS) == change->mode) &&
 	    (!(change->fields & ZFS_FSKIT_META_FLAGS) ||
@@ -110,7 +116,9 @@ exchange(zfs_fskit_remote_t *r, fsr_request_t *q, fsr_reply_t *p,
 		uint32_t kind = q->op == FSR_SYMLINK ? S_IFLNK : (q->flags & S_IFMT);
 		if (!p->value[0] || p->attr.parent_id != q->obj ||
 		    (p->attr.mode & S_IFMT) != kind ||
-		    (q->op == FSR_CREATE && ((p->attr.mode ^ q->flags) & 0777)) ||
+		    (kind != S_IFDIR && (p->attr.mode & S_ISGID)) ||
+		    (q->op == FSR_CREATE &&
+		    ((p->attr.mode ^ q->flags) & (0777 | S_ISUID | S_ISVTX))) ||
 		    !metadata_matches(p->value[0], src, &p->attr))
 			err = EPROTO;
 	}
@@ -407,7 +415,8 @@ zfs_fskit_remote_create_attrs(zfs_fskit_remote_t *r, uint64_t dir, const char *n
     uint32_t mode, uint32_t uid, uint32_t gid, const zfs_fskit_metadata_t *initial,
     uint64_t *obj, zfs_item_attrs_t *attrs)
 {
-	/* Ownership always derives from the service's local credentials. */
+	/* Legacy positional IDs never select the actual owner. Explicit
+	 * requests in the metadata are checked against the socket peer. */
 	(void) uid;
 	(void) gid;
 	fsr_reply_t p;

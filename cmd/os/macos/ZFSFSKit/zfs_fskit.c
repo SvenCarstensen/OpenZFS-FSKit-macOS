@@ -825,6 +825,10 @@ bsd_flags(uint64_t flags)
 		result |= UF_IMMUTABLE;
 	if (flags & ZFS_APPENDONLY)
 		result |= UF_APPEND;
+	if (flags & ZFS_SIMMUTABLE)
+		result |= SF_IMMUTABLE;
+	if (flags & ZFS_SAPPENDONLY)
+		result |= SF_APPEND;
 #ifdef UF_HIDDEN
 	if (flags & ZFS_HIDDEN)
 		result |= UF_HIDDEN;
@@ -835,13 +839,21 @@ bsd_flags(uint64_t flags)
 static uint64_t
 replace_bsd_flags(uint64_t flags, uint32_t writable)
 {
-	flags &= ~(ZFS_HIDDEN | ZFS_NODUMP);
+	flags &= ~(ZFS_HIDDEN | ZFS_NODUMP | ZFS_IMMUTABLE | ZFS_APPENDONLY);
 	if (writable & UF_HIDDEN)
 		flags |= ZFS_HIDDEN;
 	if (writable & UF_NODUMP)
 		flags |= ZFS_NODUMP;
+	if (writable & UF_IMMUTABLE)
+		flags |= ZFS_IMMUTABLE;
+	if (writable & UF_APPEND)
+		flags |= ZFS_APPENDONLY;
 	return (flags);
 }
+
+#define	ZFS_FSKIT_IMMUTABLE	(ZFS_IMMUTABLE | ZFS_SIMMUTABLE)
+#define	ZFS_FSKIT_APPENDONLY	(ZFS_APPENDONLY | ZFS_SAPPENDONLY)
+#define	ZFS_FSKIT_PROTECTED	(ZFS_FSKIT_IMMUTABLE | ZFS_FSKIT_APPENDONLY)
 
 int
 zfs_fskit_statfs(const char *pool, uint64_t *available_bytes,
@@ -1778,9 +1790,26 @@ mutation_dir_open(writable_dataset_t *ds, uint64_t obj, mutation_item_t *item)
 		error = ENOTDIR;
 	if (error == 0 && (item->size < item->links || item->links < 2))
 		error = item->links == 0 ? ENOENT : EIO;
-	if (error == 0 && (item->flags & (ZFS_IMMUTABLE | ZFS_READONLY)))
+	if (error == 0 && (item->flags & (ZFS_FSKIT_IMMUTABLE | ZFS_READONLY)))
 		error = EPERM;
 	return (error);
+}
+
+static int
+check_sticky_directory(writable_dataset_t *ds, const mutation_item_t *dir,
+    const mutation_item_t *entry)
+{
+	uid_t caller = geteuid();
+	if (!(dir->mode & S_ISVTX) || caller == 0)
+		return (0);
+	uint64_t owner;
+	int error = sa_lookup(dir->hdl, ds->table[ZPL_UID], &owner,
+	    sizeof (owner));
+	if (error != 0 || caller == owner)
+		return (error);
+	error = sa_lookup(entry->hdl, ds->table[ZPL_UID], &owner,
+	    sizeof (owner));
+	return (error != 0 ? error : caller == owner ? 0 : EPERM);
 }
 
 static int
@@ -1955,9 +1984,11 @@ valid_metadata(const zfs_fskit_metadata_t *change, uint32_t extra_fields)
 {
 	uint32_t fields = change->fields;
 	uint32_t allowed = extra_fields | ZFS_FSKIT_META_ATIME |
-	    ZFS_FSKIT_META_MTIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS;
+	    ZFS_FSKIT_META_MTIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS |
+	    ZFS_FSKIT_META_UID | ZFS_FSKIT_META_GID;
 	return (!(fields & ~allowed) &&
-	    (!(fields & ZFS_FSKIT_META_MODE) || !(change->mode & ~0777U)) &&
+	    (!(fields & ZFS_FSKIT_META_MODE) ||
+	    !(change->mode & ~(0777U | S_ISVTX))) &&
 	    (!(fields & ZFS_FSKIT_META_ATIME) ||
 	    (change->atime.tv_nsec >= 0 && change->atime.tv_nsec < NANOSEC)) &&
 	    (!(fields & ZFS_FSKIT_META_MTIME) ||
@@ -1968,6 +1999,43 @@ valid_metadata(const zfs_fskit_metadata_t *change, uint32_t extra_fields)
 	    !(change->flags & ~ZFS_FSKIT_WRITABLE_FLAGS)));
 }
 
+static int
+check_metadata_identity(const zfs_fskit_metadata_t *change)
+{
+	if (((change->fields & ZFS_FSKIT_META_UID) && change->uid != geteuid()) ||
+	    ((change->fields & ZFS_FSKIT_META_GID) && change->gid != getegid()))
+		return (EPERM);
+	return (0);
+}
+
+static int
+check_metadata_protection(const mutation_item_t *item,
+    const zfs_fskit_metadata_t *change)
+{
+	if (item->flags & (ZFS_SIMMUTABLE | ZFS_SAPPENDONLY | ZFS_READONLY))
+		return (EPERM);
+	uint32_t old_flags = bsd_flags(item->flags);
+	uint32_t old_protection = old_flags & ZFS_FSKIT_USER_PROTECTION;
+	if (!(change->fields & ZFS_FSKIT_META_FLAGS))
+		return (old_protection ? EPERM : 0);
+	uint32_t protection = change->flags & ZFS_FSKIT_USER_PROTECTION;
+	if (!(protection || old_protection))
+		return (0);
+	/* An unlock cannot also modify timestamps, mode, owner or other flags,
+	 * or change a protected item directly to a different form of lock. */
+	if (old_protection && (change->fields != ZFS_FSKIT_META_FLAGS ||
+	    (protection & ~old_protection) ||
+	    ((old_flags ^ change->flags) & ~ZFS_FSKIT_USER_PROTECTION)))
+		return (EPERM);
+	if (!S_ISREG(item->mode) && !S_ISDIR(item->mode))
+		return (ENOTSUP);
+	if (item->links == 0)
+		return (ENOENT);
+	if (change->fields != ZFS_FSKIT_META_FLAGS)
+		return (EPERM);
+	return (0);
+}
+
 int
 zfs_fskit_set_metadata(const char *pool, uint64_t obj,
     const zfs_fskit_metadata_t *change, zfs_item_attrs_t *attrs)
@@ -1975,13 +2043,16 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 	uint32_t fields = change->fields;
 	if (fields == 0 || !valid_metadata(change, ZFS_FSKIT_META_MODE))
 		return (EINVAL);
+	int error = check_metadata_identity(change);
+	if (error != 0)
+		return (error);
 	bool set_mode = (fields & ZFS_FSKIT_META_MODE) != 0;
 	bool set_atime = (fields & ZFS_FSKIT_META_ATIME) != 0;
 	bool set_mtime = (fields & ZFS_FSKIT_META_MTIME) != 0;
 	bool set_btime = (fields & ZFS_FSKIT_META_BTIME) != 0;
 	bool set_flags = (fields & ZFS_FSKIT_META_FLAGS) != 0;
 	writable_dataset_t *ds;
-	int error = begin_mutation(pool, &ds);
+	error = begin_mutation(pool, &ds);
 	if (error != 0)
 		return (error);
 	mutation_item_t item = {0};
@@ -1999,10 +2070,19 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 	error = sa_lookup(item.hdl, ds->table[ZPL_UID], &uid, sizeof (uid));
 	if (error != 0)
 		goto out;
-	if (uid != geteuid() || (item.flags & (ZFS_IMMUTABLE |
-	    ZFS_APPENDONLY | ZFS_READONLY)) || (set_mode &&
-	    (item.mode & (S_ISUID | S_ISGID | S_ISVTX)))) {
+	if (uid != geteuid() || (set_mode &&
+	    (item.mode & (S_ISUID | S_ISGID)))) {
 		error = EPERM;
+		goto out;
+	}
+	error = check_metadata_protection(&item, change);
+	if (error != 0)
+		goto out;
+	if (set_flags && (bsd_flags(item.flags) & ZFS_FSKIT_WRITABLE_FLAGS) ==
+	    change->flags)
+		set_flags = false;
+	if (set_mode && (change->mode & S_ISVTX) && !S_ISDIR(item.mode)) {
+		error = ENOTSUP;
 		goto out;
 	}
 
@@ -2015,14 +2095,16 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 	if (error != 0)
 		goto out;
 
-	sa_bulk_attr_t bulk[8];
+	sa_bulk_attr_t bulk[9];
 	int count = 0;
 	uint64_t mode, acl_count, atime[2], mtime[2], btime[2], ctime[2];
+	uint64_t gid = change->gid;
+	bool set_gid = (fields & ZFS_FSKIT_META_GID) && gid != result.gid;
 	uint64_t flags = item.flags;
 	zfs_ace_hdr_t acl[TRIVIAL_ACE_COUNT];
 	bool acl_resize = false;
 	if (set_mode) {
-		mode = (item.mode & ~(uint64_t)0777) | change->mode;
+		mode = (item.mode & ~(uint64_t)(0777 | S_ISVTX)) | change->mode;
 		acl_count = trivial_acl(mode, acl);
 		size_t acl_size = acl_count * sizeof (*acl);
 		error = check_sa_growth(item.hdl, old_acl_size, acl_size);
@@ -2040,6 +2122,17 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 		if ((mode & 0111) == 0111)
 			flags |= ZFS_NO_EXECS_DENIED;
 		result.mode = (uint32_t)mode;
+	} else if (set_gid && S_ISREG(item.mode) &&
+	    (item.mode & (S_ISUID | S_ISGID))) {
+		mode = item.mode & ~(uint64_t)(S_ISUID | S_ISGID);
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_MODE], NULL,
+		    &mode, sizeof (mode));
+		result.mode = (uint32_t)mode;
+	}
+	if (set_gid) {
+		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_GID], NULL,
+		    &gid, sizeof (gid));
+		result.gid = (uint32_t)gid;
 	}
 	if (set_flags) {
 		flags = replace_bsd_flags(flags, change->flags);
@@ -2069,6 +2162,10 @@ zfs_fskit_set_metadata(const char *pool, uint64_t obj,
 		SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CRTIME], NULL,
 		    btime, sizeof (btime));
 		result.btime = change->btime;
+	}
+	if (count == 0) {
+		*attrs = result;
+		goto out;
 	}
 	SA_ADD_BULK_ATTR(bulk, count, ds->table[ZPL_CTIME], NULL,
 	    ctime, sizeof (ctime));
@@ -2157,11 +2254,24 @@ create_item(const char *pool, uint64_t parent, const char *name,
 		initial = &defaults;
 	if (!valid_metadata(initial, S_ISLNK(mode) ? ZFS_FSKIT_META_MODE : 0))
 		return (EINVAL);
+	/* A client must finish populating the object before it adds a lock. */
+	if ((initial->fields & ZFS_FSKIT_META_FLAGS) &&
+	    (initial->flags & ZFS_FSKIT_USER_PROTECTION))
+		return (ENOTSUP);
+	int error = check_metadata_identity(initial);
+	if (error != 0)
+		return (error);
 	uint32_t fields = initial->fields;
 	if (fields & ZFS_FSKIT_META_MODE)
 		mode = S_IFLNK | initial->mode;
+	if (fields & ZFS_FSKIT_META_UID)
+		uid = initial->uid;
+	if (fields & ZFS_FSKIT_META_GID)
+		gid = initial->gid;
 	bool is_dir = S_ISDIR(mode);
-	int error = validate_component(name);
+	if (!is_dir && (mode & S_ISVTX))
+		return (ENOTSUP);
+	error = validate_component(name);
 	if (error != 0)
 		return (error);
 
@@ -2207,6 +2317,10 @@ create_item(const char *pool, uint64_t parent, const char *name,
 			goto out;
 		if (parent_gid > UINT32_MAX) {
 			error = ENOTSUP;
+			goto out;
+		}
+		if ((fields & ZFS_FSKIT_META_GID) && gid != parent_gid) {
+			error = EPERM;
 			goto out;
 		}
 		gid = (uint32_t)parent_gid;
@@ -2378,7 +2492,7 @@ check_file_data(const mutation_item_t *item)
 {
 	if (!S_ISREG(item->mode))
 		return (S_ISDIR(item->mode) ? EISDIR : EINVAL);
-	if (item->flags & (ZFS_IMMUTABLE | ZFS_READONLY))
+	if (item->flags & (ZFS_FSKIT_IMMUTABLE | ZFS_READONLY))
 		return (EPERM);
 	return (0);
 }
@@ -2475,7 +2589,7 @@ zfs_fskit_write(const char *pool, uint64_t obj, off_t offset, size_t length,
 	error = mutation_item_open(ds, obj, &item);
 	if (error == 0)
 		error = check_file_data(&item);
-	if (error == 0 && (item.flags & ZFS_APPENDONLY) &&
+	if (error == 0 && (item.flags & ZFS_FSKIT_APPENDONLY) &&
 	    (uint64_t)offset != item.size)
 		error = EPERM;
 	uint64_t growth = error == 0 && length != 0 ?
@@ -2516,7 +2630,7 @@ truncate_file_data(writable_dataset_t *ds, const mutation_item_t *item,
     uint64_t size)
 {
 	int error = check_file_data(item);
-	if (error == 0 && (item->flags & ZFS_APPENDONLY))
+	if (error == 0 && (item->flags & ZFS_FSKIT_APPENDONLY))
 		error = EPERM;
 	if (error == 0 && size != item->size) {
 		uint64_t growth = file_block_growth(ds, item, size);
@@ -2571,9 +2685,12 @@ zfs_fskit_truncate_getattr(const char *pool, uint64_t obj, uint64_t size,
 	objset_t *os;
 	sa_attr_type_t *table;
 	bool held;
+	pthread_mutex_t *lock = data_lock(obj);
 	int error = open_dataset_sa(pool, &os, &table, &held);
-	if (error != 0)
+	if (error != 0) {
+		pthread_mutex_unlock(lock);
 		return (error);
+	}
 
 	mutation_item_t item = { .obj = obj };
 	error = open_item_sa(os, obj, &item.hdl);
@@ -2603,6 +2720,7 @@ zfs_fskit_truncate_getattr(const char *pool, uint64_t obj, uint64_t size,
 out:
 	mutation_item_close(&item);
 	close_dataset_sa(os, held);
+	pthread_mutex_unlock(lock);
 	return (error);
 }
 
@@ -2658,7 +2776,7 @@ check_xattr_tree_item(writable_dataset_t *ds, const mutation_item_t *item,
     uint64_t links)
 {
 	if (item->links != links || !(item->flags & ZFS_ACL_TRIVIAL) ||
-	    item->flags & (ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY |
+	    item->flags & (ZFS_FSKIT_PROTECTED | ZFS_READONLY |
 	    ZFS_NOUNLINK | ZFS_INHERIT_ACE | ZFS_AV_QUARANTINED |
 	    ZFS_ACL_PROTECTED | ZFS_ACL_DEFAULTED | ZFS_ACL_AUTO_INHERIT) ||
 	    SA_BONUSTYPE_FROM_DB(sa_get_db(item->hdl)) != DMU_OT_SA)
@@ -2748,7 +2866,7 @@ check_removal(writable_dataset_t *ds, const mutation_item_t *item,
 	if (is_dir != S_ISDIR(item->mode))
 		return (is_dir ? ENOTDIR : EISDIR);
 	if (item->obj == ds->root_obj || item->flags &
-	    (ZFS_IMMUTABLE | ZFS_NOUNLINK | ZFS_APPENDONLY | ZFS_READONLY))
+	    (ZFS_FSKIT_PROTECTED | ZFS_NOUNLINK | ZFS_READONLY))
 		return (EPERM);
 	if (item->links <= (uint64_t)is_dir)
 		return (EIO);
@@ -2823,7 +2941,7 @@ zfs_fskit_link(const char *pool, uint64_t obj, uint64_t parent,
 	if (error != 0)
 		goto out;
 	if (S_ISDIR(item.mode) ||
-	    (item.flags & (ZFS_IMMUTABLE | ZFS_APPENDONLY))) {
+	    (item.flags & ZFS_FSKIT_PROTECTED)) {
 		error = EPERM;
 		goto out;
 	}
@@ -2882,7 +3000,7 @@ zfs_fskit_unlink(const char *pool, uint64_t parent, const char *name,
 		return (error);
 	mutation_item_t dir = {0}, item = {0};
 	error = mutation_dir_open(ds, parent, &dir);
-	if (error == 0 && (dir.flags & ZFS_APPENDONLY))
+	if (error == 0 && (dir.flags & ZFS_FSKIT_APPENDONLY))
 		error = EPERM;
 	char stored[ZFS_FSKIT_NAME_SIZE];
 	if (error == 0) {
@@ -2891,6 +3009,8 @@ zfs_fskit_unlink(const char *pool, uint64_t parent, const char *name,
 	}
 	if (error == 0)
 		error = mutation_item_open(ds, expected_obj, &item);
+	if (error == 0)
+		error = check_sticky_directory(ds, &dir, &item);
 	if (error == 0)
 		error = check_removal(ds, &item, is_dir);
 	if (error == 0 && dir.size == 2)
@@ -3033,18 +3153,20 @@ zfs_fskit_rename_resolved(const char *pool,
 		error = EEXIST;
 		goto out;
 	}
-	if ((from.flags & ZFS_APPENDONLY) ||
-	    (dst_obj != 0 && (dest_dir->flags & ZFS_APPENDONLY))) {
+	if ((from.flags & ZFS_FSKIT_APPENDONLY) ||
+	    (dst_obj != 0 && (dest_dir->flags & ZFS_FSKIT_APPENDONLY))) {
 		error = EPERM;
 		goto out;
 	}
 
 	error = mutation_item_open(ds, src_obj, &moving);
+	if (error == 0)
+		error = check_sticky_directory(ds, &from, &moving);
 	if (error != 0)
 		goto out;
 	bool is_dir = S_ISDIR(moving.mode);
 	if (moving.obj == ds->root_obj || moving.flags &
-	    (ZFS_IMMUTABLE | ZFS_NOUNLINK | ZFS_APPENDONLY | ZFS_READONLY)) {
+	    (ZFS_FSKIT_PROTECTED | ZFS_NOUNLINK | ZFS_READONLY)) {
 		error = EPERM;
 		goto out;
 	}
@@ -3065,6 +3187,8 @@ zfs_fskit_rename_resolved(const char *pool,
 	uint64_t target_links = 0;
 	if (dst_obj != 0) {
 		error = mutation_item_open(ds, dst_obj, &target);
+		if (error == 0)
+			error = check_sticky_directory(ds, dest_dir, &target);
 		if (error == 0 && is_dir != S_ISDIR(target.mode))
 			error = is_dir ? ENOTDIR : EISDIR;
 		if (error == 0)
@@ -3154,6 +3278,8 @@ reclaim_unlinked(writable_dataset_t *ds, uint64_t obj)
 	int error = mutation_item_open(ds, obj, &item);
 	if (error == 0 && item.links != 0)
 		error = EIO;
+	if (error == 0 && (item.flags & ZFS_FSKIT_PROTECTED))
+		error = EPERM;
 	if (error == 0)
 		error = reclaim_fork_open(ds, &item, &fork);
 	resource_fork_close(&fork);
@@ -3457,7 +3583,7 @@ xattr_open(objset_t *os, sa_attr_type_t *table, uint64_t obj,
 	if (resource_fork && !S_ISREG(attrs->mode))
 		return (EPERM);
 	if (write && (attrs->flags &
-	    (ZFS_IMMUTABLE | ZFS_APPENDONLY | ZFS_READONLY)))
+	    (ZFS_FSKIT_PROTECTED | ZFS_READONLY)))
 		return (EPERM);
 	/*
 	 * The service authenticates a single uid. Only trivial ACLs can be

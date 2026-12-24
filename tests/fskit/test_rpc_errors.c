@@ -259,14 +259,17 @@ test_metadata_replies(void)
 {
 	zfs_fskit_metadata_t change = {
 	    .fields = ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_MTIME |
-	    ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS,
+	    ZFS_FSKIT_META_ATIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS |
+	    ZFS_FSKIT_META_UID | ZFS_FSKIT_META_GID,
 	    .mode = 0644, .flags = UF_HIDDEN, .btime = { 79, 987654321 },
+	    .uid = 123, .gid = 456,
 	    .mtime = { 101, 321 }, .atime = { 99, 123 } };
-	for (int trial = 0; trial < 9; trial++) {
+	for (int trial = 0; trial < 11; trial++) {
 		struct fixture f = fixture_open();
 		zfs_item_attrs_t result = {0};
 		fsr_reply_t p = { .version = FSR_VERSION, .attr = {
 		    .obj_id = 42, .mode = S_IFREG | change.mode,
+		    .uid = change.uid, .gid = change.gid,
 		    .btime = change.btime, .flags = change.flags,
 		    .mtime = change.mtime, .atime = change.atime } };
 		switch (trial) {
@@ -278,6 +281,8 @@ test_metadata_replies(void)
 		case 6: p.attr.btime.tv_sec++; break;
 		case 7: p.attr.btime.tv_nsec++; break;
 		case 8: p.attr.flags ^= UF_NODUMP; break;
+		case 9: p.attr.uid++; break;
+		case 10: p.attr.gid++; break;
 		}
 		CHECK(fsr_send(f.peer, &p, sizeof (p)) == 0);
 		int err = zfs_fskit_remote_set_metadata(f.remote, 42,
@@ -291,6 +296,7 @@ test_metadata_replies(void)
 			    sizeof (change)).obj == 42);
 			CHECK(fsr_recv(f.peer, &received, sizeof (received)) == 0);
 			CHECK(received.fields == change.fields && received.mode == change.mode &&
+			    received.uid == change.uid && received.gid == change.gid &&
 			    received.flags == change.flags &&
 			    received.atime.tv_sec == change.atime.tv_sec &&
 			    received.atime.tv_nsec == change.atime.tv_nsec &&

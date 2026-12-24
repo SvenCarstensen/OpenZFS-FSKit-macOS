@@ -244,7 +244,7 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 		struct handle *created = malloc(sizeof (*created));
 		if (!created)
 			return (ENOMEM);
-		uint32_t mode = q->flags & (S_IFMT | 0777);
+		uint32_t mode = q->flags;
 		int err;
 		if (q->op == FSR_SYMLINK) {
 			mode = S_IFLNK;
@@ -252,7 +252,10 @@ dispatch_request(const char *pool, avl_tree_t *handles, fsr_request_t *q,
 			    (const char *)data + sizeof (initial), geteuid(),
 			    getegid(), &initial, v, &p->attr);
 		} else {
-			err = zfs_fskit_create_attrs(pool, q->obj, q->name,
+			/* The storage engine's offline fixtures can make set-ID
+			 * objects. Never expose that authority through this socket. */
+			err = mode & (S_ISUID | S_ISGID) ? ENOTSUP :
+			    zfs_fskit_create_attrs(pool, q->obj, q->name,
 			    mode, geteuid(), getegid(), &initial, v, &p->attr);
 		}
 		if (err) {
@@ -593,6 +596,23 @@ io_run(void *arg)
 	pthread_mutex_unlock(&w->lock);
 }
 
+static int
+check_metadata_peer(int fd, const void *data)
+{
+	zfs_fskit_metadata_t change;
+	memcpy(&change, data, sizeof (change));
+	if (!(change.fields & (ZFS_FSKIT_META_UID | ZFS_FSKIT_META_GID)))
+		return (0);
+	uid_t uid;
+	gid_t gid;
+	if (getpeereid(fd, &uid, &gid) != 0 || uid == 0 || uid != geteuid())
+		return (EPERM);
+	if (((change.fields & ZFS_FSKIT_META_UID) && change.uid != uid) ||
+	    ((change.fields & ZFS_FSKIT_META_GID) && change.gid != gid))
+		return (EPERM);
+	return (0);
+}
+
 /* Nonzero return tears down the stream. Never retry a mutation after
  * transport failure. A failed operation with intact framing returns errno. */
 static int
@@ -668,8 +688,12 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	else if ((q.op == FSR_SETXATTR || q.op == FSR_REMOVEXATTR) &&
 	    !strcmp(q.name, ZFS_FSKIT_PROVENANCE) && !w->provenance)
 		p.error = read_only ? EROFS : EPERM;
-	else
-		p.error = dispatch_request(pool, handles, &q, &p, data);
+	else {
+		if (!read_only && (metadata || q.op == FSR_SYMLINK))
+			p.error = check_metadata_peer(fd, data);
+		if (!p.error)
+			p.error = dispatch_request(pool, handles, &q, &p, data);
+	}
 	bool payload = !p.error && (q.op == FSR_READLINK ||
 	    q.op == FSR_READDIR_BATCH);
 	return (fsr_send_frame(fd, &p, sizeof (p), data,

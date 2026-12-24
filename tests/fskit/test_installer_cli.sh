@@ -38,8 +38,10 @@ source="$repo/cmd/os/macos/ZFSFSKit/installer/cli/TerraCLI.swift"
 foreground="$repo/cmd/os/macos/ZFSFSKit/installer/Foreground.swift"
 compression="$repo/cmd/os/macos/ZFSFSKit/installer/Compression.swift"
 swiftc=(/usr/bin/xcrun swiftc -swift-version 6 -target arm64-apple-macos27.0 -warnings-as-errors)
-"${swiftc[@]}" "$source" "$foreground" "$compression" -o "$fixture/production"
-"${swiftc[@]}" -DTESTING "$source" "$foreground" "$compression" -o "$cli"
+sources=("$source" "$(dirname "$source")/MacArchive.swift" "$(dirname "$source")/MacLinkPermissions.swift" "$foreground" "$compression")
+"${swiftc[@]}" "${sources[@]}" -o "$fixture/production"
+"${swiftc[@]}" -DTESTING "${sources[@]}" -o "$cli"
+(cd "$repo" && python3 -B tests/fskit/test_mac_archive.py "$cli")
 
 cat > "$fixture/ForegroundProbe.swift" <<'SWIFT'
 import Darwin

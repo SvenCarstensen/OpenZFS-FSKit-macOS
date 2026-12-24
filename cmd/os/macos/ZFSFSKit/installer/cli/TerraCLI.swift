@@ -1453,6 +1453,8 @@ ZFSFSKit-Kommandozeile für ZFS-Pools auf GPT-Partitionen
   zfs-fskit register POOL \(layoutArguments)
   zfs-fskit register-config DATEI
   zfs-fskit mount-instructions POOL
+  zfs-fskit archive create QUELLORDNER NEUES_ARCHIV
+  zfs-fskit archive restore VERTRAUENSWÜRDIGES_ARCHIV NEUER_ORDNER
   zfs-fskit inspect POOL     Lokale Registrierung als JSON ausgeben
   zpool status [POOL]        Pool prüfen oder aktive FSKit-Einhängung anzeigen
   zpool list [POOL]          Pool-GUID und geprüfte Gesundheit anzeigen
@@ -1538,6 +1540,10 @@ private func runCLI() throws -> Int32 {
     }
     let executable = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
     let args = Array(CommandLine.arguments.dropFirst())
+    if executable == "zfs-fskit", args.first == "archive" {
+        try MacArchive.run(Array(args.dropFirst()))
+        return 0
+    }
     let commands = Commands(runtime: try Runtime())
     switch executable {
     case "zpool", "zfs": return try compatible(executable, args: args, commands: commands)

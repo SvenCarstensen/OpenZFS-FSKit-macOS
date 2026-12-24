@@ -10,6 +10,22 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+## Build 2443 permission and recovery tests
+
+Use the lab binaries with private file VDEVs. The archive test takes the compiled wrapper executable named `zfs-fskit` and uses new native source and restore directories. These tests run without an installed extension.
+
+```sh
+python3 -B tests/fskit/test_mac_restore.py
+python3 -B tests/fskit/test_mac_permissions.py
+python3 -B tests/fskit/test_mac_archive.py /path/to/compiled/zfs-fskit
+make -f Makefile -f tests/fskit/client_crash.mk client-crash-lab
+python3 -B tests/fskit/test_client_crash.py
+```
+
+Pass `--volume-root` to `test_mac_archive.py` to also archive and restore a complete mounted filesystem. This optional case attaches a new read-only APFS image and detaches it after verification.
+
+The callback crash test stops its own client or service after two append chunks reach the engine, checks the entire recovered tree, then scrubs and repeats the read-only verification. The endurance client aligns three independent reader threads with each replacement write and verifies each reader's bytes, FinderInfo and resource fork. Previous protocol clients require a matching service.
+
 ## Build 2442 startup checks
 
 Run `tests/fskit/test_menu.sh` to check the boot job definitions, startup

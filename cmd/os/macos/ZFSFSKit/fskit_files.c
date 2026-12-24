@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/acl.h>
+#include <sys/attr.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -74,8 +75,25 @@ list_files(zfs_fskit_remote_t *remote, uint64_t root)
 static unsigned char transfer_buffer[FSR_MAX_IO];
 
 #define MAC_ACL_MAX KAUTH_FILESEC_SIZE(ACL_MAX_ENTRIES)
+#define MAC_RENAME_BLOCKING_FLAGS (UF_IMMUTABLE | UF_APPEND)
+#define MAC_PERMISSION_FLAGS (UF_NODUMP | UF_HIDDEN | MAC_RENAME_BLOCKING_FLAGS)
+#define MAC_PERMISSION_VERSION 1
 
-enum { MAC_ACL, MAC_FINDER_INFO, MAC_RESOURCE_FORK, MAC_VALUE_COUNT };
+enum {
+	MAC_ACL, MAC_FINDER_INFO, MAC_RESOURCE_FORK, MAC_PERMISSIONS,
+	MAC_VALUE_COUNT
+};
+
+/*
+ * The v1 record starts with five big-endian words. The remaining bytes
+ * contain the canonical legacy ACL, with no trailing bytes for ACL absence.
+ */
+enum {
+	MAC_PERMISSION_VERSION_WORD, MAC_PERMISSION_UID, MAC_PERMISSION_GID,
+	MAC_PERMISSION_MODE, MAC_PERMISSION_FLAGS_WORD, MAC_PERMISSION_WORDS
+};
+
+#define MAC_PERMISSION_HEADER (MAC_PERMISSION_WORDS * sizeof (uint32_t))
 
 static const struct {
 	const char *name;
@@ -85,12 +103,18 @@ static const struct {
 	[MAC_FINDER_INFO] = { XATTR_FINDERINFO_NAME, 32 },
 	[MAC_RESOURCE_FORK] = { ZFS_FSKIT_RESOURCE_FORK,
 	    ZFS_FSKIT_RESOURCE_FORK_MAX },
+	[MAC_PERMISSIONS] = { ZFS_FSKIT_PERMISSIONS_BACKUP,
+	    MAC_PERMISSION_HEADER + MAC_ACL_MAX },
 };
 
 typedef struct mac_value {
 	void *data;	/* NULL means absent */
 	size_t size;
 } mac_value_t;
+
+typedef struct mac_permissions {
+	uint32_t uid, gid, mode, flags;
+} mac_permissions_t;
 
 static void
 free_mac_values(mac_value_t values[MAC_VALUE_COUNT])
@@ -100,7 +124,7 @@ free_mac_values(mac_value_t values[MAC_VALUE_COUNT])
 }
 
 static uint32_t
-acl_word(const unsigned char *data, size_t offset)
+read_be32(const unsigned char *data, size_t offset)
 {
 	uint32_t word;
 	memcpy(&word, data + offset, sizeof (word));
@@ -121,10 +145,10 @@ decode_mac_acl(const mac_value_t *backup, acl_t *result)
 		return (0);
 	if (backup->size < KAUTH_FILESEC_SIZE(0) ||
 	    backup->size > MAC_ACL_MAX ||
-	    acl_word(data, offsetof(struct kauth_filesec, fsec_magic)) !=
+	    read_be32(data, offsetof(struct kauth_filesec, fsec_magic)) !=
 	    KAUTH_FILESEC_MAGIC)
 		return (EINVAL);
-	uint32_t count = acl_word(data, offsetof(struct kauth_filesec,
+	uint32_t count = read_be32(data, offsetof(struct kauth_filesec,
 	    fsec_entrycount));
 	if (count > ACL_MAX_ENTRIES ||
 	    backup->size != KAUTH_FILESEC_SIZE(count))
@@ -136,7 +160,7 @@ decode_mac_acl(const mac_value_t *backup, acl_t *result)
 	    memcmp(data + offsetof(struct kauth_filesec, fsec_group),
 	    &zero, sizeof (zero)) != 0)
 		return (EINVAL);
-	if ((acl_word(data, offsetof(struct kauth_filesec, fsec_flags)) &
+	if ((read_be32(data, offsetof(struct kauth_filesec, fsec_flags)) &
 	    ~KAUTH_ACL_NO_INHERIT) != 0)
 		return (ENOTSUP);
 
@@ -152,10 +176,10 @@ decode_mac_acl(const mac_value_t *backup, acl_t *result)
 	    KAUTH_ACE_INHERIT_CONTROL_FLAGS;
 	for (uint32_t i = 0; i < count; i++) {
 		const unsigned char *entry = data + KAUTH_FILESEC_SIZE(i);
-		uint32_t flags = acl_word(entry, offsetof(struct kauth_ace,
+		uint32_t flags = read_be32(entry, offsetof(struct kauth_ace,
 		    ace_flags));
 		uint32_t kind = flags & KAUTH_ACE_KINDMASK;
-		uint32_t rights = acl_word(entry, offsetof(struct kauth_ace,
+		uint32_t rights = read_be32(entry, offsetof(struct kauth_ace,
 		    ace_rights));
 		if ((kind != KAUTH_ACE_PERMIT && kind != KAUTH_ACE_DENY) ||
 		    (flags & ~known_flags) != 0 ||
@@ -208,11 +232,82 @@ read_local_acl(int fd, mac_value_t *backup)
 }
 
 static int
-read_mac_xattrs(zfs_fskit_remote_t *remote, uint64_t obj, int fd,
+validate_mac_permissions(const mac_permissions_t *permissions)
+{
+	if (permissions->uid == (uid_t)-1 || permissions->gid == (gid_t)-1 ||
+	    (permissions->mode & ~(uint32_t)ALLPERMS) != 0)
+		return (EINVAL);
+	/* A backup supplied by someone else must never install set-ID code. */
+	if ((permissions->mode & (S_ISUID | S_ISGID)) != 0 ||
+	    (permissions->flags & ~(uint32_t)MAC_PERMISSION_FLAGS) != 0)
+		return (ENOTSUP);
+	return (0);
+}
+
+static int
+encode_mac_permissions(const struct stat *attrs,
     mac_value_t values[MAC_VALUE_COUNT])
 {
+	mac_permissions_t permissions = { attrs->st_uid, attrs->st_gid,
+	    attrs->st_mode & ALLPERMS, attrs->st_flags };
+	int error = validate_mac_permissions(&permissions);
+	if (error != 0)
+		return (error);
+	const mac_value_t *acl = &values[MAC_ACL];
+	const uint32_t header[MAC_PERMISSION_WORDS] = {
+		htonl(MAC_PERMISSION_VERSION), htonl(permissions.uid),
+		htonl(permissions.gid), htonl(permissions.mode),
+		htonl(permissions.flags),
+	};
+	size_t size = sizeof (header) + acl->size;
+	unsigned char *data = malloc(size);
+	if (data == NULL)
+		return (ENOMEM);
+	memcpy(data, header, sizeof (header));
+	if (acl->data != NULL)
+		memcpy(data + sizeof (header), acl->data, acl->size);
+	values[MAC_PERMISSIONS] = (mac_value_t){ .data = data, .size = size };
+	return (0);
+}
+
+static int
+decode_mac_permissions(const mac_value_t values[MAC_VALUE_COUNT],
+    mac_permissions_t *permissions)
+{
+	const mac_value_t *record = &values[MAC_PERMISSIONS];
+	const mac_value_t *acl = &values[MAC_ACL];
+	if (record->data == NULL)
+		return (ENOATTR);
+	if (record->size < MAC_PERMISSION_HEADER)
+		return (EINVAL);
+	const unsigned char *data = record->data;
+	if (read_be32(data, MAC_PERMISSION_VERSION_WORD * sizeof (uint32_t)) !=
+	    MAC_PERMISSION_VERSION)
+		return (ENOTSUP);
+	/*
+	 * The preceding legacy ACL decode validated these bytes, including
+	 * entry order. An absent ACL has no bytes in either record.
+	 */
+	if (record->size - MAC_PERMISSION_HEADER != acl->size ||
+	    (acl->data != NULL &&
+	    memcmp(data + MAC_PERMISSION_HEADER, acl->data, acl->size) != 0))
+		return (EINVAL);
+	*permissions = (mac_permissions_t){
+		.uid = read_be32(data, MAC_PERMISSION_UID * sizeof (uint32_t)),
+		.gid = read_be32(data, MAC_PERMISSION_GID * sizeof (uint32_t)),
+		.mode = read_be32(data, MAC_PERMISSION_MODE * sizeof (uint32_t)),
+		.flags = read_be32(data, MAC_PERMISSION_FLAGS_WORD *
+		    sizeof (uint32_t)),
+	};
+	return (validate_mac_permissions(permissions));
+}
+
+static int
+read_mac_xattrs(zfs_fskit_remote_t *remote, uint64_t obj, int fd,
+    mac_value_t values[MAC_VALUE_COUNT], bool full)
+{
 	for (size_t i = remote != NULL ? MAC_ACL : MAC_FINDER_INFO;
-	    i < MAC_VALUE_COUNT; i++) {
+	    i < (full ? MAC_VALUE_COUNT : MAC_PERMISSIONS); i++) {
 		const char *name = mac_keys[i].name;
 		size_t size = 0;
 		int error;
@@ -304,16 +399,11 @@ check_mac_destination_mode(int fd)
 }
 
 static int
-write_local_mac_metadata(int fd, const mac_value_t values[MAC_VALUE_COUNT],
-    acl_t acl)
+check_local_mac_xattrs(int fd, const mac_value_t values[MAC_VALUE_COUNT])
 {
-	for (size_t i = MAC_FINDER_INFO; i < MAC_VALUE_COUNT; i++) {
+	for (size_t i = MAC_FINDER_INFO; i < MAC_PERMISSIONS; i++) {
 		const char *name = mac_keys[i].name;
 		const mac_value_t *value = &values[i];
-		if (value->data != NULL &&
-		    fsetxattr(fd, name, value->data, value->size, 0,
-		    XATTR_CREATE) != 0)
-			return (errno);
 		ssize_t actual = fgetxattr(fd, name, transfer_buffer,
 		    sizeof (transfer_buffer), 0, 0);
 		int error = check_mac_value(value, actual < 0 ? errno : 0,
@@ -321,14 +411,26 @@ write_local_mac_metadata(int fd, const mac_value_t values[MAC_VALUE_COUNT],
 		if (error != 0)
 			return (error);
 	}
-	/* The ACL may grant access to data or deny access to xattrs. */
-	if (acl != NULL && acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) != 0)
-		return (errno);
+	return (0);
+}
+
+static int
+write_local_mac_xattrs(int fd, const mac_value_t values[MAC_VALUE_COUNT])
+{
+	for (size_t i = MAC_FINDER_INFO; i < MAC_PERMISSIONS; i++) {
+		const mac_value_t *value = &values[i];
+		if (value->data != NULL && fsetxattr(fd, mac_keys[i].name,
+		    value->data, value->size, 0, XATTR_CREATE) != 0)
+			return (errno);
+	}
+	return (check_local_mac_xattrs(fd, values));
+}
+
+static int
+check_local_acl(int fd, const mac_value_t *source)
+{
 	mac_value_t readback = {0};
-	int error = check_mac_destination_mode(fd);
-	if (error == 0)
-		error = read_local_acl(fd, &readback);
-	const mac_value_t *source = &values[MAC_ACL];
+	int error = read_local_acl(fd, &readback);
 	if (error == 0 && (readback.size != source->size ||
 	    (readback.data == NULL) != (source->data == NULL) ||
 	    (source->data != NULL &&
@@ -339,26 +441,108 @@ write_local_mac_metadata(int fd, const mac_value_t values[MAC_VALUE_COUNT],
 }
 
 static int
-create_mac_destination(const char *path)
+set_local_mac_permissions(int fd, const mac_permissions_t *permissions,
+    acl_t acl)
+{
+	struct stat before;
+	if (fstat(fd, &before) != 0)
+		return (errno);
+	/*
+	 * Darwin takes these fields in attribute-bit order, with their
+	 * native alignment. Issue one security update so an ACL and mode
+	 * never temporarily grant more access than the saved combination.
+	 */
+	struct attrlist request = {
+		.bitmapcount = ATTR_BIT_MAP_COUNT,
+		.commonattr = ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS |
+		    ATTR_CMN_EXTENDED_SECURITY,
+	};
+	uint32_t buffer[4 + sizeof (attrreference_t) / sizeof (uint32_t) +
+	    MAC_ACL_MAX / sizeof (uint32_t)];
+	size_t count = 0;
+	if (before.st_uid != permissions->uid) {
+		request.commonattr |= ATTR_CMN_OWNERID;
+		buffer[count++] = permissions->uid;
+	}
+	if (before.st_gid != permissions->gid) {
+		request.commonattr |= ATTR_CMN_GRPID;
+		buffer[count++] = permissions->gid;
+	}
+	buffer[count++] = permissions->mode;
+	buffer[count++] = permissions->flags;
+	uint32_t *acl_data = buffer + count +
+	    sizeof (attrreference_t) / sizeof (uint32_t);
+	size_t acl_size = KAUTH_FILESEC_SIZE(0);
+	if (acl != NULL) {
+		ssize_t copied = acl_copy_ext_native(acl_data, acl, MAC_ACL_MAX);
+		if (copied < 0)
+			return (errno);
+		acl_size = (size_t)copied;
+	} else {
+		struct kauth_filesec empty = { .fsec_magic = KAUTH_FILESEC_MAGIC };
+		empty.fsec_entrycount = KAUTH_FILESEC_NOACL;
+		memcpy(acl_data, &empty, acl_size);
+	}
+	const attrreference_t reference = {
+		.attr_dataoffset = sizeof (reference),
+		.attr_length = (uint32_t)acl_size,
+	};
+	memcpy(buffer + count, &reference, sizeof (reference));
+	if (fsetattrlist(fd, &request, buffer, count * sizeof (uint32_t) +
+	    sizeof (reference) + acl_size, 0) != 0)
+		return (errno);
+	return (0);
+}
+
+static int
+check_local_mac_permissions(int fd, const mac_permissions_t *permissions,
+    const mac_value_t *acl)
+{
+	struct stat attrs;
+	if (fstat(fd, &attrs) != 0)
+		return (errno);
+	if (!S_ISREG(attrs.st_mode) || attrs.st_uid != permissions->uid ||
+	    attrs.st_gid != permissions->gid ||
+	    (attrs.st_mode & ALLPERMS) != permissions->mode ||
+	    attrs.st_flags != permissions->flags)
+		return (EIO);
+	return (check_local_acl(fd, acl));
+}
+
+static filesec_t
+create_noinherit_security(mode_t mode)
 {
 	/* Suppress inheritance atomically, before another user can open it. */
 	filesec_t security = filesec_init();
 	if (security == NULL)
-		return (-1);
+		return (NULL);
 	acl_t empty = acl_init(0);
-	mode_t mode = 0600;
 	acl_flagset_t flags;
-	int fd = -1;
-	if (empty != NULL &&
+	bool valid = empty != NULL &&
 	    acl_get_flagset_np(empty, &flags) == 0 &&
 	    acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0 &&
 	    filesec_set_property(security, FILESEC_ACL, &empty) == 0 &&
-	    filesec_set_property(security, FILESEC_MODE, &mode) == 0)
-		fd = openx_np(path, O_WRONLY | O_CREAT | O_EXCL |
-		    O_NOFOLLOW_ANY | O_CLOEXEC, security);
+	    filesec_set_property(security, FILESEC_MODE, &mode) == 0;
 	int error = errno;
 	if (empty != NULL)
 		acl_free(empty);
+	if (!valid) {
+		filesec_free(security);
+		errno = error;
+		return (NULL);
+	}
+	return (security);
+}
+
+static int
+create_mac_destination(const char *path)
+{
+	filesec_t security = create_noinherit_security(0600);
+	if (security == NULL)
+		return (-1);
+	int fd = openx_np(path, O_WRONLY | O_CREAT | O_EXCL |
+	    O_NOFOLLOW_ANY | O_CLOEXEC, security);
+	int error = errno;
 	filesec_free(security);
 	errno = error;
 	return (fd);
@@ -367,14 +551,207 @@ create_mac_destination(const char *path)
 static int
 check_mac_destination(int fd)
 {
-	mac_value_t acl = {0};
 	int error = check_mac_destination_mode(fd);
+	const mac_value_t empty = {0};
+	return (error != 0 ? error : check_local_acl(fd, &empty));
+}
+
+typedef struct mac_stage {
+	int parent_fd, dir_fd;
+	const char *target;
+	char dirname[64];
+	bool published;
+} mac_stage_t;
+
+static int
+create_mac_stage(const char *path, mac_stage_t *stage, int *fd)
+{
+	char *parent = NULL;
+	const char *slash = strrchr(path, '/');
+	stage->target = slash == NULL ? path : slash + 1;
+	if (*stage->target == '\0' || strcmp(stage->target, ".") == 0 ||
+	    strcmp(stage->target, "..") == 0)
+		return (EINVAL);
+	if (slash != NULL && slash != path) {
+		parent = strndup(path, (size_t)(slash - path));
+		if (parent == NULL)
+			return (ENOMEM);
+	}
+	stage->parent_fd = open(parent != NULL ? parent :
+	    slash != NULL ? "/" : ".", O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC);
+	int error = errno;
+	free(parent);
+	if (stage->parent_fd < 0)
+		return (error);
+	struct stat attrs;
+	if (fstatat(stage->parent_fd, stage->target, &attrs,
+	    AT_SYMLINK_NOFOLLOW) == 0)
+		return (EEXIST);
+	if (errno != ENOENT)
+		return (errno);
+
+	filesec_t security = create_noinherit_security(0700);
+	if (security == NULL)
+		return (errno);
+	/*
+	 * mkdirx_np atomically suppresses ACL inheritance and has no
+	 * dirfd variant. This standalone CLI can use the pinned parent
+	 * as its working directory for the rest of the subcommand.
+	 */
+	error = fchdir(stage->parent_fd) != 0 ? errno : 0;
+	if (error == 0) {
+		char dirname[sizeof (stage->dirname)];
+		(void) snprintf(dirname, sizeof (dirname),
+		    ".zfs-fskit-restore-%08x%08x%08x", arc4random(),
+		    arc4random(), arc4random());
+		if (mkdirx_np(dirname, security) != 0)
+			error = errno;
+		else
+			(void) strlcpy(stage->dirname, dirname, sizeof (stage->dirname));
+	}
+	filesec_free(security);
+	if (error != 0)
+		return (error);
+
+	stage->dir_fd = openat(stage->parent_fd, stage->dirname,
+	    O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+	if (stage->dir_fd < 0)
+		return (errno);
+	if (fstat(stage->dir_fd, &attrs) != 0)
+		return (errno);
+	if ((attrs.st_mode & ALLPERMS) != 0700 || attrs.st_uid != geteuid())
+		return (EPERM);
+	const mac_value_t empty = {0};
+	error = check_local_acl(stage->dir_fd, &empty);
+	if (error != 0)
+		return (error);
+	*fd = openat(stage->dir_fd, "file", O_WRONLY | O_CREAT | O_EXCL |
+	    O_NOFOLLOW_ANY | O_CLOEXEC, 0600);
+	return (*fd < 0 ? errno : 0);
+}
+
+static int
+publish_mac_stage(mac_stage_t *stage)
+{
+	if (renameatx_np(stage->dir_fd, "file", stage->parent_fd,
+	    stage->target, RENAME_EXCL | RENAME_NOFOLLOW_ANY) != 0)
+		return (errno);
+	stage->published = true;
+	return (0);
+}
+
+static int
+sync_file(int fd)
+{
+	int status;
+	do {
+		status = fsync(fd);
+	} while (status < 0 && errno == EINTR);
+	return (status < 0 ? errno : 0);
+}
+
+static int
+clear_mac_lock_flags(int fd)
+{
+	struct stat attrs;
+	if (fstat(fd, &attrs) != 0)
+		return (errno);
+	if ((attrs.st_flags & MAC_RENAME_BLOCKING_FLAGS) != 0 &&
+	    fchflags(fd, attrs.st_flags & ~MAC_RENAME_BLOCKING_FLAGS) != 0)
+		return (errno);
+	return (0);
+}
+
+static int
+restrict_mac_destination(int fd, const mac_permissions_t *restricted)
+{
+	const mac_value_t empty = {0};
+	int error = clear_mac_lock_flags(fd);
 	if (error == 0)
-		error = read_local_acl(fd, &acl);
-	if (acl.data != NULL && error == 0)
-		error = EPERM;
-	free(acl.data);
+		error = set_local_mac_permissions(fd, restricted, NULL);
+	if (error == 0)
+		error = check_local_mac_permissions(fd, restricted, &empty);
 	return (error);
+}
+
+static int
+restore_mac_permissions(mac_stage_t *stage, int fd,
+    const mac_permissions_t *permissions,
+    const mac_value_t values[MAC_VALUE_COUNT], acl_t acl)
+{
+	struct stat initial;
+	if (fstat(fd, &initial) != 0)
+		return (errno);
+	int error = set_local_mac_permissions(fd, permissions, acl);
+	if (error == 0)
+		error = check_local_mac_permissions(fd, permissions, &values[MAC_ACL]);
+	if (error == 0)
+		error = check_local_mac_xattrs(fd, values);
+	if (error == 0)
+		error = sync_file(fd);
+	if (error != 0)
+		return (error);
+	if ((permissions->flags & MAC_RENAME_BLOCKING_FLAGS) == 0) {
+		error = publish_mac_stage(stage);
+		if (error != EACCES && error != EPERM)
+			return (error);
+	}
+	/*
+	 * Immutable and append-only flags or a delete-denying ACL can prevent
+	 * rename. Publish a restrictive inode in that case, then install the
+	 * permissions already verified in private in one native request.
+	 */
+	const mac_permissions_t restricted = { initial.st_uid, initial.st_gid,
+	    0600, initial.st_flags & ~MAC_RENAME_BLOCKING_FLAGS };
+	error = restrict_mac_destination(fd, &restricted);
+	if (error == 0)
+		error = publish_mac_stage(stage);
+	if (error == 0)
+		error = set_local_mac_permissions(fd, permissions, acl);
+	if (error == 0)
+		error = check_local_mac_permissions(fd, permissions, &values[MAC_ACL]);
+	if (error == 0)
+		error = check_local_mac_xattrs(fd, values);
+	if (error == 0)
+		error = sync_file(fd);
+	if (error != 0 && stage->published) {
+		int cleanup = restrict_mac_destination(fd, &restricted);
+		if (cleanup != 0)
+			warnc(cleanup, "restrict permissions on the published file");
+	}
+	return (error);
+}
+
+static void
+clean_mac_stage(mac_stage_t *stage, int fd, bool failed)
+{
+	if (fd >= 0 && failed && !stage->published) {
+		int error = clear_mac_lock_flags(fd);
+		if (error != 0)
+			warnc(error, "clear flags on staged file");
+		if (unlinkat(stage->dir_fd, "file", 0) != 0) {
+			error = errno;
+			struct stat attrs;
+			if ((error == EACCES || error == EPERM) &&
+			    fstat(fd, &attrs) == 0) {
+				const mac_permissions_t restricted = { attrs.st_uid,
+				    attrs.st_gid, 0600,
+				    attrs.st_flags & ~MAC_RENAME_BLOCKING_FLAGS };
+				if (restrict_mac_destination(fd, &restricted) == 0 &&
+				    unlinkat(stage->dir_fd, "file", 0) == 0)
+					error = 0;
+			}
+			if (error != 0)
+				warnc(error, "remove staged file");
+		}
+	}
+	if (stage->dir_fd >= 0)
+		(void) close(stage->dir_fd);
+	if (stage->dirname[0] != '\0' &&
+	    unlinkat(stage->parent_fd, stage->dirname, AT_REMOVEDIR) != 0)
+		warn("remove staging directory %s", stage->dirname);
+	if (stage->parent_fd >= 0)
+		(void) close(stage->parent_fd);
 }
 
 static bool
@@ -431,7 +808,7 @@ upload(zfs_fskit_remote_t *remote, uint64_t obj, int fd, off_t size)
 
 static void
 put_file(zfs_fskit_remote_t *remote, uint64_t root, const char *path,
-    const char *name, bool mac)
+    const char *name, bool mac, bool full)
 {
 	if (zfs_fskit_remote_readonly(remote))
 		errc(1, EROFS, "create pool file");
@@ -456,9 +833,14 @@ put_file(zfs_fskit_remote_t *remote, uint64_t root, const char *path,
 				acl_free(acl);
 		}
 		if (error == 0)
-			error = read_mac_xattrs(NULL, 0, fd, values);
+			error = read_mac_xattrs(NULL, 0, fd, values, false);
 		if (error != 0)
 			errc(1, error, "read local macOS metadata");
+		error = encode_mac_permissions(&before, values);
+		if (error == ENOTSUP && !full)
+			warnc(error, "skip full macOS permissions");
+		else if (error != 0)
+			errc(1, error, "read local macOS permissions");
 	}
 	uint64_t obj = 0;
 	int error = zfs_fskit_remote_create(remote, root, name, S_IFREG | 0600,
@@ -478,7 +860,10 @@ put_file(zfs_fskit_remote_t *remote, uint64_t root, const char *path,
 			error = errno;
 		} else if (before.st_size != after.st_size ||
 		    !same_time(before.st_mtimespec, after.st_mtimespec) ||
-		    !same_time(before.st_ctimespec, after.st_ctimespec)) {
+		    !same_time(before.st_ctimespec, after.st_ctimespec) ||
+		    (mac && (before.st_uid != after.st_uid ||
+		    before.st_gid != after.st_gid || before.st_mode != after.st_mode ||
+		    before.st_flags != after.st_flags))) {
 			action = "local source changed during upload";
 			error = EIO;
 		}
@@ -541,7 +926,7 @@ download(zfs_fskit_remote_t *remote, uint64_t obj, int fd, off_t size)
 
 static void
 get_file(zfs_fskit_remote_t *remote, uint64_t root, const char *name,
-    const char *path, bool mac)
+    const char *path, bool mac, bool full)
 {
 	uint64_t obj;
 	zfs_item_attrs_t attr = {0};
@@ -568,18 +953,35 @@ get_file(zfs_fskit_remote_t *remote, uint64_t root, const char *name,
 
 	mac_value_t values[MAC_VALUE_COUNT] = {0};
 	acl_t acl = NULL;
+	mac_permissions_t permissions = {0};
 	if (mac) {
 		check_pool_appledouble(remote, root, resolved);
-		error = read_mac_xattrs(remote, obj, -1, values);
+		error = read_mac_xattrs(remote, obj, -1, values, full);
 		if (error == 0)
 			error = decode_mac_acl(&values[MAC_ACL], &acl);
 		if (error != 0)
 			errc(1, error, "read pool macOS metadata");
+		if (full) {
+			error = decode_mac_permissions(values, &permissions);
+			if (error != 0)
+				errc(1, error, "read pool macOS permissions");
+		}
 	}
-	int fd = mac ? create_mac_destination(path) :
-	    open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY, 0600);
-	if (fd < 0)
-		err(1, "create local destination");
+	mac_stage_t stage = { .parent_fd = -1, .dir_fd = -1 };
+	int fd = -1;
+	if (full) {
+		error = create_mac_stage(path, &stage, &fd);
+		if (error != 0) {
+			clean_mac_stage(&stage, fd, true);
+			errc(1, error, "stage local destination");
+		}
+	} else {
+		fd = mac ? create_mac_destination(path) :
+		    open(path, O_WRONLY | O_CREAT | O_EXCL |
+		    O_NOFOLLOW_ANY, 0600);
+		if (fd < 0)
+			err(1, "create local destination");
+	}
 	const char *action = "download file";
 	if (mac) {
 		action = "check local destination permissions";
@@ -602,27 +1004,46 @@ get_file(zfs_fskit_remote_t *remote, uint64_t root, const char *name,
 	}
 	if (mac && error == 0) {
 		action = "restore and verify local macOS metadata";
-		error = write_local_mac_metadata(fd, values, acl);
+		error = write_local_mac_xattrs(fd, values);
+	}
+	if (mac && error == 0) {
+		action = "sync local data before restoring permissions";
+		error = sync_file(fd);
+	}
+	if (mac && error == 0) {
+		action = "restore and verify local macOS permissions";
+		if (full) {
+			error = restore_mac_permissions(&stage, fd, &permissions,
+			    values, acl);
+		} else {
+			if (acl != NULL &&
+			    acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED) != 0)
+				error = errno;
+			if (error == 0)
+				error = check_mac_destination_mode(fd);
+			if (error == 0)
+				error = check_local_acl(fd, &values[MAC_ACL]);
+		}
 	}
 	free_mac_values(values);
 	if (acl != NULL)
 		acl_free(acl);
-	if (error == 0) {
-		int status;
-		do {
-			status = fsync(fd);
-		} while (status < 0 && errno == EINTR);
-		if (status < 0) {
-			action = "sync local destination";
-			error = errno;
-		}
+	if (!full && error == 0) {
+		action = "sync local destination";
+		error = sync_file(fd);
 	}
+	if (full)
+		clean_mac_stage(&stage, fd, error != 0);
 	if (close(fd) != 0 && error == 0) {
 		action = "close local destination";
 		error = errno;
 	}
 	if (error != 0) {
+		if (full && !stage.published)
+			errc(1, error, "%s", action);
 		warnc(error, "%s", action);
+		if (full)
+			errx(1, "full restore failed after publishing the file");
 		errx(1, "the new local destination may be incomplete");
 	}
 }
@@ -632,8 +1053,10 @@ main(int argc, char **argv)
 {
 	const char *operation = argc > 1 ? argv[1] : "";
 	bool list = argc == 3 && strcmp(operation, "ls") == 0;
-	bool put_mac = argc == 5 && strcmp(operation, "put-mac") == 0;
-	bool get_mac = argc == 5 && strcmp(operation, "get-mac") == 0;
+	bool put_full = argc == 5 && strcmp(operation, "put-mac-full") == 0;
+	bool get_full = argc == 5 && strcmp(operation, "get-mac-full") == 0;
+	bool put_mac = put_full || (argc == 5 && strcmp(operation, "put-mac") == 0);
+	bool get_mac = get_full || (argc == 5 && strcmp(operation, "get-mac") == 0);
 	bool put = (argc == 5 && strcmp(operation, "put") == 0) || put_mac;
 	bool get = (argc == 5 && strcmp(operation, "get") == 0) || get_mac;
 	if (!list && !put && !get) {
@@ -642,10 +1065,14 @@ main(int argc, char **argv)
 		    "       zfs-fskit-files get POOL NAME LOCAL_TARGET\n"
 		    "       zfs-fskit-files put-mac POOL LOCAL_SOURCE NAME\n"
 		    "       zfs-fskit-files get-mac POOL NAME LOCAL_TARGET\n"
-		    "put-mac stores FinderInfo, the resource fork, and an ACL "
-		    "backup.\n"
+		    "       zfs-fskit-files put-mac-full POOL LOCAL_SOURCE NAME\n"
+		    "       zfs-fskit-files get-mac-full POOL NAME LOCAL_TARGET\n"
+		    "put-mac stores FinderInfo, the resource fork, the native "
+		    "ACL, and supported permissions.\n"
 		    "get-mac applies the saved native ACL, including access "
-		    "grants.\n", stderr);
+		    "grants, to a mode-0600 file.\n"
+		    "The -full modes require exact native owner, group, mode, "
+		    "ACL, and supported BSD flags.\n", stderr);
 		return (2);
 	}
 	if (!list) {
@@ -669,9 +1096,9 @@ main(int argc, char **argv)
 		errc(1, error, "get pool root directory");
 
 	if (put)
-		put_file(remote, root, argv[3], argv[4], put_mac);
+		put_file(remote, root, argv[3], argv[4], put_mac, put_full);
 	else if (get)
-		get_file(remote, root, argv[3], argv[4], get_mac);
+		get_file(remote, root, argv[3], argv[4], get_mac, get_full);
 	else if ((error = list_files(remote, root)) != 0)
 		errc(1, error, "list pool files");
 	zfs_fskit_remote_close(remote);

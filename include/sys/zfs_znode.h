@@ -67,6 +67,12 @@ extern "C" {
  */
 #define	ZFS_PROJID		0x0000800000000000ull
 
+#ifdef __APPLE__
+/* macOS stores system protection separately from user protection. */
+#define	ZFS_SIMMUTABLE		0x0040000000000000ull
+#define	ZFS_SAPPENDONLY		0x0080000000000000ull
+#endif
+
 #define	ZFS_ATTR_SET(zp, attr, value, pflags, tx) \
 { \
 	if (value) \

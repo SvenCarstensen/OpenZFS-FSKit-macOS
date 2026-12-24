@@ -29,6 +29,8 @@ class NativeMetadata:
         self.libc.fsetxattr.restype = ctypes.c_int
         self.libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
         self.libc.acl_get_fd_np.restype = ctypes.c_void_p
+        self.libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        self.libc.acl_get_link_np.restype = ctypes.c_void_p
         self.libc.acl_size.argtypes = [ctypes.c_void_p]
         self.libc.acl_size.restype = ctypes.c_ssize_t
         self.libc.acl_copy_ext.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
@@ -62,23 +64,32 @@ class NativeMetadata:
             return buffer.raw
 
     def acl(self, path):
-        with path.open("rb") as file:
-            acl = self.libc.acl_get_fd_np(file.fileno(), ACL_TYPE_EXTENDED)
-            if acl is None and ctypes.get_errno() == errno.ENOENT:
-                return None
-            if acl is None:
-                self.check(-1)
-            try:
-                size = self.check(self.libc.acl_size(acl))
-                buffer = ctypes.create_string_buffer(size)
-                assert self.check(self.libc.acl_copy_ext(buffer, acl, size)) == size
-                return buffer.raw
-            finally:
-                self.check(self.libc.acl_free(acl))
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            return self._acl_bytes(self.libc.acl_get_fd_np(fd, ACL_TYPE_EXTENDED))
+        finally:
+            os.close(fd)
+
+    def link_acl(self, path):
+        return self._acl_bytes(self.libc.acl_get_link_np(os.fsencode(path), ACL_TYPE_EXTENDED))
+
+    def _acl_bytes(self, acl):
+        if acl is None and ctypes.get_errno() == errno.ENOENT:
+            return None
+        if acl is None:
+            self.check(-1)
+        try:
+            size = self.check(self.libc.acl_size(acl))
+            buffer = ctypes.create_string_buffer(size)
+            assert self.check(self.libc.acl_copy_ext(buffer, acl, size)) == size
+            return buffer.raw
+        finally:
+            self.check(self.libc.acl_free(acl))
 
 
-def chmod_ace(path, index, ace):
-    subprocess.run(["/bin/chmod", "+a#", str(index), ace, path], check=True)
+def chmod_ace(path, index, ace, *, follow_symlinks=True):
+    flags = [] if follow_symlinks else ["-h"]
+    subprocess.run(["/bin/chmod", *flags, "+a#", str(index), ace, path], check=True)
 
 
 def exercise(binary, pool, work_dir):

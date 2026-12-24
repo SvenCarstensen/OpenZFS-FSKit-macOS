@@ -42,19 +42,26 @@ typedef struct zfs_item_attrs {
 	uint64_t	parent_id;	/* ZPL parent, canonical for directories */
 } zfs_item_attrs_t;
 
-/* Deliberately separate from truncation and ownership changes. */
+/* Deliberately separate from truncation. */
 #define	ZFS_FSKIT_META_MODE	(1u << 0)
 #define	ZFS_FSKIT_META_ATIME	(1u << 1)
 #define	ZFS_FSKIT_META_MTIME	(1u << 2)
 #define	ZFS_FSKIT_META_BTIME	(1u << 3)
 #define	ZFS_FSKIT_META_FLAGS	(1u << 4)
-#define	ZFS_FSKIT_WRITABLE_FLAGS	(UF_HIDDEN | UF_NODUMP)
+#define	ZFS_FSKIT_META_UID	(1u << 5)
+#define	ZFS_FSKIT_META_GID	(1u << 6)
+#define	ZFS_FSKIT_USER_PROTECTION	(UF_IMMUTABLE | UF_APPEND)
+#define	ZFS_FSKIT_WRITE_PROTECTION \
+	(ZFS_FSKIT_USER_PROTECTION | SF_IMMUTABLE | SF_APPEND)
+#define	ZFS_FSKIT_WRITABLE_FLAGS \
+	(UF_HIDDEN | UF_NODUMP | ZFS_FSKIT_USER_PROTECTION)
 
 typedef struct zfs_fskit_metadata {
 	uint32_t fields, mode;
 	struct timespec atime, mtime;
 	struct timespec btime;
 	uint32_t flags;	/* replacement for ZFS_FSKIT_WRITABLE_FLAGS */
+	uint32_t uid, gid;
 } zfs_fskit_metadata_t;
 
 int zfs_fskit_set_metadata(const char *_Nonnull pool, uint64_t obj,
@@ -369,6 +376,7 @@ typedef enum {
 #define	ZFS_FSKIT_MACL		"com.apple.macl"
 #define	ZFS_FSKIT_PROVENANCE	"com.apple.provenance"
 #define	ZFS_FSKIT_ACL_BACKUP	"org.openzfs.fskit.macos.acl"
+#define	ZFS_FSKIT_PERMISSIONS_BACKUP	"org.openzfs.fskit.macos.permissions"
 #define	ZFS_FSKIT_XATTR_NAME_MAX	127U
 #define	ZFS_FSKIT_XATTR_CREATE	1U
 #define	ZFS_FSKIT_XATTR_REPLACE	2U

@@ -21,6 +21,24 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2443
+
+The regular-file RAIDZ1 tests check sticky directories, immutable and
+append-only files, protected directories, authorized flag changes and
+persistence after a clean export. The recovery test checks file contents,
+FinderInfo, resource forks and the saved ACL after losing and replacing a
+virtual member. The strict single-file transfer test also exercises a
+secondary group on an ownership-enabled APFS destination.
+
+The native directory archive test compares the restored tree with its
+source, including hard links, dangling symlinks, independent link and
+target ACLs, ordered and inherited directory ACLs, both
+set-ID bits, flags and a resource fork larger than 1 MiB. It verifies
+that a truncated archive cannot publish a restore. Changing a file to a
+different user's UID and editing via a signed build 2443 Finder mount
+still need separate verification. Native ACLs on restored APFS files
+can express rules that the mounted FSKit interface cannot enforce.
+
 ## Development build 2441
 
 Compression reporting uses paired counters for blocks referenced by the root

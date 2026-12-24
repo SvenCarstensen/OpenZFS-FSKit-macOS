@@ -140,6 +140,23 @@ creation_attributes(FSItemSetAttributesRequest *attrs, const zfs_item_attrs_t *r
 	return (consumed);
 }
 
+static FSItemAttribute
+prepare_ownership(FSItemSetAttributesRequest *attrs, zfs_fskit_metadata_t *change)
+{
+	FSItemAttribute consumed = 0;
+	if ([attrs isValid:FSItemAttributeUID]) {
+		change->fields |= ZFS_FSKIT_META_UID;
+		change->uid = attrs.uid;
+		consumed |= FSItemAttributeUID;
+	}
+	if ([attrs isValid:FSItemAttributeGID]) {
+		change->fields |= ZFS_FSKIT_META_GID;
+		change->gid = attrs.gid;
+		consumed |= FSItemAttributeGID;
+	}
+	return (consumed);
+}
+
 static FSItemType
 item_type(uint32_t mode)
 {
@@ -570,7 +587,8 @@ struct lookup_attributes {
 {
 	return (_isURLVolume ? ZFS_FSKIT_RESOURCE_FORK_MAX : 0);
 }
-- (BOOL)restrictsOwnershipChanges { return (YES); }
+/* The context-aware handler authorizes same-owner changes itself. */
+- (BOOL)restrictsOwnershipChanges { return (!ZFS_FSKIT_HANDLERS); }
 - (BOOL)truncatesLongNames { return (NO); }
 
 - (FSVolumeSupportedCapabilities *)supportedVolumeCapabilities
@@ -582,7 +600,7 @@ struct lookup_attributes {
 	caps.supports2TBFiles = YES;
 	caps.supports64BitObjectIDs = YES;
 	caps.supportsHiddenFiles = _isURLVolume;
-	caps.doesNotSupportImmutableFiles = YES;
+	caps.doesNotSupportImmutableFiles = !_isURLVolume;
 	/* A bare object number cannot reauthorize an item after reclaim. */
 	caps.supportsPersistentObjectIDs = NO;
 	caps.caseFormat = FSVolumeCaseFormatSensitive;
@@ -749,11 +767,13 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			zfs_fskit_metadata_t change = {0};
 			FSItemAttribute consumed = 0;
 			rc = prepare_timestamps_and_flags(newAttributes, &change, &consumed);
-			if ([newAttributes isValid:FSItemAttributeMode]) {
-				if (newAttributes.mode & (S_ISUID | S_ISGID | S_ISVTX))
+			if (rc == 0)
+				consumed |= prepare_ownership(newAttributes, &change);
+			if (rc == 0 && [newAttributes isValid:FSItemAttributeMode]) {
+				if (newAttributes.mode & ~(S_IFMT | 0777U | S_ISVTX))
 					rc = ENOTSUP;
 				change.fields |= ZFS_FSKIT_META_MODE;
-				change.mode = newAttributes.mode & 0777;
+				change.mode = newAttributes.mode & (0777 | S_ISVTX);
 				consumed |= FSItemAttributeMode;
 			}
 
@@ -1123,7 +1143,9 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 - (BOOL)isPrivateXattr:(FSFileName *)name
 {
 	return ([name.data isEqualToData:
-	    [FSFileName nameWithCString:ZFS_FSKIT_ACL_BACKUP].data]);
+	    [FSFileName nameWithCString:ZFS_FSKIT_ACL_BACKUP].data] ||
+	    [name.data isEqualToData:
+	    [FSFileName nameWithCString:ZFS_FSKIT_PERMISSIONS_BACKUP].data]);
 }
 
 - (FSFileName *)supportedXattr:(NSData *)data
@@ -1296,6 +1318,17 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			} else if (rc == ENOTSUP)
 				rc = EPERM;
 		}
+		if (fallback) {
+			/* ENOTSUP lets macOS mutate the AppleDouble companion. An
+			 * item lock must reject the xattr operation instead. */
+			zfs_item_attrs_t raw = {0};
+			int error = [self statObject:live.object into:&raw];
+			[self invalidateMetadataIfRemoteFailed];
+			if (error || (raw.flags & ZFS_FSKIT_WRITE_PROTECTION)) {
+				rc = error ? error : EPERM;
+				fallback = NO;
+			}
+		}
 		if (!rc && policy == FSSetXattrPolicyDelete) {
 			[self invalidateAttributesForObject:live.object];
 			rc = zfs_fskit_remote_removexattr(_remote, live.object, key);
@@ -1462,14 +1495,23 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		uint32_t mode = type == FSItemTypeFile ? S_IFREG : S_IFDIR;
 		if (rc == 0 && type != FSItemTypeFile && type != FSItemTypeDirectory)
 			rc = ENOTSUP;
-		if ([newAttributes isValid:FSItemAttributeMode])
-			mode |= newAttributes.mode & 0777;
-		else
+		if (rc == 0 && [newAttributes isValid:FSItemAttributeMode]) {
+			uint32_t requested = newAttributes.mode & ~S_IFMT;
+			uint32_t allowed = 0777 | (type == FSItemTypeDirectory ? S_ISVTX : 0);
+			if ((requested & ~allowed) ||
+			    ((newAttributes.mode & S_IFMT) &&
+			    (newAttributes.mode & S_IFMT) != mode))
+				rc = ENOTSUP;
+			mode |= requested;
+		} else {
 			mode |= type == FSItemTypeDirectory ? 0700 : 0600;
+		}
 		zfs_fskit_metadata_t initial = {0};
 		FSItemAttribute consumed = 0;
 		if (rc == 0)
 			rc = prepare_timestamps_and_flags(newAttributes, &initial, &consumed);
+		if (rc == 0)
+			(void) prepare_ownership(newAttributes, &initial);
 		uint64_t object = 0;
 		zfs_item_attrs_t raw = {0};
 		if (rc == 0) {
@@ -1540,7 +1582,13 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		FSItemAttribute consumed = 0;
 		if (rc == 0)
 			rc = prepare_timestamps_and_flags(newAttributes, &initial, &consumed);
-		if ([newAttributes isValid:FSItemAttributeMode]) {
+		if (rc == 0)
+			(void) prepare_ownership(newAttributes, &initial);
+		if (rc == 0 && [newAttributes isValid:FSItemAttributeMode]) {
+			if ((newAttributes.mode & ~(S_IFMT | 0777U)) ||
+			    ((newAttributes.mode & S_IFMT) &&
+			    (newAttributes.mode & S_IFMT) != S_IFLNK))
+				rc = ENOTSUP;
 			initial.fields |= ZFS_FSKIT_META_MODE;
 			initial.mode = newAttributes.mode & 0777;
 		}
@@ -1666,6 +1714,25 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 #if ZFS_FSKIT_HANDLERS
 #pragma mark - FSKit handler results (macOS 27)
 
+static BOOL
+same_mount_user(FSContext *context)
+{
+	return (context != nil && context.effectiveUserID == (NSInteger)geteuid());
+}
+
+static BOOL
+may_set_permissions(FSContext *context, FSItemSetAttributesRequest *attrs)
+{
+	BOOL uid = [attrs isValid:FSItemAttributeUID];
+	BOOL gid = [attrs isValid:FSItemAttributeGID];
+	if (!(uid || gid || [attrs isValid:FSItemAttributeMode] ||
+	    [attrs isValid:FSItemAttributeFlags]))
+		return (YES);
+	return (same_mount_user(context) &&
+	    (!uid || (NSInteger)attrs.uid == context.effectiveUserID) &&
+	    (!gid || (NSInteger)attrs.gid == context.effectiveGroupID));
+}
+
 /* The core namespace methods complete synchronously under the volume
  * monitor. Build their results there, before a competing rename, unlink
  * or reclaim can change the identity or parent. Never replay a mutation
@@ -1733,6 +1800,11 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
                 context:(FSContext *)context
            replyHandler:(void (^)(FSCreateItemResult *, NSError *))reply
 {
+	if (!may_set_permissions(context, attrs)) {
+		attrs.consumedAttributes = 0;
+		reply(nil, posix_error(EPERM));
+		return;
+	}
 	[self createItemNamed:name type:type inDirectory:directory attributes:attrs
 	    replyHandler:^(FSItem *item, FSFileName *used, NSError *err) {
 		FSItemAttributes *created = [self replyAttributes:item committed:YES error:&err];
@@ -1749,6 +1821,11 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
                    linkContents:(FSFileName *)contents context:(FSContext *)context
                    replyHandler:(void (^)(FSCreateSymlinkResult *, NSError *))reply
 {
+	if (!may_set_permissions(context, attrs)) {
+		attrs.consumedAttributes = 0;
+		reply(nil, posix_error(EPERM));
+		return;
+	}
 	[self createSymbolicLinkNamed:name inDirectory:directory attributes:attrs
 	    linkContents:contents replyHandler:^(FSItem *item, FSFileName *used, NSError *err) {
 		FSItemAttributes *created = [self replyAttributes:item committed:YES error:&err];
@@ -1781,6 +1858,11 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
            context:(FSContext *)context
       replyHandler:(void (^)(FSRenameItemResult *, NSError *))reply
 {
+	/* The service evaluates ownership in sticky directories as its own UID. */
+	if (!same_mount_user(context)) {
+		reply(nil, posix_error(EPERM));
+		return;
+	}
 	[self renameItem:item inDirectory:source named:from toNewName:to
 	    inDirectory:destination overItem:over replyHandler:^(FSFileName *used, NSError *err) {
 		if (err) {
@@ -1808,6 +1890,10 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
      fromDirectory:(FSItem *)directory context:(FSContext *)context
       replyHandler:(void (^)(FSRemoveItemResult *, NSError *))reply
 {
+	if (!same_mount_user(context)) {
+		reply(nil, posix_error(EPERM));
+		return;
+	}
 	[self removeItem:item named:name fromDirectory:directory replyHandler:^(NSError *err) {
 		FSItemAttributes *removed = [self replyAttributes:item committed:YES error:&err];
 		FSItemAttributes *parent = [self replyAttributes:directory committed:YES error:&err];
@@ -1832,6 +1918,11 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
               context:(FSContext *)context
          replyHandler:(void (^)(FSSetAttributesResult *, NSError *))reply
 {
+	if (!may_set_permissions(context, request)) {
+		request.consumedAttributes = 0;
+		reply(nil, posix_error(EPERM));
+		return;
+	}
 	[self setAttributes:request onItem:item replyHandler:^(FSItemAttributes *attrs, NSError *err) {
 		FSSetAttributesResult *r = err ? nil :
 		    [[FSSetAttributesResult alloc] initWithAttributes:attrs freeSpace:[self spaceUpdate]];

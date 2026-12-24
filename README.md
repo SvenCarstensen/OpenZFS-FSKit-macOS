@@ -411,30 +411,39 @@ Larger forks and ambiguous layouts can prevent changes or deletion. Keep
 the original file if a copy program reports any error. The endpoint for
 named streams (`..namedfork/rsrc`) depends on the macOS mount.
 
-### Preserving a macOS ACL
+### Restore a macOS directory tree with its permissions
 
-With a matching standalone service running on a **disposable, unmounted**
-pool, the file CLI supports an explicit round trip for a regular file in
-the pool root. The service permits one client at a time. Never start a
-second service for an imported pool.
+Build 2443 can store a directory from a native macOS source as an Apple Archive on a mounted pool. Select a new archive outside the source tree. Use a new destination directory on an ACL-capable filesystem for restore. The CLI returns success after comparing the archive manifest with the restored tree.
 
 ```sh
-zfs-fskit-files put-mac POOL /absolute/path/source sample
-zfs-fskit-files get-mac POOL sample /absolute/path/new-file
+zfs-fskit archive create "/path/to/original" "/Volumes/POOL/Documents.aar"
+zfs-fskit archive restore "/Volumes/POOL/Documents.aar" "/path/to/new-restore"
 ```
 
-These commands check FinderInfo, the resource fork and an ordered macOS
-ACL backup. Both require a new destination. The local restore starts
-with owner-only permissions and suppresses inherited access. Use
-`get-mac` only with trusted files because restoring an ACL can grant
-access. Ownership, original mode, directory trees, other xattrs and
-timestamps are outside this transfer. Check the reported error and the
-destination if a restore fails. Plain `put` and `get` transfer file data.
+The example restores the original directory as `/path/to/new-restore/original`. Its enclosing directory is private so the original root can carry an immutable flag or an ACL that denies deletion. The archive carries numeric owners and groups, POSIX modes, ACLs, BSD flags, xattrs, data forks, hard links and symbolic links.
 
-FSKit on the tested macOS 27 SDK has no native ACL attribute interface.
-The private backup has no effect on access to the mounted file. Finder
-and rsync do not create or restore these backups automatically. Do not rely
-on this volume to enforce macOS ACLs. See the [Apple developer discussion](https://developer.apple.com/forums/thread/841771).
+Use the FSKit CLI to restore the supplementary symlink permission record. It stores each link's permissions independently of its target. An archive can hold up to 256 MiB of these records. A larger inventory fails during capture. Creation stays on the source filesystem.
+
+Use a stable original and a trusted archive. macOS must permit each ownership and permission change. Use volumes with ownership enabled to preserve distinctions between users. A restore failure reports the staging directory for inspection. ACL identities on the destination Mac must represent the intended principals.
+
+### Explicit transfer of a single regular file
+
+The standalone file CLI can use a matching service on an exported pool. The service accepts one client at a time. Never start a second service for an imported pool.
+
+```sh
+zfs-fskit-files put-mac-full POOL /absolute/path/source sample
+zfs-fskit-files get-mac-full POOL sample /absolute/path/new-file
+```
+
+The strict commands verify data transfer metadata, numeric UID/GID, mode, exact ordered ACL (including absence), FinderInfo, a resource fork up to 1 MiB and the supported user flags (hidden, nodump, immutable and append-only). A set-ID source, missing permission record, unsupported flag or refused change causes a failure. Existing destinations are protected. The legacy `get-mac` still restores mode 0600 and the backed-up ACL. `put-mac` saves exact permissions when supported. Plain `put` and `get` transfer the data fork.
+
+### Permissions while editing mounted files
+
+Ordinary writes preserve the file's POSIX access mode and clear set-user-ID and set-group-ID bits. An application that saves by renaming a new file over the original publishes the replacement's permissions. Applications must copy any required mode or ownership to their replacement file.
+
+Build 2443 checks explicit ownership requests against the caller and service identities and supports the sticky bit on directories. An owner can set or clear the user immutable (`uchg`) and append-only (`uappnd`) flags in a separate flags operation on existing regular files and directories. The service enforces them for data, metadata and directory changes. An append-only file accepts writes at its end. An append-only directory accepts new entries. System immutable and append-only flags remain protected.
+
+The public FSKit SDK has no native macOS ACL read/write interface. Finder and rsync therefore cannot install or enforce a custom macOS ACL through the mounted path. The archive and single-file backup commands capture permissions at backup time. A previously omitted ACL requires the original or another backup. See the [Apple developer discussion](https://developer.apple.com/forums/thread/841771).
 
 The local protocol has changed. Update the service, client tools and
 extension together after copying finishes and the pool exports cleanly.

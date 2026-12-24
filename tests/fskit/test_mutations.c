@@ -307,9 +307,9 @@ test_metadata(const char *pool, uint64_t root, zfs_item_attrs_t *directory)
 	change.btime.tv_nsec = 0;
 	change.btime.tv_sec++;
 	change.flags = UF_IMMUTABLE;
-	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EPERM);
 	change.flags = UF_APPEND | UF_NODUMP;
-	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
+	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EPERM);
 	change.flags = SF_IMMUTABLE;
 	CHECK(zfs_fskit_set_metadata(pool, file, &change, &attrs), EINVAL);
 	verify_metadata_file(pool, file, 0604, &attrs);
@@ -361,6 +361,184 @@ test_metadata(const char *pool, uint64_t root, zfs_item_attrs_t *directory)
 }
 
 static const char symlink_metadata_target[] = "symlink-target";
+
+static void
+test_write_protection(const char *pool, uint64_t root, bool reimport)
+{
+	const uint32_t user_flags[] = { UF_IMMUTABLE, UF_APPEND };
+	const char *const files[] = { "immutable-file", "append-file" };
+	const char *const dirs[] = { "immutable-dir", "append-dir" };
+	const uint32_t uid = geteuid(), gid = getegid();
+	const unsigned char data = 42;
+	const zfs_fskit_metadata_t unlock = {
+		.fields = ZFS_FSKIT_META_FLAGS, .flags = UF_NODUMP,
+	};
+	for (size_t i = 0; i < ARRAY_SIZE(user_flags); i++) {
+		bool append = user_flags[i] == UF_APPEND;
+		const zfs_fskit_metadata_t lock = {
+			.fields = ZFS_FSKIT_META_FLAGS,
+			.flags = user_flags[i] | UF_NODUMP,
+		};
+		uint64_t file, dir, child, movable;
+		size_t actual;
+		bool consumed;
+		zfs_item_attrs_t attr;
+		if (!reimport) {
+			CHECK(zfs_fskit_create(pool, root, files[i], S_IFREG | 0600,
+			    uid, gid, &file), 0);
+			CHECK(zfs_fskit_create(pool, root, dirs[i], S_IFDIR | 0700,
+			    uid, gid, &dir), 0);
+			CHECK(zfs_fskit_create(pool, dir, "existing", S_IFREG | 0600,
+			    uid, gid, &child), 0);
+			CHECK(zfs_fskit_write(pool, file, 0, sizeof (data), &data, &actual), 0);
+			CHECK(zfs_fskit_setxattr(pool, file, ZFS_FSKIT_RESOURCE_FORK,
+			    &data, sizeof (data), 0), 0);
+			CHECK(zfs_fskit_set_metadata(pool, file, &lock, &attr), 0);
+			CHECK(zfs_fskit_set_metadata(pool, dir, &lock, &attr), 0);
+		} else {
+			CHECK(zfs_fskit_lookup(pool, root, files[i], &file), 0);
+			CHECK(zfs_fskit_lookup(pool, root, dirs[i], &dir), 0);
+			CHECK(zfs_fskit_lookup(pool, dir, "existing", &child), 0);
+		}
+		CHECK(zfs_fskit_getattr(pool, file, &attr), 0);
+		REQUIRE(attr.flags == lock.flags && attr.size == (1 + (append && reimport)));
+		struct timespec before = attr.ctime;
+		CHECK(zfs_fskit_set_metadata(pool, file, &lock, &attr), 0);
+		REQUIRE(attr.flags == lock.flags && same_time(attr.ctime, before));
+		size_t size = attr.size;
+		CHECK(zfs_fskit_write(pool, file, 0, sizeof (data), &data, &actual), EPERM);
+		REQUIRE(actual == 0);
+		CHECK(zfs_fskit_write(pool, file, size, sizeof (data), &data, &actual),
+		    append ? 0 : EPERM);
+		CHECK(zfs_fskit_truncate(pool, file, 0), EPERM);
+		CHECK(zfs_fskit_truncate_getattr(pool, file, 0, &attr, &consumed), EPERM);
+		REQUIRE(!consumed);
+		CHECK(zfs_fskit_link(pool, file, root, "alias"), EPERM);
+		CHECK(zfs_fskit_unlink(pool, root, files[i], file, false), EPERM);
+		CHECK(zfs_fskit_rename(pool, root, files[i], file, root, "renamed",
+		    0, false), EPERM);
+		CHECK(zfs_fskit_setxattr(pool, file, xattr_test_name, &data,
+		    sizeof (data), 0), EPERM);
+		CHECK(zfs_fskit_removexattr(pool, file, ZFS_FSKIT_RESOURCE_FORK), EPERM);
+		CHECK(zfs_fskit_setxattr(pool, file, ZFS_FSKIT_RESOURCE_FORK, &data,
+		    sizeof (data), 0), EPERM);
+		zfs_fskit_metadata_t change = unlock;
+		change.fields |= ZFS_FSKIT_META_MODE;
+		change.mode = 0755;
+		CHECK(zfs_fskit_set_metadata(pool, file, &change, &attr), EPERM);
+		change = unlock;
+		change.flags = 0;
+		CHECK(zfs_fskit_set_metadata(pool, file, &change, &attr), EPERM);
+		CHECK(zfs_fskit_getattr(pool, file, &attr), 0);
+		REQUIRE(attr.flags == lock.flags && (attr.mode & ALLPERMS) == 0600);
+
+		CHECK(zfs_fskit_unlink(pool, dir, "existing", child, false), EPERM);
+		CHECK(zfs_fskit_rename(pool, dir, "existing", child, root, "move-out",
+		    0, false), EPERM);
+		CHECK(zfs_fskit_create(pool, root, "movable", S_IFREG | 0600,
+		    uid, gid, &movable), 0);
+		CHECK(zfs_fskit_rename(pool, root, "movable", movable, dir, "existing",
+		    child, true), EPERM);
+		int expected_move = append ? (reimport ? EEXIST : 0) : EPERM;
+		CHECK(zfs_fskit_rename(pool, root, "movable", movable, dir, "moved",
+		    0, false), expected_move);
+		if (reimport || !append) {
+			CHECK(zfs_fskit_unlink(pool, root, "movable", movable, false), 0);
+			CHECK(zfs_fskit_reclaim(pool, movable), 0);
+		}
+		if (!reimport) {
+			uint64_t link;
+			CHECK(zfs_fskit_symlink(pool, dir, "link", "existing",
+			    uid, gid, &link), append ? 0 : EPERM);
+			continue;
+		}
+
+		uint64_t foreign = uid == 0 ? 1 : 0;
+		fixture_update_u64_sa(pool, file, ZPL_UID, &foreign, 0);
+		CHECK(zfs_fskit_set_metadata(pool, file, &unlock, &attr), EPERM);
+		uint64_t owner = uid;
+		fixture_update_u64_sa(pool, file, ZPL_UID, &owner, 0);
+		CHECK(zfs_fskit_set_metadata(pool, file, &unlock, &attr), 0);
+		REQUIRE(attr.flags == UF_NODUMP);
+		CHECK(zfs_fskit_set_metadata(pool, dir, &unlock, &attr), 0);
+		CHECK(zfs_fskit_write(pool, file, 0, sizeof (data), &data, &actual), 0);
+		CHECK(zfs_fskit_truncate(pool, file, 0), 0);
+		CHECK(zfs_fskit_removexattr(pool, file, ZFS_FSKIT_RESOURCE_FORK), 0);
+		CHECK(zfs_fskit_unlink(pool, dir, "existing", child, false), 0);
+		CHECK(zfs_fskit_reclaim(pool, child), 0);
+
+		uint64_t system = append ? ZFS_SAPPENDONLY : ZFS_SIMMUTABLE;
+		fixture_update_u64_sa(pool, file, ZPL_FLAGS, &system, UINT64_MAX);
+		CHECK(zfs_fskit_getattr(pool, file, &attr), 0);
+		REQUIRE(attr.flags == (UF_NODUMP | (append ? SF_APPEND : SF_IMMUTABLE)));
+		CHECK(zfs_fskit_set_metadata(pool, file, &unlock, &attr), EPERM);
+		CHECK(zfs_fskit_write(pool, file, 1, sizeof (data), &data, &actual), EPERM);
+		CHECK(zfs_fskit_unlink(pool, root, files[i], file, false), EPERM);
+		CHECK(zfs_fskit_setxattr(pool, file, xattr_test_name, &data,
+		    sizeof (data), 0), EPERM);
+	}
+}
+
+static void
+test_permission_metadata(const char *pool, uint64_t root)
+{
+	uint32_t uid = geteuid(), gid = getegid();
+	uint32_t foreign_uid = uid == 0 ? 1 : 0;
+	uint32_t foreign_gid = gid == 0 ? 1 : 0;
+	uint64_t dir, entry, own, file;
+	zfs_item_attrs_t attr;
+	zfs_fskit_metadata_t group = { .fields = ZFS_FSKIT_META_GID, .gid = gid };
+	CHECK(zfs_fskit_create(pool, root, "permission-file", S_IFREG | 06750,
+	    uid, foreign_gid, &file), 0);
+	CHECK(zfs_fskit_set_metadata(pool, file, &group, &attr), 0);
+	REQUIRE(attr.uid == uid && attr.gid == gid &&
+	    (attr.mode & ALLPERMS) == 0750);
+
+	zfs_fskit_metadata_t refused = {
+		.fields = ZFS_FSKIT_META_UID | ZFS_FSKIT_META_MODE,
+		.uid = foreign_uid, .mode = 0777,
+	};
+	CHECK(zfs_fskit_set_metadata(pool, file, &refused, &attr), EPERM);
+	CHECK(zfs_fskit_getattr(pool, file, &attr), 0);
+	REQUIRE(attr.uid == uid && (attr.mode & ALLPERMS) == 0750);
+
+	zfs_fskit_metadata_t sticky = {
+		.fields = ZFS_FSKIT_META_MODE, .mode = S_ISVTX | 0777,
+	};
+	CHECK(zfs_fskit_set_metadata(pool, file, &sticky, &attr), ENOTSUP);
+	CHECK(zfs_fskit_create(pool, root, "sticky", S_IFDIR | 0777,
+	    uid, gid, &dir), 0);
+	CHECK(zfs_fskit_set_metadata(pool, dir, &sticky, &attr), 0);
+	REQUIRE((attr.mode & ALLPERMS) == (S_ISVTX | 0777));
+	CHECK(zfs_fskit_create(pool, dir, "foreign", S_IFREG | 0600,
+	    foreign_uid, gid, &entry), 0);
+	/* As directory owner, the service can rename another owner's entry. */
+	CHECK(zfs_fskit_rename(pool, dir, "foreign", entry, dir, "moved",
+	    0, false), 0);
+	uint64_t new_owner = foreign_uid;
+	fixture_update_u64_sa(pool, dir, ZPL_UID, &new_owner, 0);
+	if (uid != 0) {
+		CHECK(zfs_fskit_unlink(pool, dir, "moved", entry, false), EPERM);
+		CHECK(zfs_fskit_rename(pool, dir, "moved", entry, root, "escape",
+		    0, false), EPERM);
+		CHECK(zfs_fskit_rename(pool, root, "permission-file", file, dir,
+		    "moved", entry, true), EPERM);
+		verify_entry(pool, dir, "moved", entry);
+		verify_entry(pool, root, "permission-file", file);
+	}
+	CHECK(zfs_fskit_create(pool, dir, "own", S_IFREG | 0600, uid, gid,
+	    &own), 0);
+	CHECK(zfs_fskit_unlink(pool, dir, "own", own, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, own), 0);
+	new_owner = uid;
+	fixture_update_u64_sa(pool, dir, ZPL_UID, &new_owner, 0);
+	CHECK(zfs_fskit_unlink(pool, dir, "moved", entry, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, entry), 0);
+	CHECK(zfs_fskit_unlink(pool, root, "sticky", dir, true), 0);
+	CHECK(zfs_fskit_reclaim(pool, dir), 0);
+	CHECK(zfs_fskit_unlink(pool, root, "permission-file", file, false), 0);
+	CHECK(zfs_fskit_reclaim(pool, file), 0);
+}
 
 static void
 verify_symlink_metadata(const char *pool, uint64_t root,
@@ -551,7 +729,7 @@ test_created_metadata(const char *pool, uint64_t root,
 	initial = metadata_change;
 	initial.flags |= UF_IMMUTABLE;
 	CHECK(zfs_fskit_symlink_attrs(pool, root, invalid_name,
-	    symlink_metadata_target, uid, gid, &initial, &obj, &attrs), EINVAL);
+	    symlink_metadata_target, uid, gid, &initial, &obj, &attrs), ENOTSUP);
 	REQUIRE(obj == 0);
 	initial = metadata_change;
 	initial.mode |= S_ISGID;
@@ -841,6 +1019,7 @@ main(int argc, char **argv)
 	REQUIRE(bytes_free > 0 && bytes_used > 0 && objects_free > 0);
 	verify_entry(pool, root, "..", root);
 	test_unicode_conflicts(pool, root);
+	test_permission_metadata(pool, root);
 	verify_legacy_xattr_removal_guard(pool, root);
 	verify_legacy_xattr_long_name(pool, root);
 
@@ -1078,6 +1257,7 @@ main(int argc, char **argv)
 	test_symlink_metadata(pool, root, &link_attrs, &link_target_attrs);
 	zfs_item_attrs_t created_metadata[ARRAY_SIZE(created_metadata_names)];
 	test_created_metadata(pool, root, created_metadata);
+	test_write_protection(pool, root, false);
 
 	uint64_t guid;
 	CHECK(fskit_pool_guid(pool, &guid), 0);
@@ -1107,6 +1287,7 @@ main(int argc, char **argv)
 	CHECK(zfs_fskit_sync(pool), 0);
 	CHECK(fskit_pool_export(pool), 0);
 	CHECK(fskit_pool_import(pool, paths), 0);
+	test_write_protection(pool, root, true);
 	verify_entry(pool, root, "fork-destination", fork.owner);
 	verify_resource_fork_io_failure(pool, fork);
 	verify_resource_fork_freed(pool, pending_fork, true);

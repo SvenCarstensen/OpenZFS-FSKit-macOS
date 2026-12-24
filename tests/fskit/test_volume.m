@@ -2,6 +2,7 @@
 /* Dispatch real Objective-C volume callbacks over the local transport.
  * There is no system mount or extension registration in this test. */
 #import "ZFSVolume.h"
+#include "zfs_fskit.h"
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -113,12 +114,13 @@ test_metadata(ZFSVolume *volume, FSItem *file)
 		}];
 	}
 	NSArray<NSString *> *reserved = @[@"com.apple.macl", @"com.apple.provenance",
-	    @"com.apple.decmpfs", @"org.openzfs.fskit.macos.acl", @"com.apple.system.Security"];
+	    @"com.apple.decmpfs", @ZFS_FSKIT_ACL_BACKUP, @ZFS_FSKIT_PERMISSIONS_BACKUP, @"com.apple.system.Security"];
 	for (NSString *key in reserved) {
 		FSFileName *name = [FSFileName nameWithCString:key.UTF8String];
 		[volume setXattrNamed:name toData:value onItem:file
 		    policy:FSSetXattrPolicyAlwaysSet replyHandler:^(NSError *err) {
-			CHECK(err.code == ([key isEqualToString:@"org.openzfs.fskit.macos.acl"] ?
+			CHECK(err.code == (([key isEqualToString:@ZFS_FSKIT_ACL_BACKUP] ||
+			    [key isEqualToString:@ZFS_FSKIT_PERMISSIONS_BACKUP]) ?
 			    EPERM : ENOTSUP)); called++;
 		}];
 	}
@@ -253,6 +255,105 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 - (NSInteger)realGroupID { return (getgid()); }
 - (NSInteger)effectiveGroupID { return (getegid()); }
 @end
+
+@interface ForeignTestContext : TestContext
+@end
+@implementation ForeignTestContext
+- (NSInteger)effectiveUserID { return ((NSInteger)geteuid() + 1); }
+@end
+
+static void
+test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
+{
+	FSContext *context = (FSContext *)[TestContext new];
+	FSContext *foreign = (FSContext *)[ForeignTestContext new];
+	FSItemSetAttributesRequest *attrs = [FSItemSetAttributesRequest new];
+	attrs.mode = S_ISVTX | 0750;
+	attrs.uid = geteuid();
+	attrs.gid = getegid();
+	FSFileName *name = [FSFileName nameWithCString:"permissions-directory"];
+	__block FSItem *dir;
+	[volume createItemNamed:name type:FSItemTypeDirectory inDirectory:root
+	    attributes:attrs context:context
+	    replyHandler:^(FSCreateItemResult *result, NSError *error) {
+		CHECK(!error && result);
+		CHECK(attrs.consumedAttributes ==
+		    (FSItemAttributeMode | FSItemAttributeUID | FSItemAttributeGID));
+	}];
+	[volume lookupItemNamed:name inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		CHECK(item && used && !error);
+		dir = item;
+	}];
+	CHECK(dir != nil);
+	FSItemGetAttributesRequest *get = [FSItemGetAttributesRequest new];
+	get.wantedAttributes = FSItemAttributeMode | FSItemAttributeUID | FSItemAttributeGID;
+	[volume getAttributes:get ofItem:dir replyHandler:^(FSItemAttributes *actual,
+	    NSError *error) {
+		CHECK(!error && actual.mode == attrs.mode && actual.uid == attrs.uid &&
+		    actual.gid == attrs.gid);
+	}];
+
+	FSItemSetAttributesRequest *change = [FSItemSetAttributesRequest new];
+	change.uid = geteuid();
+	change.gid = getegid();
+	[volume setAttributes:change onItem:file context:context
+	    replyHandler:^(FSSetAttributesResult *result, NSError *error) {
+		CHECK(!error && result);
+		CHECK(change.consumedAttributes == (FSItemAttributeUID | FSItemAttributeGID));
+	}];
+	change.mode = 0777;
+	[volume setAttributes:change onItem:file context:foreign
+	    replyHandler:^(FSSetAttributesResult *result, NSError *error) {
+		CHECK(!result && error.code == EPERM && change.consumedAttributes == 0);
+	}];
+
+	FSItemSetAttributesRequest *unsupported = [FSItemSetAttributesRequest new];
+	unsupported.mode = S_ISUID | 0600;
+	FSFileName *invalid = [FSFileName nameWithCString:"permissions-unsupported"];
+	[volume createItemNamed:invalid type:FSItemTypeFile inDirectory:root
+	    attributes:unsupported context:context
+	    replyHandler:^(FSCreateItemResult *result, NSError *error) {
+		CHECK(!result && error.code == ENOTSUP && unsupported.consumedAttributes == 0);
+	}];
+	[volume lookupItemNamed:invalid inDirectory:root context:context
+	    replyHandler:^(FSLookupItemResult *result, NSError *error) {
+		CHECK(!result && error.code == ENOENT);
+	}];
+	[volume removeItem:dir named:name fromDirectory:root context:foreign
+	    replyHandler:^(FSRemoveItemResult *result, NSError *error) {
+		CHECK(!result && error.code == EPERM);
+	}];
+	[volume removeItem:dir named:name fromDirectory:root context:context
+	    replyHandler:^(FSRemoveItemResult *result, NSError *error) {
+		CHECK(!error && result);
+	}];
+
+	void (^setFlags)(FSContext *, uint32_t, int) =
+	    ^(FSContext *caller, uint32_t flags, int expected) {
+		FSItemSetAttributesRequest *flagsOnly = [FSItemSetAttributesRequest new];
+		flagsOnly.flags = flags;
+		[volume setAttributes:flagsOnly onItem:file context:caller
+		    replyHandler:^(FSSetAttributesResult *result, NSError *error) {
+			CHECK(expected ? !result && error.code == expected : result && !error);
+			CHECK(flagsOnly.consumedAttributes == (expected ? 0 : FSItemAttributeFlags));
+		}];
+	};
+	setFlags(context, SF_IMMUTABLE, ENOTSUP);
+	setFlags(context, SF_APPEND, ENOTSUP);
+	setFlags(context, UF_IMMUTABLE, 0);
+	[volume writeBytes:[NSData dataWithBytes:"x" length:1] toFile:file atOffset:0
+	    replyHandler:^(size_t written, NSError *error) {
+		CHECK(written == 0 && error.code == EPERM);
+	}];
+	[volume setXattrNamed:[FSFileName nameWithString:@"org.openzfs.test.unsupported"]
+	    toData:[NSData data] onItem:file policy:FSSetXattrPolicyAlwaysSet
+	    replyHandler:^(NSError *error) { CHECK(error.code == EPERM); }];
+	setFlags(foreign, 0, EPERM);
+	setFlags(context, 0, 0);
+	setFlags(context, UF_APPEND, 0);
+	setFlags(context, 0, 0);
+}
 
 static void
 rename_with_context(ZFSVolume *volume, FSItem *root, FSItem *item,
@@ -814,6 +915,7 @@ test_mount(BOOL readOnly)
 		test_file_attributes(volume, file, payload.length);
 #if ZFS_FSKIT_HANDLERS
 		test_symlink_attributes(volume, root, name, file);
+		test_permissions(volume, root, file);
 #endif
 		NSMutableData *buf = [NSMutableData dataWithLength:payload.length];
 		[volume readBytesFromFile:file offset:0 length:buf.length intoBuffer:(id)buf

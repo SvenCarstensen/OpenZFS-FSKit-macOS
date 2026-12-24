@@ -351,10 +351,16 @@ static void
 fixture_apply_metadata(zfs_fskit_remote_t *remote, const zfs_fskit_metadata_t *change)
 {
 	assert((change->fields & ~(ZFS_FSKIT_META_MODE | ZFS_FSKIT_META_ATIME |
-	    ZFS_FSKIT_META_MTIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS)) == 0);
+	    ZFS_FSKIT_META_MTIME | ZFS_FSKIT_META_BTIME | ZFS_FSKIT_META_FLAGS |
+	    ZFS_FSKIT_META_UID | ZFS_FSKIT_META_GID)) == 0);
 	if (change->fields & ZFS_FSKIT_META_MODE) {
-		assert((change->mode & ~0777u) == 0);
-		remote->mode = (remote->mode & ~0777u) | change->mode;
+		assert((change->mode & ~(0777u | S_ISVTX)) == 0);
+		remote->mode = (remote->mode & ~(0777u | S_ISVTX)) | change->mode;
+	}
+	if ((change->fields & ZFS_FSKIT_META_GID) && remote->gid != change->gid) {
+		remote->gid = change->gid;
+		if (S_ISREG(remote->mode))
+			remote->mode &= ~(S_ISUID | S_ISGID);
 	}
 	if (change->fields & ZFS_FSKIT_META_ATIME)
 		remote->atime = change->atime;
@@ -368,13 +374,34 @@ fixture_apply_metadata(zfs_fskit_remote_t *remote, const zfs_fskit_metadata_t *c
 	}
 }
 
+static int
+fixture_validate_identity(const zfs_fskit_metadata_t *change, bool inherits_gid)
+{
+	if (change != NULL &&
+	    (((change->fields & ZFS_FSKIT_META_UID) && change->uid != geteuid()) ||
+	    ((change->fields & ZFS_FSKIT_META_GID) &&
+	    (change->gid != getegid() || inherits_gid))))
+		return (EPERM);
+	return (0);
+}
+
+static int
+fixture_validate_creation(const zfs_fskit_metadata_t *change, bool inherits_gid)
+{
+	if (change != NULL && (change->fields & ZFS_FSKIT_META_FLAGS) &&
+	    (change->flags & ZFS_FSKIT_USER_PROTECTION))
+		return (ENOTSUP);
+	return (fixture_validate_identity(change, inherits_gid));
+}
+
 int
 zfs_fskit_remote_create_attrs(zfs_fskit_remote_t *remote, uint64_t dir,
     const char *name, uint32_t mode, uint32_t uid, uint32_t gid,
     const zfs_fskit_metadata_t *initial, uint64_t *object, zfs_item_attrs_t *attrs)
 {
-	int rc = zfs_fskit_remote_create(remote, dir, name, mode,
-	    uid, gid, object);
+	int rc = fixture_validate_creation(initial, remote->inherit_group);
+	if (rc == 0)
+		rc = zfs_fskit_remote_create(remote, dir, name, mode, uid, gid, object);
 	if (rc || remote->parallel_writes != NULL) {
 		*attrs = (zfs_item_attrs_t){0};
 		return (rc);
@@ -440,6 +467,16 @@ zfs_fskit_remote_set_metadata(zfs_fskit_remote_t *remote, uint64_t object,
 	assert(object == child_object && remote->created);
 	assert(S_ISREG(remote->mode) || S_ISDIR(remote->mode) || S_ISLNK(remote->mode));
 	assert(change->fields != 0);
+	int rc = fixture_validate_identity(change, false);
+	if (rc)
+		return (rc);
+	if ((change->fields & ZFS_FSKIT_META_FLAGS) &&
+	    (change->flags & ZFS_FSKIT_USER_PROTECTION) &&
+	    change->fields != ZFS_FSKIT_META_FLAGS)
+		return (EPERM);
+	if ((change->fields & ZFS_FSKIT_META_MODE) &&
+	    (change->mode & S_ISVTX) && !S_ISDIR(remote->mode))
+		return (ENOTSUP);
 	remote->metadata_count++;
 	if (remote->metadata_error != 0)
 		return (remote->metadata_error);
@@ -564,8 +601,9 @@ zfs_fskit_remote_symlink_attrs(zfs_fskit_remote_t *remote, uint64_t parent,
     const char *name, const char *target, uint32_t uid, uint32_t gid,
     const zfs_fskit_metadata_t *initial, uint64_t *object, zfs_item_attrs_t *attrs)
 {
-	int rc = zfs_fskit_remote_symlink(remote, parent, name, target,
-	    uid, gid, object);
+	int rc = fixture_validate_creation(initial, remote->inherit_group);
+	if (rc == 0)
+		rc = zfs_fskit_remote_symlink(remote, parent, name, target, uid, gid, object);
 	if (rc || remote->parallel_writes != NULL) {
 		*attrs = (zfs_item_attrs_t){0};
 		return (rc);
@@ -834,12 +872,13 @@ test_xattr_reads(ZFSVolume *volume, FSItem *file, zfs_fskit_remote_t *remote)
 	}];
 	assert(remote_getxattr_count == calls + 2);
 	calls = remote_getxattr_count;
-	for (NSString *key in @[@"org.openzfs.fskit.macos.acl",
+	for (NSString *key in @[@ZFS_FSKIT_ACL_BACKUP, @ZFS_FSKIT_PERMISSIONS_BACKUP,
 	    @"com.apple.system.Security", @"org.openzfs.test.unsupported"]) {
 		[volume getXattrNamed:[FSFileName nameWithString:key] ofItem:file
 		    replyHandler:^(NSData *value, NSError *error) {
 			assert(value == nil);
-			expect_error(error, [key isEqualToString:@ZFS_FSKIT_ACL_BACKUP] ?
+			expect_error(error, ([key isEqualToString:@ZFS_FSKIT_ACL_BACKUP] ||
+			    [key isEqualToString:@ZFS_FSKIT_PERMISSIONS_BACKUP]) ?
 			    ENOATTR : ENOTSUP);
 		}];
 	}
@@ -1157,10 +1196,18 @@ test_operations(FSTaskOptions *options)
 	set.gid = getegid() + 1;
 	[volume createItemNamed:name type:FSItemTypeFile inDirectory:root attributes:set
 	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(item == nil && used == nil);
+		expect_error(error, EPERM);
+	}];
+	assert(set.consumedAttributes == 0 && !remote->created);
+	set.gid = getegid();
+	[volume createItemNamed:name type:FSItemTypeFile inDirectory:root attributes:set
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
 		assert(error == nil && used == name);
 		child = item;
 	}];
-	assert(child != nil && set.consumedAttributes == (FSItemAttributeMode | FSItemAttributeUID));
+	assert(child != nil && set.consumedAttributes ==
+	    (FSItemAttributeMode | FSItemAttributeUID | FSItemAttributeGID));
 	/* No lookup is needed to serve the first GETATTR after CREATE. */
 	unsigned stats = remote_getattr_count;
 	[volume getAttributes:get ofItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
@@ -1324,7 +1371,8 @@ test_create_metadata(FSTaskOptions *options, FSItemType type)
 	FSItemSetAttributesRequest *set = [FSItemSetAttributesRequest new];
 	set.mode = 0750;
 	set.uid = geteuid();
-	set.gid = getegid();
+	if (!inherited)
+		set.gid = getegid();
 	set.birthTime = birth;
 	set.flags = UF_IMMUTABLE | UF_HIDDEN;
 	create(set, ^(FSItem *item, FSFileName *used, NSError *error) {
@@ -1391,7 +1439,8 @@ test_set_metadata(FSTaskOptions *options, FSItemType type)
 	set.modifyTime = mtime;
 	set.birthTime = birth;
 	set.flags = UF_NODUMP | UF_HIDDEN;
-	set.gid = 1234;
+	set.gid = getegid();
+	consumed |= FSItemAttributeGID;
 	if (file) {
 		atime = (struct timespec){ .tv_sec = 150, .tv_nsec = 123456789 };
 		set.accessTime = atime;
@@ -1437,7 +1486,7 @@ test_set_metadata(FSTaskOptions *options, FSItemType type)
 	set.birthTime = (struct timespec){ .tv_sec = 40 };
 	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(attrs == nil);
-		expect_error(error, ENOTSUP);
+		expect_error(error, EPERM);
 	}];
 	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
 	assert(remote->btime.tv_sec == birth.tv_sec && remote->flags == (UF_NODUMP | UF_HIDDEN));
@@ -1637,7 +1686,7 @@ test_rename_over_reclaim(FSTaskOptions *options)
 	    poolGUID:fixture_guid remote:remote readOnly:NO];
 	FSVolumeSupportedCapabilities *caps = volume.supportedVolumeCapabilities;
 	assert(caps.supports64BitObjectIDs && !caps.supportsPersistentObjectIDs);
-	assert(caps.supportsHiddenFiles && caps.doesNotSupportImmutableFiles &&
+	assert(caps.supportsHiddenFiles && !caps.doesNotSupportImmutableFiles &&
 	    !caps.doesNotSupportSettingFilePermissions && !caps.supportsDocumentID);
 	FSItem *root = activate(volume, options);
 	FSFileName *temporaryName = [FSFileName nameWithString:@"copy-temporary"];
