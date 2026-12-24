@@ -2,9 +2,11 @@
 
 #define	FSKIT_NO_POSIX_WRAPPER
 #include <sys/zfs_context.h>
+#include <sys/dsl_prop.h>
 #include <sys/spa.h>
 #include <sys/vdev_impl.h>
 #include <sys/wait.h>
+#include <sys/zio_compress.h>
 
 #include <spawn.h>
 
@@ -129,6 +131,38 @@ create_images(size_t count)
 }
 
 static void
+check_referenced_compression(void)
+{
+	uint64_t root, object, uncompressed, compressed;
+	size_t written;
+	const char *name = "compression-test";
+
+	EXPECT(dsl_prop_set_int(pool, "compression", ZPROP_SRC_LOCAL,
+	    ZIO_COMPRESS_LZ4), 0);
+	EXPECT(zfs_fskit_root_obj(pool, &root), 0);
+	EXPECT(zfs_fskit_create(pool, root, name, S_IFREG | 0600, geteuid(),
+	    getegid(), &object), 0);
+	memset(expected_payload, 'Z', sizeof (expected_payload));
+	EXPECT(zfs_fskit_write(pool, object, 0, sizeof (expected_payload),
+	    expected_payload, &written), 0);
+	REQUIRE(written == sizeof (expected_payload));
+	EXPECT(zfs_fskit_sync(pool), 0);
+	EXPECT(zfs_fskit_root_compression(pool, &uncompressed, &compressed), 0);
+	REQUIRE(uncompressed >= written && compressed > 0);
+	REQUIRE(uncompressed > compressed);
+
+	EXPECT(fskit_pool_snapshot(pool, "compression-test"), 0);
+	EXPECT(zfs_fskit_unlink(pool, root, name, object, false), 0);
+	EXPECT(zfs_fskit_reclaim(pool, object), 0);
+	EXPECT(zfs_fskit_sync(pool), 0);
+	uint64_t remaining_uncompressed, remaining_compressed;
+	EXPECT(zfs_fskit_root_compression(pool, &remaining_uncompressed,
+	    &remaining_compressed), 0);
+	REQUIRE(remaining_uncompressed < uncompressed &&
+	    remaining_compressed < compressed);
+}
+
+static void
 create_and_replace(void)
 {
 	const char *paths[FSKIT_POOL_VDEVS] = {
@@ -151,6 +185,7 @@ create_and_replace(void)
 
 	EXPECT(fskit_pool_create(pool, paths), 0);
 	check_root();
+	check_referenced_compression();
 	check_status(paths, POOL_SCAN_NONE);
 	EXPECT(fskit_pool_wait(pool, ZPOOL_WAIT_SCRUB), ENOENT);
 	EXPECT(fskit_pool_snapshot(pool, snapshot), 0);

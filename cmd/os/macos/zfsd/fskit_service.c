@@ -806,14 +806,25 @@ report_disk_health(const char *pool, uint64_t guid)
 		err = check_pool_health(config, guid, &healthy);
 	nvlist_free(config);
 
-	char line[PIPE_BUF];
-	int size = snprintf(line, sizeof (line), "FSKIT_HEALTH %s %llu %s\n",
-	    pool, (unsigned long long)guid,
+	char line[2 * PIPE_BUF];
+	size_t prefix_size = 0;
+	uint64_t uncompressed, compressed;
+	if (zfs_fskit_root_compression(pool, &uncompressed, &compressed) == 0) {
+		int n = snprintf(line, PIPE_BUF,
+		    "FSKIT_COMPRESSION %s %llu %llu %llu\n", pool,
+		    (unsigned long long)guid, (unsigned long long)uncompressed,
+		    (unsigned long long)compressed);
+		if (n > 0 && n < PIPE_BUF)
+			prefix_size = n;
+	}
+	int health_size = snprintf(line + prefix_size, PIPE_BUF,
+	    "FSKIT_HEALTH %s %llu %s\n", pool, (unsigned long long)guid,
 	    err ? "UNKNOWN" : healthy ? "ONLINE" : "ALERT");
 	struct stat st;
-	if (size <= 0 || size >= (int)sizeof (line) ||
+	if (health_size <= 0 || health_size >= PIPE_BUF ||
 	    fstat(STDERR_FILENO, &st))
 		return;
+	size_t size = prefix_size + health_size;
 	if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) {
 		/* Keep serving if the output reader is slow or disconnects. */
 		int flags = fcntl(STDERR_FILENO, F_GETFL);
@@ -822,7 +833,15 @@ report_disk_health(const char *pool, uint64_t guid)
 		    fcntl(STDERR_FILENO, F_SETNOSIGPIPE, 1))
 			return;
 		if (fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) == 0) {
-			(void) write(STDERR_FILENO, line, size);
+			if (S_ISFIFO(st.st_mode) && size > PIPE_BUF) {
+				/* Keep health atomic for long pool names. */
+				(void) write(STDERR_FILENO, line + prefix_size,
+				    health_size);
+			} else if (write(STDERR_FILENO, line, size) < 0 &&
+			    errno == EAGAIN && prefix_size != 0) {
+				(void) write(STDERR_FILENO, line + prefix_size,
+				    health_size);
+			}
 			(void) fcntl(STDERR_FILENO, F_SETFL, flags);
 		}
 		(void) fcntl(STDERR_FILENO, F_SETNOSIGPIPE, nosigpipe);
@@ -1091,9 +1110,18 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 		if (!err)
 			err = zfs_fskit_statfs(pool, &avail, &used, &free_objs,
 			    &used_objs);
-		if (!err)
-			printf("dataset available_bytes=%llu used_bytes=%llu\n",
-			    (unsigned long long)avail, (unsigned long long)used);
+		if (!err) {
+			uint64_t uncompressed, compressed;
+			if (zfs_fskit_root_compression(pool, &uncompressed,
+			    &compressed) == 0)
+				printf("compression uncompressed_bytes=%llu "
+				    "compressed_bytes=%llu\n",
+				    (unsigned long long)uncompressed,
+				    (unsigned long long)compressed);
+			printf("dataset available_bytes=%llu "
+			    "used_bytes=%llu\n", (unsigned long long)avail,
+			    (unsigned long long)used);
+		}
 		nvlist_free(config);
 	} else if (!err && !strcmp(op, "snapshot")) {
 		err = fskit_pool_snapshot(pool, extra[0]);

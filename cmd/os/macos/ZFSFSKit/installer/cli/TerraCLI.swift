@@ -279,6 +279,18 @@ private struct PoolStore {
         try read(name, in: poolDirectory(name))
     }
 
+    func liveCompression(_ name: String) throws -> CompressionStats? {
+        let baseFD = try baseDirectory()
+        let poolFD = try directory(name, under: baseFD, create: false, privateMode: true)
+        let record = try read(name, in: poolFD)
+        let menuFD = try directory(".menu", under: baseFD, create: false, privateMode: true)
+        let filename = "\(name).json"
+        let path = ".menu/\(filename)"
+        let file = try Descriptor(openat(menuFD.fd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), path: path)
+        let data = try readData(file, path: path, maxSize: 16 * 1024, privateMode: 0o600)
+        return CompressionStats.live(in: data, guid: record.guid)
+    }
+
     private func poolDirectory(_ name: String, create: Bool = false) throws -> Descriptor {
         let baseFD = try baseDirectory(create: create)
         return try directory(name, under: baseFD, create: create, privateMode: true)
@@ -308,15 +320,22 @@ private struct PoolStore {
 
     private func decode<Value: Decodable>(_ file: Descriptor, path: String, maxSize: Int,
                                            privateMode: mode_t? = nil) throws -> Value {
+        let data = try readData(file, path: path, maxSize: maxSize, privateMode: privateMode)
+        guard let value = try? JSONDecoder().decode(Value.self, from: data) else {
+            throw CLIError("Ungültiges JSON in \(path).")
+        }
+        return value
+    }
+
+    private func readData(_ file: Descriptor, path: String, maxSize: Int, privateMode: mode_t?) throws -> Data {
         let info = try check(file, name: path, file: true, privateMode: privateMode)
         guard info.st_size <= maxSize else { throw CLIError("Die Datei ist größer als \(maxSize) Byte: \(path)") }
         let handle = FileHandle(fileDescriptor: file.fd, closeOnDealloc: false)
         defer { withExtendedLifetime(file) {} }
-        guard let data = try handle.read(upToCount: maxSize + 1), data.count <= maxSize,
-              let value = try? JSONDecoder().decode(Value.self, from: data) else {
+        guard let data = try handle.read(upToCount: maxSize + 1), data.count <= maxSize else {
             throw CLIError("Ungültiges JSON in \(path).")
         }
-        return value
+        return data
     }
 
     func write(_ record: PoolRecord) throws {
@@ -554,6 +573,8 @@ private struct Mount: Decodable {
     let freeBlocks: UInt64?
     let availableBlocks: UInt64?
 
+    var readOnly: Bool { flags & UInt32(MNT_RDONLY) != 0 }
+
     var usage: (used: UInt64, available: UInt64)? {
         guard let blockSize, blockSize > 0, let blocks, let freeBlocks, let availableBlocks,
               availableBlocks <= freeBlocks, freeBlocks <= blocks else { return nil }
@@ -581,6 +602,7 @@ private struct BrokerStatus {
     let health: String
     let available: UInt64
     let used: UInt64
+    let compression: CompressionStats?
     let output: String
     let healthy: Bool
     let healthySurvivors: Bool
@@ -590,7 +612,8 @@ private struct BrokerStatus {
         guard let output = String(data: data, encoding: .utf8) else {
             throw CLIError("Die Statusausgabe für \(pool) ist ungültig.")
         }
-        let lines = output.split(separator: "\n")
+        let outputLines = output.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = outputLines.filter { !$0.isEmpty }
         let header = lines.first?.split(separator: " ") ?? []
         let root = lines.dropFirst().first?.split(separator: " ") ?? []
         let dataset = lines.last?.split(separator: " ") ?? []
@@ -608,8 +631,15 @@ private struct BrokerStatus {
         health = String(root[1])
         self.available = available
         self.used = used
-        self.output = output
         let rows = lines.dropFirst().dropLast().map { $0.split(separator: " ") }
+        let compressionRows = rows.filter { $0.first == "compression" }
+        if compressionRows.count == 1, let datasetIndex = outputLines.lastIndex(where: { !$0.isEmpty }), datasetIndex > 0 {
+            compression = Self.parseCompression(outputLines[datasetIndex - 1].split(separator: " "))
+        } else {
+            compression = nil
+        }
+        self.output = compressionRows.isEmpty ? output :
+            outputLines.filter { $0.split(separator: " ").first != "compression" }.joined(separator: "\n")
         let groups = rows.filter { $0.first == "raidz" || $0.first == "mirror" }
         let leaves = rows.filter { $0.first == "disk" }
         let healthyLeaves = leaves.filter { Self.clean($0, state: "ONLINE") && $0.count == 6 && $0[1] != "-" }
@@ -626,9 +656,43 @@ private struct BrokerStatus {
             scans[0][2] == "finished" && scans[0][3] == "errors=0"
     }
 
+    private static func parseCompression(_ row: [Substring]) -> CompressionStats? {
+        let uncompressedKey = "uncompressed_bytes="
+        let compressedKey = "compressed_bytes="
+        guard row.count == 3, row[0] == "compression", row[1].hasPrefix(uncompressedKey), row[2].hasPrefix(compressedKey),
+              let uncompressed = decimal(row[1].dropFirst(uncompressedKey.count)),
+              let compressed = decimal(row[2].dropFirst(compressedKey.count)) else { return nil }
+        return CompressionStats(uncompressedBytes: uncompressed, compressedBytes: compressed)
+    }
+
     private static func clean(_ row: [Substring], state: Substring) -> Bool {
         row.count >= 5 && row[row.count - 4] == state && Array(row.suffix(3)) == ["read=0", "write=0", "checksum=0"]
     }
+}
+
+private struct CompressionReport {
+    private static let locale = Locale(identifier: "en_US_POSIX")
+    let stats: CompressionStats?
+
+    private var ratio: String {
+        stats.map { String(format: "%.2fx", locale: Self.locale, $0.ratio) } ?? "-"
+    }
+
+    private var savedBytes: String { stats.map { String($0.savedBytes) } ?? "-" }
+
+    private var savedPercent: String {
+        stats.map { String(format: "%.2f%%", locale: Self.locale, $0.savedPercent) } ?? "-"
+    }
+
+    var columns: String { "\(ratio)\t\(savedBytes)\t\(savedPercent)" }
+
+    var datasetColumns: String {
+        let uncompressed = stats.map { String($0.uncompressedBytes) } ?? "-"
+        let compressed = stats.map { String($0.compressedBytes) } ?? "-"
+        return "\(columns)\t\(uncompressed)\t\(compressed)"
+    }
+
+    var statusLine: String { "compression ratio=\(ratio) saved_bytes=\(savedBytes) saved_percent=\(savedPercent)" }
 }
 
 private struct InstalledTools {
@@ -1302,29 +1366,43 @@ private struct Commands {
             print("Keine eingehängten oder registrierten FSKit-Pools gefunden.")
             return 0
         }
-        if operation == "zpool list" { print("NAME\tGUID\tHEALTH") }
-        if operation == "zfs list" { print("NAME\tUSED_BYTES\tAVAIL_BYTES\tMOUNTPOINT") }
+        let compressionHeaders = "COMPRESSRATIO\tSAVED_BYTES\tSAVED_PERCENT"
+        if operation == "zpool list" { print("NAME\tGUID\tHEALTH\t\(compressionHeaders)") }
+        if operation == "zfs list" {
+            print("NAME\tUSED_BYTES\tAVAIL_BYTES\tMOUNTPOINT\t\(compressionHeaders)\tUNCOMPRESSED_BYTES\tCOMPRESSED_BYTES")
+        }
         var result: Int32 = 0
         for name in names {
             do {
                 if let mounts = mounted[name] {
                     let locations = mounts.map(\.path).joined(separator: ", ")
+                    let stats: CompressionStats? = if mounts.count == 1 && !mounts[0].readOnly {
+                        try? store.liveCompression(name)
+                    } else {
+                        nil
+                    }
+                    let compression = CompressionReport(stats: stats)
                     switch operation {
-                    case "zpool status": print("\(name) ist über FSKit eingehängt unter \(locations). Pool-Gesundheit wurde nicht geprüft.")
-                    case "zpool list": print("\(name)\t-\tNICHT GEPRÜFT (FSKit)")
+                    case "zpool status":
+                        print("\(name) ist über FSKit eingehängt unter \(locations). Pool-Gesundheit wurde nicht geprüft.")
+                        print(compression.statusLine)
+                    case "zpool list": print("\(name)\t-\tNICHT GEPRÜFT (FSKit)\t\(compression.columns)")
                     default:
                         for mount in mounts {
                             let used = mount.usage.map { String($0.used) } ?? "-"
                             let available = mount.usage.map { String($0.available) } ?? "-"
-                            print("\(name)\t\(used)\t\(available)\t\(mount.path)")
+                            print("\(name)\t\(used)\t\(available)\t\(mount.path)\t\(compression.datasetColumns)")
                         }
                     }
                 } else {
                     let status = try inspect(record(name))
+                    let compression = CompressionReport(stats: status.compression)
                     switch operation {
-                    case "zpool status": print(status.output, terminator: status.output.hasSuffix("\n") ? "" : "\n")
-                    case "zpool list": print("\(name)\t\(status.guid)\t\(status.health)")
-                    default: print("\(name)\t\(status.used)\t\(status.available)\t-")
+                    case "zpool status":
+                        print(status.output, terminator: status.output.hasSuffix("\n") ? "" : "\n")
+                        print(compression.statusLine)
+                    case "zpool list": print("\(name)\t\(status.guid)\t\(status.health)\t\(compression.columns)")
+                    default: print("\(name)\t\(status.used)\t\(status.available)\t-\t\(compression.datasetColumns)")
                     }
                 }
             } catch {
@@ -1388,6 +1466,9 @@ ZFSFSKit-Kommandozeile für ZFS-Pools auf GPT-Partitionen
 
 Die Kurzaufrufe gibt es auch als zfs-fskit zpool … und zfs-fskit zfs … .
 Ohne POOL zeigen status und list alle registrierten oder eingehängten FSKit-Pools.
+status und list zeigen Kompressionsrate und Ersparnis des referenzierten Wurzel-Datasets.
+zfs list zeigt außerdem die unkomprimierten und komprimierten Bytes. Ein Bindestrich
+steht für fehlende Messwerte.
 mirror und raidz1 erlauben zwei bis vier Mitglieder, raidz2 drei bis vier,
 raidz3 genau vier. Ohne Layout gilt RAIDZ1 mit genau vier UUIDs.
 Offline-Zugriffe können sudo abfragen. Die Registrierung liest den Pool und speichert

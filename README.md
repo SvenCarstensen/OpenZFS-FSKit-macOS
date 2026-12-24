@@ -38,6 +38,8 @@ Before removing originals, [verify the copy and test a restore](tests/fskit/DATA
    has unlocked the startup disk and made FSKit and all drives available.
    A login agent takes over if needed. No Terminal window is required.
 5. Check **Details and drives…** for capacity, health and individual members.
+   The [compression panel and CLI](cmd/os/macos/ZFSFSKit/installer/README.md#compression-and-space-savings)
+   show the compression ratio and space saved for the root dataset.
    A red dot on the menu icon flags problems. Eject in Finder and wait for
    export before disconnecting any drive. A manual eject is respected until
    the next restart or an explicit mount.

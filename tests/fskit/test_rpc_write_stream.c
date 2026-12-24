@@ -26,7 +26,11 @@ int fskit_service_main(int, char **);
 #define zfs_fskit_getattr mock_getattr
 #define zfs_fskit_reclaim mock_reclaim
 #define zfs_fskit_sync mock_sync
+#define	zfs_fskit_root_compression mock_root_compression
+#define	fskit_pool_status mock_pool_status
 #include "../../cmd/os/macos/zfsd/fskit_service.c"
+#undef fskit_pool_status
+#undef zfs_fskit_root_compression
 #undef zfs_fskit_sync
 #undef zfs_fskit_reclaim
 #undef zfs_fskit_getattr
@@ -42,6 +46,8 @@ enum { OBJECT = 42, OFFSET = 17, TAIL = 19, PARTIAL = 7 };
 static unsigned sync_calls, reclaim_calls;
 static int getattr_error = ESTALE;
 static int reclaim_error;
+static int root_compression_error;
+static nvlist_t *pool_config;
 
 int
 mock_getattr(const char *pool, uint64_t obj, zfs_item_attrs_t *attrs)
@@ -66,6 +72,26 @@ mock_sync(const char *pool)
 	CHECK(!strcmp(pool, "mock"));
 	sync_calls++;
 	return (EIO);
+}
+
+int
+mock_pool_status(const char *pool, nvlist_t **config)
+{
+	CHECK(strcmp(pool, "mock") == 0);
+	*config = fnvlist_dup(pool_config);
+	return (0);
+}
+
+int
+mock_root_compression(const char *pool, uint64_t *uncompressed,
+    uint64_t *compressed)
+{
+	CHECK(strcmp(pool, "mock") == 0);
+	if (root_compression_error != 0)
+		return (root_compression_error);
+	*uncompressed = UINT64_MAX;
+	*compressed = 4096;
+	return (0);
 }
 
 static void
@@ -374,6 +400,25 @@ test_write_stream(enum test_mode mode)
 }
 
 static void
+check_health_report(uint64_t guid, const char *expected)
+{
+	int fds[2], saved_stderr = dup(STDERR_FILENO);
+	CHECK(saved_stderr >= 0);
+	CHECK(pipe(fds) == 0);
+	CHECK(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+	CHECK(close(fds[1]) == 0);
+	report_disk_health("mock", guid);
+	CHECK(dup2(saved_stderr, STDERR_FILENO) == STDERR_FILENO);
+	CHECK(close(saved_stderr) == 0);
+
+	char report[PIPE_BUF];
+	ssize_t size = read(fds[0], report, sizeof (report));
+	CHECK(size == (ssize_t)strlen(expected));
+	CHECK(memcmp(report, expected, (size_t)size) == 0);
+	CHECK(close(fds[0]) == 0);
+}
+
+static void
 test_pool_health(void)
 {
 	const uint64_t guid = 1234;
@@ -387,6 +432,14 @@ test_pool_health(void)
 	CHECK(check_pool_health(config, guid, &healthy) != 0 && !healthy);
 	fnvlist_add_uint64(config, ZPOOL_CONFIG_ERRCOUNT, 0);
 	CHECK(check_pool_health(config, guid, &healthy) == 0 && healthy);
+	pool_config = config;
+	check_health_report(guid,
+	    "FSKIT_COMPRESSION mock 1234 18446744073709551615 4096\n"
+	    "FSKIT_HEALTH mock 1234 ONLINE\n");
+	root_compression_error = EBUSY;
+	check_health_report(guid, "FSKIT_HEALTH mock 1234 ONLINE\n");
+	root_compression_error = 0;
+	pool_config = NULL;
 	CHECK(check_pool_health(config, guid + 1, &healthy) == ESTALE && !healthy);
 	/* Suspension is indicated by presence, even for failmode=wait (0). */
 	fnvlist_add_uint64(config, ZPOOL_CONFIG_SUSPENDED, 0);

@@ -21,6 +21,15 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2441
+
+Compression reporting uses paired counters for blocks referenced by the root
+dataset. The pool tests check real LZ4 writes and snapshot-only data. Service
+tests cover delivery of the pair together with health and continued health
+reporting when the counters are busy. CLI and menu tests cover missing,
+inconsistent, mismatched and expired readings. An unavailable measurement
+does not indicate a failed copy. Verify file contents independently.
+
 ## Development build 2440
 
 The menu checks its signed bundle on a worker and binds its CDHash, team

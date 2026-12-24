@@ -622,6 +622,63 @@ private func testRows(_ record: PoolRecord) throws {
                 "read the latest health correctly attributed to the pool")
 }
 
+private func testCompression(_ record: PoolRecord) throws {
+    let pair = CompressionStats(uncompressedBytes: 1200, compressedBytes: 300)
+    try require(pair?.ratio == 4 && pair?.savedBytes == 900 && pair?.savedPercent == 75,
+                "measure compression from referenced blocks")
+    let zero = CompressionStats(uncompressedBytes: 0, compressedBytes: 0)
+    try require(zero?.ratio == 1 && zero?.savedBytes == 0 && zero?.savedPercent == 0, "empty dataset")
+    let big = CompressionStats(uncompressedBytes: .max, compressedBytes: .max - 1)
+    try require(big?.savedBytes == 1 && big?.savedPercent ?? 0 > 0, "exact unsigned subtraction")
+    let prefix = "FSKIT_COMPRESSION \(pool) \(guid) "
+    let health = "FSKIT_HEALTH \(pool) \(guid) "
+    let good = prefix + "1200 300\n" + health + "ONLINE\n"
+    func sample(_ lines: String) -> CompressionStats? {
+        Activity.report(in: lines, record: record)?.compression
+    }
+    try require(sample(good + "unrelated log\n") == pair, "associated counters")
+    for counters in ["1200", "1200 300 extra", "-1 1", "+1 1", "18446744073709551616 10",
+                     "100 101", "1 0", "1200 300\nother", "1200 300\n"] {
+        let log = good + prefix + counters + "\n" + health + "ONLINE\n"
+        try require(sample(log) == nil && Activity.parseHealth(log, record: record) == "ONLINE",
+                    "ignore invalid counters without losing health")
+    }
+    for line in ["", "FSKIT_COMPRESSION other \(guid) 1200 300\n",
+                 "FSKIT_COMPRESSION \(pool) 123 1200 300\n"] {
+        try require(sample(good + line + health + "ONLINE\n") == nil, "never reuse a previous sample")
+    }
+    let warning = good.replacingOccurrences(of: "ONLINE", with: "ALERT")
+    try require(sample(warning) == nil && Activity.parseHealth(warning, record: record) == "ALERT",
+                "preserve alert priority")
+    let now = Date()
+    func activity(_ state: String = "ONLINE", pid: Int32 = getpid()) -> Activity {
+        Activity(guid: guid, operation: "mount", pid: pid, timestamp: now, state: state, compression: pair)
+    }
+    let data = try JSONEncoder().encode(activity())
+    try require(CompressionStats.live(in: data, guid: guid, now: now.addingTimeInterval(1)) == pair,
+                "live counters round trip")
+    for delta in [-1.0, 46.0] {
+        try require(activity().liveCompression(guid: guid, now: now.addingTimeInterval(delta)) == nil,
+                    "future or expired counters")
+    }
+    try require(activity(pid: .max).liveCompression(guid: guid) == nil &&
+                activity().liveCompression(guid: "123") == nil, "dead session or wrong pool")
+    var fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(activity("ALERT"))) as! [String: Any]
+    for extra in [nil, ["uncompressedBytes": 1, "compressedBytes": 3]] {
+        fields["compression"] = extra
+        let decoded = try JSONDecoder().decode(Activity.self, from: JSONSerialization.data(withJSONObject: fields))
+        try require(decoded.state == "ALERT" && decoded.compression == nil, "legacy or malformed telemetry")
+    }
+    func row(_ mount: Mounted?) -> Row {
+        Row(pool: pool, record: record, mount: mount, missing: [], mismatch: false,
+            activity: activity(), unregistered: false)
+    }
+    let live = Mounted(pool: pool, path: "/Volumes/menu-test", id: [42, 64], readOnly: false)
+    let ro = Mounted(pool: pool, path: live.path, id: live.id, readOnly: true)
+    try require(row(live).compression == pair && row(nil).compression == nil && row(ro).compression == nil,
+                "show counters only for the mounted writable pool")
+}
+
 private func testRenameOffer(_ record: PoolRecord) throws {
     let time = Date(timeIntervalSince1970: 1_000_000)
     let exported = time.addingTimeInterval(1)
@@ -1121,6 +1178,7 @@ struct MenuTests {
         try testInventory()
         try testVolumeUsage()
         try testRows(record)
+        try testCompression(record)
         try testRenameOffer(record)
         try testHostAction()
         try testBootJobs(record)

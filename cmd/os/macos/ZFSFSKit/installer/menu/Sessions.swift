@@ -238,9 +238,10 @@ struct Session {
     let record: PoolRecord
     var pool: String { record.pool }
 
-    func note(_ operation: String, _ state: String) throws {
+    func note(_ operation: String, _ state: String, compression: CompressionStats? = nil,
+              timestamp: Date = Date()) throws {
         let activity = Activity(guid: record.guid, operation: operation, pid: getpid(),
-                                timestamp: Date(), state: state)
+                                timestamp: timestamp, state: state, compression: compression)
         try JSONEncoder().encode(activity).write(to: Catalog.statusFile(pool), options: .atomic)
     }
 
@@ -306,11 +307,11 @@ struct Session {
         guard fd >= 0 else { throw PoolFailure("OpenZFS log") }
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? output.close(); try? FileManager.default.removeItem(at: logURL) }
-        func recent() -> String {
+        func recent(after offset: off_t = 0) -> String {
             var st = stat()
             guard fstat(fd,&st) == 0 else { return "" }
             var buffer = [UInt8](repeating: 0, count: 8192)
-            let n = pread(fd, &buffer, buffer.count, max(0,st.st_size-8192))
+            let n = pread(fd, &buffer, buffer.count, max(offset, st.st_size - 8192))
             return String(decoding: buffer.prefix(max(0,n)), as: UTF8.self)
         }
         // An offer belongs to one mount session. A later successful export
@@ -410,6 +411,7 @@ struct Session {
             var refreshed = background?.early == true
             var lastSize: off_t = 0, lastUpdate = Date.distantPast
             var lastReport = Date.distantPast
+            var latest: (state: String, compression: CompressionStats?)?
             while service.isRunning {
                 guard let mounts = try? Mounted.all() else { Thread.sleep(forTimeInterval: 1); continue }
                 if !mounts.contains(where: { $0.id == volume.id || $0.pool == pool }) { break }
@@ -417,16 +419,25 @@ struct Session {
                     refreshed = true
                     tools.refreshFinder(volume)
                 }
-                var statbuf = stat()
-                if fstat(fd, &statbuf) == 0, statbuf.st_size > lastSize {
-                    lastSize = statbuf.st_size
-                    lastUpdate = Date()
-                }
-                if Date().timeIntervalSince(lastReport) > 5 {
-                    let health = Date().timeIntervalSince(lastUpdate) < 40 ?
-                        Activity.parseHealth(recent(), record: record) ?? "UNKNOWN" : "UNKNOWN"
-                    try? note("mount",health)
-                    lastReport = Date()
+                let now = Date()
+                if now.timeIntervalSince(lastReport) > 5 {
+                    // Only a new health record renews the sample. Unrelated
+                    // diagnostics can also extend the same service log.
+                    var statbuf = stat()
+                    if fstat(fd, &statbuf) == 0, statbuf.st_size > lastSize {
+                        let lines = recent(after: lastSize)
+                        if let report = Activity.report(in: lines, record: record) {
+                            latest = report
+                            lastUpdate = now
+                        }
+                        lastSize = statbuf.st_size
+                    }
+                    if let latest, (0..<40).contains(now.timeIntervalSince(lastUpdate)) {
+                        try? note("mount", latest.state, compression: latest.compression, timestamp: lastUpdate)
+                    } else {
+                        try? note("mount", "UNKNOWN")
+                    }
+                    lastReport = now
                 }
                 Thread.sleep(forTimeInterval: 0.5)
             }

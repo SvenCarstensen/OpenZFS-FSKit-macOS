@@ -303,6 +303,10 @@ int zfs_fskit_statfs(const char *_Nonnull pool,
     uint64_t *_Nonnull available_bytes, uint64_t *_Nonnull used_bytes,
     uint64_t *_Nonnull available_objects, uint64_t *_Nonnull used_objects);
 
+/* Sample the root dataset's referenced bytes. Returns EBUSY on contention. */
+int zfs_fskit_root_compression(const char *_Nonnull pool,
+    uint64_t *_Nonnull uncompressed_bytes, uint64_t *_Nonnull compressed_bytes);
+
 /*
  * Mutations return errno. Names are single components. create accepts
  * S_IFREG and S_IFDIR with mode bits. Namespace operations check the

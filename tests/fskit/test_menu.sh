@@ -24,7 +24,7 @@ xcrun clang -Wall -Wextra -Werror -fblocks -std=gnu99 \
 installer=cmd/os/macos/ZFSFSKit/installer
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
     "$installer/menu/Actions.swift" "$installer/menu/CreatePool.swift" \
     "$installer/menu/Boot.swift" "$installer/menu/BootInstall.swift" \
@@ -38,7 +38,7 @@ menu_worker="$menu_bundle/Contents/MacOS/OpenZFSMenu"
 mkdir -p "$menu_bundle/Contents/MacOS"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" \
     "$installer"/menu/*.swift -o "$menu_worker"
 xcrun clang -Wall -Wextra -Werror -target arm64-apple-macos27.0 -dynamiclib -framework Security \
     -x c - -o "$fixture/menu-signature-probe.dylib" <<'C'

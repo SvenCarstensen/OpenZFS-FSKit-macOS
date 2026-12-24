@@ -8,7 +8,7 @@ tests/fskit/test_installer_engine.sh
 tests/fskit/test_installer_cli.sh
 tests/fskit/test_menu.sh
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
-    -target arm64-apple-macos27.0 -typecheck "$work"/menu/*.swift "$work/EngineStrings.swift" "$work/Foreground.swift"
+    -target arm64-apple-macos27.0 -typecheck "$work"/menu/*.swift "$work/EngineStrings.swift" "$work/Foreground.swift" "$work/Compression.swift"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -target arm64-apple-macos27.0 -typecheck "$work"/*.swift
 python3 -B scripts/fskit-installer.py --help >/dev/null

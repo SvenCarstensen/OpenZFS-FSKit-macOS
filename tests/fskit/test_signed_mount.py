@@ -956,6 +956,16 @@ def main():
             fixture.create()
             fixture.session(read_only=False, payload=payload)
             fixture.session(read_only=True, payload=payload)
+            fixture.require_absent()
+            status = command(helper, "status", fixture.pool, *fixture.members)
+            counters = re.findall(rb"^compression uncompressed_bytes=([0-9]+) "
+                                  rb"compressed_bytes=([0-9]+)\ndataset ", status, re.MULTILINE)
+            if len(counters) != 1:
+                raise TestError("Expected one pair of ZFS counters from the signed pool service.")
+            raw, stored = map(int, counters[0])
+            if not (0 < stored <= raw <= 2**64 - 1 and raw >= len(payload)):
+                raise TestError("Inconsistent referenced block counters after reimport.")
+            print(f"Signed ZFS compression counters verified. {raw} bytes before, {stored} bytes after.")
         finally:
             fixture.cleanup()
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, TestError,

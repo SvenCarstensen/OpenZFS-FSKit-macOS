@@ -407,21 +407,29 @@ struct Mounted: Equatable, Sendable {
     }
 }
 
-struct Activity: Codable, Sendable {
-    let guid: String
-    let operation: String
-    let pid: Int32
-    let timestamp: Date
-    let state: String
-
+extension Activity {
     var active: Bool {
         state == "running" && pid > 1 && kill(pid, 0) == 0
     }
 
     static func parseHealth(_ log: String, record: PoolRecord) -> String? {
-        let prefix = "FSKIT_HEALTH \(record.pool) \(record.guid) "
-        return log.split(separator: "\n").reversed().first(where: { $0.hasPrefix(prefix) })
-            .map { String($0.dropFirst(prefix.count)) }
+        report(in: log, record: record)?.state
+    }
+
+    /// The service emits the optional counters immediately before their health
+    /// line in a single write. Never borrow counters from an older report.
+    static func report(in log: String, record: PoolRecord) -> (state: String, compression: CompressionStats?)? {
+        let lines = log.split(separator: "\n", omittingEmptySubsequences: false)
+        let identity = "\(record.pool) \(record.guid) "
+        let health = "FSKIT_HEALTH " + identity
+        guard let i = lines.lastIndex(where: { $0.hasPrefix(health) }) else { return nil }
+        let state = String(lines[i].dropFirst(health.count))
+        let prefix = "FSKIT_COMPRESSION " + identity
+        guard state == "ONLINE", i > 0, lines[i - 1].hasPrefix(prefix) else { return (state, nil) }
+        let fields = lines[i - 1].dropFirst(prefix.count).split(separator: " ", omittingEmptySubsequences: false)
+        guard fields.count == 2, fields.allSatisfy({ $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let raw = UInt64(fields[0]), let stored = UInt64(fields[1]) else { return (state, nil) }
+        return (state, CompressionStats(uncompressedBytes: raw, compressedBytes: stored))
     }
 }
 
@@ -447,6 +455,12 @@ struct Row: Sendable {
         self.unregistered = unregistered
         self.devices = devices
         self.suspect = suspect
+    }
+
+    var compression: CompressionStats? {
+        guard let record, record.pool == pool, mount?.pool == pool, mount?.readOnly == false,
+              !unregistered, !mismatch, missing.isEmpty, suspect.isEmpty else { return nil }
+        return activity?.liveCompression(guid: record.guid)
     }
 
     private var memberCount: Int { record?.members.count ?? 4 }

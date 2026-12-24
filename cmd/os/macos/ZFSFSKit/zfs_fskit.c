@@ -53,6 +53,7 @@
 #include <sys/dbuf.h>
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
+#include <sys/dsl_dataset.h>
 #include <sys/dsl_pool.h>
 #include <sys/dsl_prop.h>
 #include <sys/txg.h>
@@ -853,6 +854,42 @@ zfs_fskit_statfs(const char *pool, uint64_t *available_bytes,
 		    used_objects, available_objects);
 		dmu_objset_rele(os, FTAG);
 	}
+	return (error);
+}
+
+int
+zfs_fskit_root_compression(const char *pool, uint64_t *uncompressed_bytes,
+    uint64_t *compressed_bytes)
+{
+	if (pool[0] == '\0' || strpbrk(pool, "/@#") != NULL)
+		return (EINVAL);
+
+	int error = pthread_rwlock_tryrdlock(&bridge_lock);
+	if (error != 0)
+		return (error);
+
+	/* The live service owns the root objset. Reuse it to avoid I/O. */
+	writable_dataset_t *writable = find_writable_dataset(pool);
+	objset_t *os;
+	if (writable != NULL)
+		os = writable->os;
+	else
+		error = dmu_objset_hold(pool, FTAG, &os);
+	if (error == 0) {
+		dsl_dataset_t *ds = dmu_objset_ds(os);
+		/* Block accounting updates both counters under ds_lock. */
+		if (mutex_tryenter(&ds->ds_lock)) {
+			const dsl_dataset_phys_t *phys = dsl_dataset_phys(ds);
+			*uncompressed_bytes = phys->ds_uncompressed_bytes;
+			*compressed_bytes = phys->ds_compressed_bytes;
+			mutex_exit(&ds->ds_lock);
+		} else {
+			error = EBUSY;
+		}
+		if (writable == NULL)
+			dmu_objset_rele(os, FTAG);
+	}
+	pthread_rwlock_unlock(&bridge_lock);
 	return (error);
 }
 

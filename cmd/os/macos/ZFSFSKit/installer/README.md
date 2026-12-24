@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2440) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2441) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -108,6 +108,36 @@ interrupted rename and complete the local registration. For destroy, use the
 GUID from `inspect` and ensure all members are healthy and offline. Destroy deletes the pool’s data and snapshots.
 For a manual `serve` session, eject first, then press Ctrl-C in the serving Terminal
 and wait for export.
+
+### Compression and space savings
+
+Open **Details and drives…** in the menu bar or run any of the following
+commands with your pool name.
+
+```sh
+~/.local/bin/zfs list POOL
+~/.local/bin/zpool list POOL
+~/.local/bin/zpool status POOL
+```
+
+All three commands report the compression ratio, bytes saved and percentage
+saved for the current root dataset. Both list commands append `COMPRESSRATIO`,
+`SAVED_BYTES` and `SAVED_PERCENT`. The two additional columns in `zfs list`
+are the raw ZFS counters `UNCOMPRESSED_BYTES` and `COMPRESSED_BYTES`.
+The ratio is the first counter divided by the second. Savings are their
+difference, expressed in bytes and as a percentage of the first counter.
+Two zero counters give 1.00x and zero savings.
+
+These counters cover currently referenced blocks, including metadata, as
+in ZFS `refcompressratio`. They exclude blocks held only by snapshots, RAIDZ
+parity and mirror copies. File lengths, sparse regions and the space allocated
+on the devices can therefore give different totals.
+
+For a mounted pool, the commands read the current session's sample without
+importing the pool again. The service normally samples every ten seconds.
+A dash or a message in the overview indicates unavailable or stale data.
+For an exported pool, the CLI obtains both counters during its existing
+read-only status check.
 
 ### Single-file macOS metadata transfer
 

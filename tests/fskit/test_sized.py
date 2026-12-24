@@ -83,7 +83,9 @@ class SizedPoolTests(unittest.TestCase):
         lines = [line.strip() for line in status.splitlines()]
         self.assertIn("ashift=12", lines, status)
         self.assertRegex(
-            status, r"(?m)^dataset available_bytes=[1-9][0-9]* used_bytes=[1-9][0-9]*$",
+            status, r"(?m)^compression uncompressed_bytes=[1-9][0-9]* "
+            r"compressed_bytes=[1-9][0-9]*\n"
+            r"dataset available_bytes=[1-9][0-9]* used_bytes=[1-9][0-9]*\n\Z",
         )
         leaves = [line for line in lines if line.startswith("file ")]
         self.assertCountEqual(

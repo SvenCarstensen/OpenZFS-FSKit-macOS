@@ -82,6 +82,7 @@ struct PoolDetails: View {
                 VStack(alignment: .leading, spacing: 16) {
                     header
                     storage
+                    PoolCompression(stats: outdated ? nil : row.compression)
                     drives
                     technicalDetails
                 }
@@ -355,17 +356,139 @@ struct PoolDetails: View {
     private func driveName(_ slot: Int) -> String {
         word("Laufwerk", "Drive", "Disque", "Unidad") + " \(slot + 1)"
     }
+}
 
-    private func byteCount(_ bytes: Double?) -> String {
-        guard let bytes, bytes >= 0 else { return "–" }
-        let units: [UnitInformationStorage] = [.bytes, .kilobytes, .megabytes, .gigabytes, .terabytes,
-                                               .petabytes, .exabytes]
-        let unit = units.last { bytes >= $0.converter.baseUnitValue(fromValue: 1) } ?? .bytes
-        return Measurement(value: bytes, unit: UnitInformationStorage.bytes)
-            .converted(to: unit)
-            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
-                                    numberFormatStyle: .number.precision(.fractionLength(0...2))))
+private struct PoolCompression: View {
+    let stats: CompressionStats?
+
+    @Environment(\.locale) private var locale
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(word("Kompression", "Compression", "Compression", "Compresión"))
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Group {
+                if let stats {
+                    measurements(stats)
+                } else {
+                    Label(word("Keine aktuellen Kompressionsdaten", "No current compression data",
+                               "Aucune donnée de compression récente", "Sin datos recientes de compresión"),
+                          systemImage: "info.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .modifier(DetailsCard())
+        }
     }
+
+    private func measurements(_ stats: CompressionStats) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 16) {
+                    ratio(stats).fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    savings(stats).fixedSize(horizontal: true, vertical: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    ratio(stats)
+                    savings(stats)
+                }
+            }
+            Divider()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    rawSize(beforeTitle, stats.uncompressedBytes)
+                    Image(systemName: "arrow.right")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    rawSize(afterTitle, stats.compressedBytes)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    rawSize(beforeTitle, stats.uncompressedBytes)
+                    rawSize(afterTitle, stats.compressedBytes)
+                }
+            }
+        }
+        .help(word("Referenzierte Daten des ZFS-Wurzeldatasets einschließlich Metadaten. Die Ersparnis bezieht sich auf die Größe vor der Kompression.",
+                   "Referenced data in the root ZFS dataset, including metadata. Savings are relative to the size before compression.",
+                   "Données référencées par le jeu de données ZFS racine, métadonnées comprises. L’économie est calculée par rapport à la taille avant compression.",
+                   "Datos referenciados por el conjunto de datos ZFS raíz, incluidos los metadatos. El ahorro se calcula sobre el tamaño antes de comprimir."))
+    }
+
+    private func ratio(_ stats: CompressionStats) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(word("Kompressionsverhältnis", "Compression ratio", "Taux de compression", "Relación de compresión"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(stats.ratio.formatted(.number.precision(.fractionLength(2)).locale(locale)) + "×")
+                .font(.title2.weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func savings(_ stats: CompressionStats) -> some View {
+        let percent = (stats.savedPercent / 100).formatted(.percent.precision(.fractionLength(0...1)).locale(locale))
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(word("Platz gespart", "Space saved", "Espace économisé", "Espacio ahorrado"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(byteCount(Double(stats.savedBytes), locale: locale))
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Text(percent)
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.teal.opacity(0.14), in: Capsule())
+                    .fixedSize()
+            }
+            .monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var beforeTitle: String {
+        word("Vor der Kompression", "Before compression", "Avant compression", "Antes de comprimir")
+    }
+
+    private var afterTitle: String {
+        word("Nach der Kompression", "After compression", "Après compression", "Después de comprimir")
+    }
+
+    private func rawSize(_ title: String, _ bytes: UInt64) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).foregroundStyle(.secondary)
+            Text(byteCount(Double(bytes), locale: locale))
+                .fontWeight(.medium)
+                .monospacedDigit()
+        }
+        .font(.caption)
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private func byteCount(_ bytes: Double?, locale: Locale = .current) -> String {
+    guard let bytes, bytes >= 0 else { return "–" }
+    let units: [UnitInformationStorage] = [.bytes, .kilobytes, .megabytes, .gigabytes, .terabytes,
+                                           .petabytes, .exabytes]
+    let unit = units.last { bytes >= $0.converter.baseUnitValue(fromValue: 1) } ?? .bytes
+    return Measurement(value: bytes, unit: UnitInformationStorage.bytes)
+        .converted(to: unit)
+        .formatted(.measurement(width: .abbreviated, usage: .asProvided,
+                                numberFormatStyle: .number.precision(.fractionLength(0...2))).locale(locale))
 }
 
 private struct DetailsCard: ViewModifier {

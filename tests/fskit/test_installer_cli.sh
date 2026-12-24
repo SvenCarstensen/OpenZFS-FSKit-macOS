@@ -36,9 +36,10 @@ mkdir -p "$pool_tools" "$cli_tools" "$app/Contents/MacOS" "$bin"
 
 source="$repo/cmd/os/macos/ZFSFSKit/installer/cli/TerraCLI.swift"
 foreground="$repo/cmd/os/macos/ZFSFSKit/installer/Foreground.swift"
+compression="$repo/cmd/os/macos/ZFSFSKit/installer/Compression.swift"
 swiftc=(/usr/bin/xcrun swiftc -swift-version 6 -target arm64-apple-macos27.0 -warnings-as-errors)
-"${swiftc[@]}" "$source" "$foreground" -o "$fixture/production"
-"${swiftc[@]}" -DTESTING "$source" "$foreground" -o "$cli"
+"${swiftc[@]}" "$source" "$foreground" "$compression" -o "$fixture/production"
+"${swiftc[@]}" -DTESTING "$source" "$foreground" "$compression" -o "$cli"
 
 cat > "$fixture/ForegroundProbe.swift" <<'SWIFT'
 import Darwin
@@ -267,6 +268,9 @@ if [[ "$1" == status ]]; then
         fi
         slot=$((slot + 1))
     done
+    if [[ -n "${TERRACLI_TEST_COMPRESSION:-}" ]]; then
+        printf '%s\n' "$TERRACLI_TEST_COMPRESSION"
+    fi
     printf 'dataset available_bytes=1024 used_bytes=513\n'
 fi
 STUB
@@ -328,6 +332,7 @@ match 'zfs-fskit register-config' "$out"
 match 'zfs-fskit mount-instructions' "$out"
 zpool --help > "$out"
 match 'zpool scrub POOL' "$out"
+match 'Kompressionsrate und Ersparnis des referenzierten Wurzel-Datasets' "$out"
 zfs-fskit zpool list > "$out"
 match 'Keine eingehängten oder registrierten' "$out"
 missing "$base"
@@ -392,13 +397,38 @@ match 'bereits registriert' "$err"
 TERRACLI_TEST_EXPECT_PGROUP=yes zpool status testpool > "$out"
 match "testpool guid=$TERRACLI_TEST_GUID RAIDZ1" "$out"
 match 'read=0 write=0 checksum=0' "$out"
+match 'compression ratio=- saved_bytes=- saved_percent=-' "$out"
 TERRACLI_TEST_HEALTH=DEGRADED zpool list > "$out"
-match $'testpool\t'"$TERRACLI_TEST_GUID"$'\tDEGRADED' "$out"
+match $'testpool\t'"$TERRACLI_TEST_GUID"$'\tDEGRADED\t-\t-\t-' "$out"
 zfs list testpool > "$out"
-match $'testpool\t513\t1024\t-' "$out"
+match $'testpool\t513\t1024\t-\t-\t-\t-\t-\t-' "$out"
 
 : > "$TERRACLI_TEST_LOG"
-TERRACLI_TEST_GUID=3 rejected 1 zpool scrub testpool
+compression_row='compression uncompressed_bytes=10000 compressed_bytes=5050'
+TERRACLI_TEST_COMPRESSION="$compression_row" zpool status testpool > "$out"
+match 'dataset available_bytes=1024 used_bytes=513' "$out"
+match 'compression ratio=1.98x saved_bytes=4950 saved_percent=49.50%' "$out"
+TERRACLI_TEST_COMPRESSION="$compression_row" zpool list testpool > "$out"
+match $'NAME\tGUID\tHEALTH\tCOMPRESSRATIO\tSAVED_BYTES\tSAVED_PERCENT' "$out"
+match $'testpool\t'"$TERRACLI_TEST_GUID"$'\tONLINE\t1.98x\t4950\t49.50%' "$out"
+LC_ALL=de_DE.UTF-8 TERRACLI_TEST_COMPRESSION="$compression_row" zfs list testpool > "$out"
+match $'NAME\tUSED_BYTES\tAVAIL_BYTES\tMOUNTPOINT\tCOMPRESSRATIO\tSAVED_BYTES\tSAVED_PERCENT\tUNCOMPRESSED_BYTES\tCOMPRESSED_BYTES' "$out"
+match $'testpool\t513\t1024\t-\t1.98x\t4950\t49.50%\t10000\t5050' "$out"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == $'status\nstatus\nstatus' ]] || fail 'Compression reports must only read status once'
+
+TERRACLI_TEST_COMPRESSION='compression uncompressed_bytes=0 compressed_bytes=0' zfs list testpool > "$out"
+match $'testpool\t513\t1024\t-\t1.00x\t0\t0.00%\t0\t0' "$out"
+for invalid_compression in \
+    'compression uncompressed_bytes=18446744073709551616 compressed_bytes=2' \
+    'compression uncompressed_bytes=1 compressed_bytes=2' \
+    'compression uncompressed_bytes=1 compressed_bytes=0' \
+    "$compression_row"$'\n' "$compression_row"$'\n'"$compression_row"; do
+    TERRACLI_TEST_COMPRESSION="$invalid_compression" zfs list testpool > "$out"
+    match $'testpool\t513\t1024\t-\t-\t-\t-\t-\t-' "$out"
+done
+
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_GUID=3 TERRACLI_TEST_COMPRESSION="$compression_row" rejected 1 zpool scrub testpool
 match 'GUID stimmt nicht' "$err"
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Wrong GUID must prevent scrub'
 : > "$TERRACLI_TEST_LOG"
@@ -425,14 +455,96 @@ export TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/testpool","type":"zfs",
 zpool status testpool > "$out"
 match '/Volumes/FSKit test' "$out"
 match 'Gesundheit wurde nicht geprüft' "$out"
+match 'compression ratio=- saved_bytes=- saved_percent=-' "$out"
 zpool list > "$out"
-match $'testpool\t-\tNICHT GEPRÜFT' "$out"
-match $'otherpool\t-\tNICHT GEPRÜFT' "$out"
+match $'testpool\t-\tNICHT GEPRÜFT (FSKit)\t-\t-\t-' "$out"
+match $'otherpool\t-\tNICHT GEPRÜFT (FSKit)\t-\t-\t-' "$out"
 if grep -Eq 'ONLINE|fakepool|rootpool' "$out"; then fail 'Invalid or fabricated active health'; fi
 zfs list testpool > "$out"
-match $'testpool\t573440\t204800\t/Volumes/FSKit test' "$out"
+match $'testpool\t573440\t204800\t/Volumes/FSKit test\t-\t-\t-\t-\t-' "$out"
 zfs list otherpool > "$out"
-match $'otherpool\t-\t-\t/Volumes/Other' "$out"
+match $'otherpool\t-\t-\t/Volumes/Other\t-\t-\t-\t-\t-' "$out"
+
+menu="$base/.menu"
+activity="$menu/testpool.json"
+mkdir -m 700 "$menu"
+write_activity() {
+    (umask 077; python3 - "${1:-$TERRACLI_TEST_GUID}" "${2:-0}" "${3:-$$}" "${4:-mount}" "${5:-ONLINE}" > "$activity" <<'PY'
+import json
+import sys
+import time
+
+guid, age, pid, operation, state = sys.argv[1:]
+json.dump(dict(guid=guid, operation=operation, pid=int(pid), state=state,
+               timestamp=time.time() - 978307200 - int(age),
+               compression=dict(uncompressedBytes=10000, compressedBytes=5050)), sys.stdout)
+PY
+    )
+}
+missing_live_compression() {
+    zfs list testpool > "$out"
+    match $'testpool\t573440\t204800\t/Volumes/FSKit test\t-\t-\t-\t-\t-' "$out"
+}
+
+write_activity
+zpool status testpool > "$out"
+match 'Gesundheit wurde nicht geprüft' "$out"
+match 'compression ratio=1.98x saved_bytes=4950 saved_percent=49.50%' "$out"
+zpool list testpool > "$out"
+match $'testpool\t-\tNICHT GEPRÜFT (FSKit)\t1.98x\t4950\t49.50%' "$out"
+zfs list testpool > "$out"
+match $'testpool\t573440\t204800\t/Volumes/FSKit test\t1.98x\t4950\t49.50%\t10000\t5050' "$out"
+
+readonly_mounts='[{"source":"zfs://localhost/testpool","type":"zfs","path":"/Volumes/FSKit test","flags":1,"extendedFlags":2,"blockSize":4096,"blocks":200,"freeBlocks":60,"availableBlocks":50}]'
+duplicate_mounts='[{"source":"zfs://localhost/testpool","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2,"blockSize":4096,"blocks":200,"freeBlocks":60,"availableBlocks":50},{"source":"testpool","type":"zfs","path":"/Volumes/FSKit duplicate","flags":0,"extendedFlags":2}]'
+for mounts_without_live_stats in "$readonly_mounts" "$duplicate_mounts"; do
+    TERRACLI_TEST_MOUNTS="$mounts_without_live_stats" zpool status testpool > "$out"
+    match 'compression ratio=- saved_bytes=- saved_percent=-' "$out"
+    TERRACLI_TEST_MOUNTS="$mounts_without_live_stats" zpool list testpool > "$out"
+    match $'testpool\t-\tNICHT GEPRÜFT (FSKit)\t-\t-\t-' "$out"
+    TERRACLI_TEST_MOUNTS="$mounts_without_live_stats" missing_live_compression
+done
+TERRACLI_TEST_MOUNTS="$duplicate_mounts" zfs list testpool > "$out"
+match $'testpool\t-\t-\t/Volumes/FSKit duplicate\t-\t-\t-\t-\t-' "$out"
+
+cp "$activity" "$menu/otherpool.json"
+zfs list otherpool > "$out"
+match $'otherpool\t-\t-\t/Volumes/Other\t-\t-\t-\t-\t-' "$out"
+
+write_activity 3
+missing_live_compression
+write_activity "$TERRACLI_TEST_GUID" 180
+missing_live_compression
+write_activity "$TERRACLI_TEST_GUID" -180
+missing_live_compression
+write_activity "$TERRACLI_TEST_GUID" 0 1
+missing_live_compression
+write_activity "$TERRACLI_TEST_GUID" 0 "$$" scrub
+missing_live_compression
+write_activity "$TERRACLI_TEST_GUID" 0 "$$" mount finished
+missing_live_compression
+
+write_activity
+chmod 644 "$config"
+missing_live_compression
+chmod 600 "$config"
+chmod 644 "$activity"
+missing_live_compression
+chmod 600 "$activity"
+ln "$activity" "$fixture/activity-link.json"
+missing_live_compression
+rm "$fixture/activity-link.json"
+mv "$activity" "$fixture/activity.json"
+ln -s "$fixture/activity.json" "$activity"
+missing_live_compression
+rm "$activity"
+mv "$fixture/activity.json" "$activity"
+mv "$menu" "$fixture/real-menu"
+ln -s "$fixture/real-menu" "$menu"
+missing_live_compression
+rm "$menu"
+mv "$fixture/real-menu" "$menu"
+
 rejected 1 zpool scrub testpool
 match 'ist über FSKit eingehängt' "$err"
 rejected 1 zfs snapshot testpool@blocked
@@ -761,7 +873,8 @@ match 'bestätigte Pool-GUID stimmt nicht' "$err"
 TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/createpool","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2}]' \
     rejected 1 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
 [[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Unsafe destroy must not reach broker'
-TERRACLI_TEST_MODE=damaged-leaf rejected 1 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
+TERRACLI_TEST_MODE=damaged-leaf TERRACLI_TEST_COMPRESSION="$compression_row" \
+    rejected 1 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
 match 'ONLINE ohne Gerätefehler' "$err"
 [[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Destroy must reject one unhealthy leaf'
 TERRACLI_TEST_MODE=failed-destroy rejected 8 zpool destroy createpool --confirm-destroy-pool "$TERRACLI_TEST_GUID"
