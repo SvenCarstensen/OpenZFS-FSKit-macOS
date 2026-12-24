@@ -2,6 +2,7 @@
 /* Deterministic rolling file set for a single private soak pool. */
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,9 @@
 #define SLOTS 64
 #define MAX_SIZE (128 * 1024 + 1)
 
-static unsigned char expected[MAX_SIZE], actual[MAX_SIZE + 1];
+#define READERS 3
+
+static _Thread_local unsigned char expected[MAX_SIZE], actual[MAX_SIZE + 1];
 static zfs_fskit_remote_t *client;
 static uint64_t root;
 
@@ -41,6 +44,60 @@ generate(unsigned g)
 	return (size);
 }
 
+/* One writer and three readers share the same remote session. Resolve
+ * distinct objects first so the service can overlap the data requests.
+ * The next generation only starts after all readers have joined. */
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
+static unsigned arrived;
+
+static void
+align_requests(void)
+{
+	CHECK(pthread_mutex_lock(&gate));
+	if (++arrived == READERS + 1)
+		CHECK(pthread_cond_broadcast(&ready));
+	while (arrived < READERS + 1)
+		CHECK(pthread_cond_wait(&ready, &gate));
+	CHECK(pthread_mutex_unlock(&gate));
+}
+
+static size_t
+verify_file(unsigned g, CC_SHA256_CTX *hash)
+{
+	uint64_t object;
+	char name[32];
+	name_for(g % SLOTS, name);
+	CHECK(zfs_fskit_remote_lookup(client, root, name, &object));
+	zfs_item_attrs_t attr;
+	CHECK(zfs_fskit_remote_getattr(client, object, &attr));
+	size_t length = generate(g), n;
+	REQUIRE(S_ISREG(attr.mode) && attr.size == length && attr.nlink == 1);
+	if (!hash)
+		align_requests();
+	CHECK(zfs_fskit_remote_read(client, object, 0, length + 1, actual, &n));
+	REQUIRE(n == length && memcmp(actual, expected, n) == 0);
+	if (hash)
+		REQUIRE(CC_SHA256_Update(hash, actual, (CC_LONG)n));
+	n = 4097;
+	CHECK(zfs_fskit_remote_getxattr(client, object, "com.apple.FinderInfo",
+	    actual, &n));
+	REQUIRE(n == 32 && memcmp(actual, expected, n) == 0);
+	n = 4097;
+	CHECK(zfs_fskit_remote_getxattr(client, object, ZFS_FSKIT_RESOURCE_FORK,
+	    actual, &n));
+	REQUIRE(n == 4097 && memcmp(actual, expected, n) == 0);
+	CHECK(zfs_fskit_remote_reclaim(client, object));
+	return (length);
+}
+
+static void *
+reader(void *arg)
+{
+	(void) verify_file(*(unsigned *)arg, NULL);
+	return (NULL);
+}
+
 static void
 publish(unsigned g)
 {
@@ -52,6 +109,17 @@ publish(unsigned g)
 		CHECK(zfs_fskit_remote_lookup(client, root, name, &old));
 	CHECK(zfs_fskit_remote_create(client, root, "pending",
 	    S_IFREG | 0600, getuid(), getgid(), &object));
+	pthread_t threads[READERS];
+	unsigned previous[READERS];
+	if (g >= SLOTS) {
+		arrived = 0;
+		for (unsigned i = 0; i < READERS; i++) {
+			previous[i] = g - 1 - i * (SLOTS / READERS);
+			CHECK(pthread_create(&threads[i], NULL, reader,
+			    &previous[i]));
+		}
+		align_requests();
+	}
 	CHECK(zfs_fskit_remote_write(client, object, 0, length, expected, &written));
 	REQUIRE(written == length);
 	CHECK(zfs_fskit_remote_setxattr(client, object, "com.apple.FinderInfo",
@@ -62,6 +130,9 @@ publish(unsigned g)
 	    name, old, old != 0));
 	if (old)
 		CHECK(zfs_fskit_remote_reclaim(client, old));
+	if (g >= SLOTS)
+		for (unsigned i = 0; i < READERS; i++)
+			CHECK(pthread_join(threads[i], NULL));
 	CHECK(zfs_fskit_remote_reclaim(client, object));
 }
 
@@ -92,29 +163,8 @@ verify(unsigned end)
 		cookie = e.next_cookie;
 	}
 	REQUIRE(count == SLOTS);
-	for (unsigned g = end - SLOTS; g < end; g++) {
-		uint64_t object;
-		char name[32];
-		name_for(g % SLOTS, name);
-		CHECK(zfs_fskit_remote_lookup(client, root, name, &object));
-		zfs_item_attrs_t attr;
-		CHECK(zfs_fskit_remote_getattr(client, object, &attr));
-		size_t length = generate(g), n;
-		REQUIRE(S_ISREG(attr.mode) && attr.size == length && attr.nlink == 1);
-		CHECK(zfs_fskit_remote_read(client, object, 0, length + 1, actual, &n));
-		REQUIRE(n == length && memcmp(actual, expected, n) == 0);
-		REQUIRE(CC_SHA256_Update(&hash, actual, (CC_LONG)n));
-		total += n;
-		n = 4097;
-		CHECK(zfs_fskit_remote_getxattr(client, object, "com.apple.FinderInfo",
-		    actual, &n));
-		REQUIRE(n == 32 && memcmp(actual, expected, n) == 0);
-		n = 4097;
-		CHECK(zfs_fskit_remote_getxattr(client, object, ZFS_FSKIT_RESOURCE_FORK,
-		    actual, &n));
-		REQUIRE(n == 4097 && memcmp(actual, expected, n) == 0);
-		CHECK(zfs_fskit_remote_reclaim(client, object));
-	}
+	for (unsigned g = end - SLOTS; g < end; g++)
+		total += verify_file(g, &hash);
 	unsigned char digest[CC_SHA256_DIGEST_LENGTH];
 	REQUIRE(CC_SHA256_Final(digest, &hash));
 	printf("%u %u %zu ", end, SLOTS, total);
@@ -157,5 +207,7 @@ main(int argc, char **argv)
 			usleep(pause_ms * 1000);
 	}
 	zfs_fskit_remote_close(client);
+	printf("parallel_reads %u\n",
+	    (end - (start ? start : SLOTS)) * READERS);
 	return (0);
 }

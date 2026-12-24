@@ -55,6 +55,7 @@ def run(build, work, hours, seed):
                     "-fobjc-arc", "-I", kit, src / "soak_io.c", kit / "fskit_client.c",
                     kit / "fskit_rpc.m", "-framework", "Foundation", "-o", work / "io"],
                    env=env, check=True, timeout=90)
+    artifacts["io"] = hashlib.sha256((work / "io").read_bytes()).hexdigest()
     images = [work / f"drive-{i}.img" for i in range(4)]
     identity = work.stat().st_dev, work.stat().st_ino
     start = time.monotonic()
@@ -86,9 +87,15 @@ def run(build, work, hours, seed):
             result = run_command([work / "io", pool, str(first), str(end), str(ms)], env,
                                  timeout=120 + (end-first) * ms / 1000)
         lines = result.decode("ascii").splitlines()
-        require(lines and re.fullmatch(fr"{end} 64 \d+ [a-f0-9]{{64}}", lines[-1]),
-                "Missing full manifest")
-        return lines[-1], len(lines)
+        reads = 3 * (end - max(first, 64))
+        require(lines and lines.pop() == f"parallel_reads {reads}",
+                "Missing parallel read results")
+        checkpoints = ([first] if first else []) + [
+            n for n in range(max(first + 1, 64), end + 1) if n % 8 == 0 or n == end]
+        require(len(lines) == len(checkpoints) and all(
+            re.fullmatch(fr"{n} 64 \d+ [a-f0-9]{{64}}", line)
+            for n, line in zip(checkpoints, lines)), "Missing full manifest")
+        return lines[-1], len(lines), reads
 
     event("start", hours=hours, seed=seed, binaries=artifacts)
     run_command(cmd("create-sized", "96"), env, timeout=90)
@@ -100,16 +107,16 @@ def run(build, work, hours, seed):
         # First cycle is unpaced. Later cycles replace one file every five
         # seconds and check every byte and both attributes every eight files.
         end = generations + (128 if not cycle else 112)
-        before, passes = io(generations, end, 5000 if cycle else 0)
+        before, passes, reads = io(generations, end, 5000 if cycle else 0)
         verify_workspace()
         run_command(cmd("scrub"), env, timeout=180)
         status = run_command(cmd("status"), env)
         require(initial == status.splitlines()[0], "Pool identity changed")
         check_status(status, pool, images)
-        after, _ = io(end, end, 0)
+        after, _, _ = io(end, end, 0)
         require(before == after, "Manifest changed across scrub and read-only reimport")
         generations = end
-        event("verified", cycle=cycle, full_checks=passes+1, manifest=after)
+        event("verified", cycle=cycle, full_checks=passes+1, parallel_reads=reads, manifest=after)
         verify_workspace()
         # A separate, freshly allocated pool exercises CLI transfer boundaries.
         data = subprocess.run([sys.executable, "-B", "soak_batch.py", "--seed", str(seed+cycle)],
