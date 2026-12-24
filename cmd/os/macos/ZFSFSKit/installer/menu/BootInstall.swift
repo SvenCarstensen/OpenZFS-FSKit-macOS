@@ -33,7 +33,7 @@ extension BootPlan {
             job["Label"] = Self.label + suffix
             job["ProgramArguments"] = args
             job["Umask"] = 0o077
-            job["ExitTimeOut"] = 90
+            job["ExitTimeOut"] = 60
             return try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)
         }
 

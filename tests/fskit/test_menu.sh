@@ -31,6 +31,50 @@ xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     tests/fskit/test_menu.swift -o "$fixture/test-menu"
 "$fixture/test-menu"
 
+# Foundation spells a home under /private/tmp as /tmp. Use a private path
+# without that symlink so the production O_NOFOLLOW_ANY lock accepts it.
+python3 -B - "$fixture/test-menu" <<'PY'
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+
+executable = Path(sys.argv[1]).absolute()
+build = Path.cwd() / ".local-build"
+build.mkdir(mode=0o700, exist_ok=True)
+metadata = build.lstat()
+if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
+    raise SystemExit("The import reservation test needs a build directory owned by the current user")
+with tempfile.TemporaryDirectory(prefix="openzfs-menu-reservation.", dir=build) as fixture:
+    home = Path(fixture)
+    library = home / "Library"
+    library.mkdir(mode=0o700)
+    (library / "Application Support").mkdir(mode=0o700)
+    options = dict(cwd=home, env={"HOME": str(home), "CFFIXED_USER_HOME": str(home)})
+
+    def command(mode):
+        return [executable, "--test-import-reservation", mode]
+
+    with subprocess.Popen(command("hold"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options) as winner:
+        try:
+            if not select.select([winner.stdout], [], [], 15)[0] or \
+                    os.read(winner.stdout.fileno(), 4096) != b"import reserved\n":
+                raise SystemExit("The first worker did not report its import reservation")
+            subprocess.run(command("contend"), check=True, timeout=15, **options)
+            winner.kill()
+            if winner.wait(timeout=15) != -signal.SIGKILL:
+                raise SystemExit("The first worker did not terminate abruptly")
+            subprocess.run(command("retry"), check=True, timeout=15, **options)
+        finally:
+            if winner.poll() is None:
+                winner.kill()
+print("FSKit menu concurrent import reservation test passed.")
+PY
+
 # Exercise the compiled LaunchAgent entry point in a private synthetic home.
 # Reject at the first signature call, before opening a pool or starting a job.
 menu_bundle="$fixture/home/Applications/ZFSFSKit.app/Contents/Helpers/OpenZFSMenu.app"

@@ -512,6 +512,53 @@ private func testInventory() throws {
     try require(longName.first?.mediaName?.count == 80, "limit the displayed media name")
 }
 
+private func testStartupInventory(_ record: PoolRecord) throws {
+    let zfs = "6A898CC3-1DD2-11B2-99A6-080020736631"
+    func slice(_ index: Int, on parent: String, number: Int = 2, bytes: Int64? = nil) -> Inventory.StartupMedia {
+        Inventory.StartupMedia(device: "\(parent)s\(number)", uuid: record.members[index].lowercased(),
+                               size: bytes ?? record.sizes[index], whole: false, content: zfs, contentHint: zfs,
+                               parent: parent)
+    }
+    let present = record.members.indices.map { slice($0, on: "disk\(10 + $0)") }
+    let expected = Dictionary(uniqueKeysWithValues: record.members.enumerated().map { ($0.element, "disk\(10 + $0.offset)s2") })
+    let ready = Inventory.readStartup(record, media: present).members(of: record)
+    try require(ready.devices == expected && ready.missing.isEmpty && ready.suspect.isEmpty,
+                "startup matches registered UUIDs independent of case and preserves their exact device assignments")
+
+    let changing = [present[0], slice(1, on: "disk11", bytes: record.sizes[1] + 4096),
+                    present[2], slice(2, on: "disk14")]
+    let waiting = Inventory.readStartup(record, media: changing).members(of: record)
+    try require(waiting.devices == [record.members[0]: "disk10s2"] && waiting.missing == [record.members[3]] &&
+                waiting.suspect == [record.members[1], record.members[2]],
+                "startup distinguishes an absent device from a changed size and a duplicate UUID")
+
+    let other = Inventory.StartupMedia(device: "disk10s2", uuid: "A0000000-0000-4000-8000-000000000005")
+    let nameConflict = Inventory.readStartup(record, media: present + [other]).members(of: record)
+    try require(nameConflict.devices.count == 3 && nameConflict.devices[record.members[0]] == nil &&
+                nameConflict.missing.isEmpty && nameConflict.suspect == [record.members[0]],
+                "an unrelated UUID using the same BSD device name blocks the verified assignment")
+
+    let twoSlices = [present[0], slice(1, on: "disk10", number: 3), present[2], present[3]]
+    let parentConflict = Inventory.readStartup(record, media: twoSlices).members(of: record)
+    try require(parentConflict.devices.count == 2 && parentConflict.missing.isEmpty &&
+                parentConflict.suspect == [record.members[0], record.members[1]],
+                "two registered members sharing a whole disk cannot supply independent assignments")
+
+    var incompatible = present
+    incompatible[0].invalidParent = true
+    incompatible[1].content = "Apple_APFS"
+    incompatible[2].contentHint = "Apple_APFS"
+    incompatible[3].whole = true
+    let rejected = Inventory.readStartup(record, media: incompatible).members(of: record)
+    try require(rejected.devices.isEmpty && rejected.missing.isEmpty && rejected.suspect == Set(record.members),
+                "reject whole media, a known non-GPT parent and incompatible partition content or hint")
+
+    let enumerating = Inventory.StartupMedia(device: nil, uuid: record.members[3])
+    let incomplete = Inventory.readStartup(record, media: Array(present.dropLast()) + [enumerating]).members(of: record)
+    try require(incomplete.devices.count == 3 && incomplete.missing == [record.members[3]] && incomplete.suspect.isEmpty,
+                "continue waiting for a recognized member whose device name has not appeared yet")
+}
+
 private func testVolumeUsage() throws {
     func usage(blockSize: UInt32 = 4096, blocks: UInt64, free: UInt64, available: UInt64) -> VolumeUsage? {
         var stats = statfs()
@@ -795,7 +842,7 @@ private func testBootJobs(_ record: PoolRecord) throws {
         expected["Label"] = label + suffix
         expected["ProgramArguments"] = arguments
         expected["Umask"] = 0o077
-        expected["ExitTimeOut"] = 90
+        expected["ExitTimeOut"] = 60
         try require((object as? NSDictionary)?.isEqual(to: expected) == true,
                     "job \(label + suffix) must have only its assigned privileges, arguments and launch conditions")
     }
@@ -848,7 +895,7 @@ private func testBootBackgroundJob(_ record: PoolRecord) throws {
         "LimitLoadToSessionType": "Background",
         "RunAtLoad": true,
         "Umask": 0o077,
-        "ExitTimeOut": 90,
+        "ExitTimeOut": 60,
     ]
     try require((object as? NSDictionary)?.isEqual(to: expected) == true,
                 "run the one-shot Background worker at load with the expected permissions and timeout")
@@ -925,36 +972,49 @@ private func testBootEligibility(_ record: PoolRecord) throws {
 
     try require(BootPlan.eligible(row(), record: record, pending: nil),
                 "a registered unmounted pool with four distinct assignments can start")
+    try require(BootPlan.mountCheck(row(), record: record, pending: nil) == .ready,
+                "start as soon as the approved pool has all four distinct devices")
+    try require(BootPlan.mountCheck(nil, record: record, pending: nil) == .retry,
+                "give an unavailable catalog row another chance before the startup deadline")
     try require(BootPlan.eligible(row(activity: activity("running", pid: 1)), record: record, pending: nil),
                 "a stale running note does not hold the startup gate")
     try require(BootPlan.eligible(row(activity: activity("failed", pid: getpid())), record: record, pending: nil),
                 "a prior failure note permits a new boot to evaluate the pool")
     try require(!BootPlan.eligible(row(), record: record, pending: pending),
                 "an unfinished replacement blocks startup")
+    try require(BootPlan.mountCheck(row(), record: record, pending: pending) == .blocked,
+                "an unfinished replacement should stop startup immediately")
+    try require(BootPlan.mountCheck(nil, record: record, pending: pending) == .blocked,
+                "an unfinished replacement blocks startup even without a catalog row")
+    try require(BootPlan.mountCheck(row(mount: mounted, mismatch: true), record: record, pending: pending) == .mounted,
+                "leave an existing mount alone even when replacement or inventory checks would block a new one")
 
     var duplicatedDevice = devices
     duplicatedDevice[members[1]] = devices[members[0]]
     var wrongMember = devices
     let replacedDevice = wrongMember.removeValue(forKey: members[3])
     wrongMember[replacement.members[3]] = replacedDevice
-    let ineligible: [(String, Row)] = [
-        ("mounted pool", row(mount: mounted)),
-        ("replacement mounted at the same path", row(mount: Mounted(pool: pool, path: mounted.path, id: [42, 65], readOnly: false))),
-        ("different GUID", row(registered: different)),
-        ("changed member with the same GUID", row(registered: replacement)),
+    let ineligible: [(description: String, row: Row, outcome: BootPlan.MountCheck)] = [
+        ("mounted pool", row(mount: mounted), .mounted),
+        ("replacement mounted at the same path",
+         row(mount: Mounted(pool: pool, path: mounted.path, id: [42, 65], readOnly: false)), .mounted),
+        ("different GUID", row(registered: different), .blocked),
+        ("changed member with the same GUID", row(registered: replacement), .blocked),
         ("unregistered pool", Row(pool: pool, record: nil, mount: nil, missing: [], mismatch: false,
-                                  activity: nil, unregistered: true, devices: devices)),
-        ("missing member", row(missing: [members[0]])),
-        ("suspect member", row(suspect: [members[0]])),
-        ("inventory mismatch", row(mismatch: true)),
-        ("active operation", row(activity: activity("running", pid: getpid()))),
-        ("missing assignment", row(assignments: devices.filter { $0.key != members[0] })),
-        ("same device assigned twice", row(assignments: duplicatedDevice)),
-        ("four distinct devices with a different member UUID", row(assignments: wrongMember)),
+                                  activity: nil, unregistered: true, devices: devices), .blocked),
+        ("inventory mismatch", row(mismatch: true), .blocked),
+        ("missing member", row(missing: [members[0]]), .retry),
+        ("suspect member", row(suspect: [members[0]]), .retry),
+        ("active operation", row(activity: activity("running", pid: getpid())), .retry),
+        ("missing assignment", row(assignments: devices.filter { $0.key != members[0] }), .retry),
+        ("same device assigned twice", row(assignments: duplicatedDevice), .retry),
+        ("four distinct devices with a different member UUID", row(assignments: wrongMember), .retry),
     ]
-    for (description, candidate) in ineligible {
+    for (description, candidate, outcome) in ineligible {
         try require(!BootPlan.eligible(candidate, record: record, pending: nil),
                     "boot must reject \(description)")
+        try require(BootPlan.mountCheck(candidate, record: record, pending: nil) == outcome,
+                    "boot should choose \(outcome) for \(description)")
     }
 
     for arguments in [[], ["early"], ["early", pool, "extra"], ["other", pool], ["login", "bad/pool"],
@@ -967,6 +1027,32 @@ private func testBootEligibility(_ record: PoolRecord) throws {
                         "invalid arguments must be rejected before attempting startup")
         }
     }
+}
+
+private func testBootRetry() throws {
+    var retry = BootPlan.Retry()
+    for expected in [0.1, 0.2, 0.4, 0.8, 1, 1] {
+        let delay = retry.delay(remaining: 10)
+        try require(abs(delay - expected) < 0.000001,
+                    "startup retry should back off from a quick first retry to at most one second")
+    }
+    let remaining: TimeInterval = 0.04
+    try require(retry.delay(remaining: remaining) == remaining,
+                "the last retry delay should fit inside the remaining startup time")
+    try require(retry.delay(remaining: 0) == 0 && retry.delay(remaining: -0.5) == 0,
+                "an expired startup deadline should have no retry delay")
+}
+
+private func testBootServicePolling() throws {
+    for (attempt, expected) in [0.02, 0.04, 0.08, 0.16, 0.25, 0.25].enumerated() {
+        let delay = Session.startupPollDelay(attempt: attempt)
+        try require(abs(delay - expected) < 0.000001,
+                    "pool service polling should react quickly and back off to at most 250 ms")
+    }
+    try require(Session.startupPollDelay(attempt: Int.max) == 0.25,
+                "pool service polling should stay capped for any later attempt")
+    try require(Session.startupPollDelay(attempt: Int.min) == Session.startupPollDelay(attempt: 0),
+                "pool service polling should handle negative indices as a first attempt")
 }
 
 private func testBootModuleReadiness() throws {
@@ -1022,32 +1108,48 @@ private func testBootMarkerFile() throws {
     defer { try? fm.removeItem(at: folder) }
 
     let marker = folder.appendingPathComponent(pool + ".connected")
-    let session = guid + "/10000000-0000-4000-8000-000000000001"
-    try require((try? Catalog.read(marker, as: String.self)) == nil, "missing boot marker is unavailable")
+    let boot = "1A000000-0000-4000-8000-000000000001"
+    let session = guid + "/" + boot
+    func reserved(_ path: URL) throws -> Bool {
+        try BootPlan.importReserved(at: path, session: session)
+    }
+
+    try require(try !reserved(marker), "a missing boot marker leaves startup available")
+    for previous in ["\(guid)/1A000000-0000-4000-8000-000000000002", "42/\(boot)"] {
+        try JSONEncoder().encode(previous).write(to: marker)
+        try require(chmod(marker.path, 0o600) == 0, "could not set private fixture permissions")
+        try require(try !reserved(marker), "a reservation for another boot or pool leaves startup available")
+    }
     try JSONEncoder().encode(session).write(to: marker)
-    try require(chmod(marker.path, 0o600) == 0, "could not set private fixture permissions")
     try require(try Catalog.read(marker, as: String.self) == session, "read the session from a private boot marker")
+    try require(try reserved(marker), "a reservation in this boot blocks another import even after manual eject")
 
     try require(chmod(marker.path, 0o644) == 0, "could not set public fixture permissions")
-    try require((try? Catalog.read(marker, as: String.self)) == nil, "reject a public boot marker")
+    try require((try? reserved(marker)) == nil, "a public boot marker must fail closed")
     try require(chmod(marker.path, 0o600) == 0, "could not restore private fixture permissions")
     let alias = folder.appendingPathComponent("alias")
     try fm.createSymbolicLink(at: alias, withDestinationURL: marker)
-    try require((try? Catalog.read(alias, as: String.self)) == nil, "reject a symlink as the boot marker")
+    try require((try? reserved(alias)) == nil, "reject a symlink as the boot marker")
+    try fm.removeItem(at: alias)
+    try fm.createSymbolicLink(at: alias, withDestinationURL: folder.appendingPathComponent("absent"))
+    try require((try? reserved(alias)) == nil, "reject a dangling symlink as the boot marker")
     try fm.removeItem(at: alias)
     try fm.createSymbolicLink(at: alias, withDestinationURL: folder)
     let linkedMarker = alias.appendingPathComponent(marker.lastPathComponent)
-    try require((try? Catalog.read(linkedMarker, as: String.self)) == nil, "reject a symlink in the boot marker path")
+    try require((try? reserved(linkedMarker)) == nil, "reject a symlink in the boot marker path")
     try fm.removeItem(at: alias)
     try fm.linkItem(at: marker, to: alias)
-    try require((try? Catalog.read(marker, as: String.self)) == nil, "reject a boot marker with a second hard link")
+    try require((try? reserved(marker)) == nil, "reject a boot marker with a second hard link")
     try fm.removeItem(at: alias)
 
     for content in [Data(), Data("{".utf8), Data(repeating: 32, count: 16385)] {
         try content.write(to: marker)
         try require(chmod(marker.path, 0o600) == 0, "could not set private fixture permissions")
-        try require((try? Catalog.read(marker, as: String.self)) == nil,
-                    "reject an empty, malformed or oversized boot marker")
+        try require((try? reserved(marker)) == nil, "reject an empty, malformed or oversized boot marker")
+    }
+    for malformed in ["01/\(boot)", "0/\(boot)", "\(guid)0/\(boot)", "\(guid)/\(boot.lowercased())", "\(guid)/\(boot)/extra"] {
+        try JSONEncoder().encode(malformed).write(to: marker)
+        try require((try? reserved(marker)) == nil, "reject a malformed or noncanonical reservation")
     }
 }
 
@@ -1148,12 +1250,64 @@ private func foregroundChild() throws {
     FileHandle.standardOutput.write(Data("foreground input verified\n".utf8))
 }
 
+private func testBootImportReservation(_ mode: String) throws {
+    let home = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    let library = home.appendingPathComponent("Library", isDirectory: true)
+    let support = library.appendingPathComponent("Application Support", isDirectory: true)
+    let environment = ProcessInfo.processInfo.environment
+    try require(getuid() > 0 && geteuid() == getuid() &&
+                home.deletingLastPathComponent().lastPathComponent == ".local-build" &&
+                home.lastPathComponent.hasPrefix("openzfs-menu-reservation.") &&
+                environment["HOME"] == home.path &&
+                environment["CFFIXED_USER_HOME"] == home.path &&
+                Catalog.base.path == support.appendingPathComponent("OpenZFS-FSKit").path,
+                "import reservation test requires its synthetic home")
+    for folder in [home, library, support] {
+        var metadata = stat()
+        try require(lstat(folder.path, &metadata) == 0 && metadata.st_uid == getuid() &&
+                    metadata.st_mode & S_IFMT == S_IFDIR && metadata.st_mode & 0o077 == 0,
+                    "import reservation fixture directories must be private and owned by the test user")
+    }
+
+    try Catalog.prepare()
+    let plan = BootPlan(PoolRecord(pool: pool, members: members, sizes: Array(repeating: size, count: 4), guid: guid))
+    let fd = try plan.openPoolLock()
+    defer { close(fd) }
+    let acquired = try BootPlan.lockIfAvailable(fd)
+    if mode == "contend" {
+        try require(!acquired, "the winner should exclude a concurrent worker")
+        return
+    }
+    try require(acquired, "acquire the synthetic pool lock")
+    switch mode {
+    case "hold":
+        try plan.reserveImport()
+        FileHandle.standardOutput.write(Data("import reserved\n".utf8))
+        _ = readLine()
+    case "retry":
+        let marker = Catalog.activityDir.appendingPathComponent(pool + ".connected")
+        let stored = try Catalog.read(marker, as: String.self)
+        try require(try BootPlan.importReserved(at: marker, session: stored),
+                    "the killed worker should leave a valid reservation")
+        do {
+            try plan.reserveImport()
+            throw TestFailure(message: "a second worker reserved the same import after the winner was killed")
+        } catch let error as PoolFailure {
+            try require(error.reason == "OpenZFS – session", "the existing reservation must block a second import")
+        }
+    default:
+        throw TestFailure(message: "unknown import reservation test mode")
+    }
+}
+
 @main
 struct MenuTests {
     @MainActor
     static func main() async throws {
         switch Array(CommandLine.arguments.dropFirst()) {
         case ["--test-foreground"]: return try testForeground()
+        case let arguments where arguments.count == 2 && arguments[0] == "--test-import-reservation":
+            return try testBootImportReservation(arguments[1])
         case ["--test-service-qos"]:
             try require(qos_class_self().rawValue >= QOS_CLASS_USER_INITIATED.rawValue,
                         "the launched child must not fall back to utility QoS")
@@ -1176,6 +1330,7 @@ struct MenuTests {
         try testCreationSelection()
         try await testCreationScan()
         try testInventory()
+        try testStartupInventory(record)
         try testVolumeUsage()
         try testRows(record)
         try testCompression(record)
@@ -1184,6 +1339,8 @@ struct MenuTests {
         try testBootJobs(record)
         try testBootBackgroundJob(record)
         try testBootEligibility(record)
+        try testBootRetry()
+        try testBootServicePolling()
         try testBootModuleReadiness()
         try testBootMarkerFile()
         try testRequests()

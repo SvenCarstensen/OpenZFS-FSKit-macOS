@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2441) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2442) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -28,19 +28,35 @@ startup. You can also enable the feature later from the pool menu. An administra
 authorizes a system helper for the selected user, pool name, GUID and partition
 UUIDs. The pool service runs under the user account. A system launch daemon
 starts a worker in that account’s Background session, which can run before
-the graphical login. The worker checks that FSKit can see the enabled extension
-from the installed app and that all approved drives are available before import.
-If the early mount is unavailable, the login agent tries at sign-in. A shared
-lock prevents simultaneous imports. The automatic session needs no Terminal.
+the graphical login. The worker checks FSKit and looks for the registered
+partitions in parallel. It normally reads IOKit directly, so other disks and
+volumes need not finish appearing in Disk Utility first. The protected helper
+checks all selected devices independently. An import with read-only descriptors
+still verifies the pool identity, layout and health before writable service.
 
-With FileVault enabled, unlock the startup disk first. The first password
-prompt can also sign you in, so the volume may appear during sign-in. To check
-the sequence after a restart, run
+If the early worker is waiting for FSKit or missing drives at sign-in, the
+login agent can take over. Both workers share the same pool lock. Once a
+worker reserves the writable import, the other worker cannot automatically
+retry it in the same boot. After an interrupted import, check the pool and
+use **Mount…** to retry explicitly when it is safe. A deliberate eject lasts
+until the next restart or an explicit mount. No Terminal window is required
+for the automatic session.
+
+With FileVault enabled, unlock the startup disk first. By default macOS can
+sign you in with that same password. A login can finish before external
+storage or the FSKit extension is ready. This installer leaves FileVault and
+login settings unchanged and never blocks sign-in. If the Mac already has
+separate unlock and login prompts, stay at the second prompt to give the
+worker time to mount. See [Apple's FileVault login guidance](https://support.apple.com/102001).
+
+To check the order after a restart, run
 `log show --last boot --predicate 'subsystem == "org.openzfsonosx.fskit.boot"'`
-in Terminal. Check the mount confirmation and the session that produced it.
+in Terminal. Match `early=true` to `FSKit volume present in mount table` and
+the GUI domain check from the same process. Compare the times with the first
+console login. Starting a background worker by itself does not establish a
+pre-login mount.
 
-A deliberate eject lasts until the next restart or an explicit mount. Keep
-Terminal open when a manual session or maintenance operation uses it.
+Keep Terminal open when a manual session or maintenance operation uses it.
 
 **Details and drives…** shows live status and capacity. A red dot signals that a
 check is needed. The menu also supports scrub, root dataset snapshots, renaming,

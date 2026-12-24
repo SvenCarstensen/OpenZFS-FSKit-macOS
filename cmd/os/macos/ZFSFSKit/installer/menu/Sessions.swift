@@ -183,8 +183,15 @@ struct Catalog: Sendable {
 
     static func statusFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".json") }
 
-    static func scan(choose: Bool = false, retryFor: String? = nil) throws -> Self {
-        let drives = try Inventory.scan(choose: choose), mounts = try Mounted.all()
+    static func scan(choose: Bool = false, retryFor: String? = nil, startupFor: PoolRecord? = nil) throws -> Self {
+        let drives: Inventory
+        if let startupFor {
+            guard !choose, retryFor == nil else { throw PoolFailure("OpenZFS – startup inventory") }
+            drives = try Inventory.startup(startupFor)
+        } else {
+            drives = try Inventory.scan(choose: choose)
+        }
+        let mounts = try Mounted.all()
         let fm = FileManager.default
         var pools = Set(mounts.map(\.pool))
         if fm.fileExists(atPath: base.path) {
@@ -275,6 +282,12 @@ struct Session {
         } catch { return nil }
     }
 
+    // The local service can become ready in a few milliseconds. Back off
+    // quickly on a slow import without repeatedly reading the log in a loop.
+    static func startupPollDelay(attempt: Int) -> TimeInterval {
+        attempt >= 4 ? 0.25 : Double(20 << max(0, attempt)) / 1000
+    }
+
     static func poolService() -> Process {
         let service = Process()
         // The extension waits synchronously for this child, even on a
@@ -292,6 +305,7 @@ struct Session {
             bootLog?.notice("Boot session checking pool status early=\(background.early, privacy: .public)")
             guard background.record == record, background.installed else { throw PoolFailure("OpenZFS – configuration") }
             report = try capture(BootPlan.broker, background.command("status"))
+            bootLog?.notice("Read-only pool status returned")
         } else {
             let authorization = try runForeground(sudo.path, ["-v"], capture: false)
             guard authorization.status == 0 else { throw PoolFailure("sudo") }
@@ -327,6 +341,13 @@ struct Session {
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
         service.standardError = output
+        if let background {
+            // Still under the shared pool lock. Never let a racing login
+            // worker attempt a second writable import after an uncertain exit.
+            guard background.installed else { throw PoolFailure("OpenZFS – approval changed") }
+            try checkAbsent()
+            try background.reserveImport()
+        }
         bootLog?.notice("Launching pool service")
         do {
             try service.run()
@@ -342,25 +363,29 @@ struct Session {
         var problem: Error?
         do {
             let deadline = ProcessInfo.processInfo.systemUptime + 120
+            var attempt = 0
             while !recent().split(separator:"\n").contains("Serving zfs://localhost/\(pool)") {
                 let running = service.isRunning
                 guard running, ProcessInfo.processInfo.systemUptime < deadline else {
                     if running { bootLog?.error("Timed out waiting for pool service to report Serving") }
                     throw PoolFailure("OpenZFS: " + recent())
                 }
-                Thread.sleep(forTimeInterval: 0.25)
+                Thread.sleep(forTimeInterval: Self.startupPollDelay(attempt: attempt))
+                attempt += 1
             }
             serving = true
             bootLog?.notice("Pool service reported Serving")
             var context = recent()
-            if !context.contains("FSKIT_HEALTH \(pool) \(record.guid) ONLINE") {
-                for _ in 0..<50 {
-                    Thread.sleep(forTimeInterval: 0.2)
-                    context = recent()
-                    if Activity.parseHealth(context, record: record) == "ONLINE" { break }
-                }
+            let healthDeadline = ProcessInfo.processInfo.systemUptime + 10
+            attempt = 0
+            while Activity.parseHealth(context, record: record) != "ONLINE", service.isRunning {
+                let remaining = healthDeadline - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { break }
+                Thread.sleep(forTimeInterval: min(Self.startupPollDelay(attempt: attempt), remaining))
+                attempt += 1
+                context = recent()
             }
-            guard Activity.parseHealth(context, record: record) == "ONLINE" else {
+            guard service.isRunning, Activity.parseHealth(context, record: record) == "ONLINE" else {
                 bootLog?.error("Pool service did not report ONLINE")
                 throw PoolFailure(context)
             }
@@ -383,14 +408,15 @@ struct Session {
                 bootLog?.error("FSKit mount verification failed")
                 throw PoolFailure("FSKit mount verification")
             }
-            if let background {
+            if background != nil {
+                // Timestamp the successful mount before the separate launchd
+                // query, which may race with login or take time to return.
+                bootLog?.notice("FSKit volume present in mount table")
                 if let available = Self.guiDomainAvailable() {
                     bootLog?.notice("FSKit mount verified gui_domain_available=\(available, privacy: .public)")
                 } else {
                     bootLog?.notice("FSKit mount verified gui_domain_available=unknown")
                 }
-                // A failed preference write must not interrupt a mounted volume.
-                try? background.rememberMount()
             } else {
                 print(word("Terminal geöffnet lassen. Vor dem Trennen auswerfen und den Export abwarten.",
                            "Keep Terminal open. Eject and wait for export before disconnecting.",

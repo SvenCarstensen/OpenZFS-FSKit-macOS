@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import OSLog
+import Synchronization
 
 // The app group has one service socket per user. Only one pool can own it.
 // The listener is started on demand. The boot job and Aqua fallback both
@@ -56,6 +57,16 @@ struct BootPlan: Sendable {
 
     var installed: Bool { Self.approvedArguments() == listenerArguments }
 
+    struct Retry {
+        private var next: TimeInterval = 0.1
+
+        mutating func delay(remaining: TimeInterval) -> TimeInterval {
+            let delay = max(0, min(next, remaining))
+            next = min(next * 2, 1)
+            return delay
+        }
+    }
+
     struct BackgroundJob {
         let label: String
         let domain: String
@@ -94,7 +105,7 @@ struct BootPlan: Sendable {
         let arguments = [menu.path, "--boot-mount", "background", record.pool]
         let properties: [String: Any] = [
             "Label": label, "ProgramArguments": arguments, "LimitLoadToSessionType": "Background",
-            "RunAtLoad": true, "Umask": 0o077, "ExitTimeOut": 90
+            "RunAtLoad": true, "Umask": 0o077, "ExitTimeOut": 60
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0)
         return BackgroundJob(label: label, domain: "user/\(getuid())",
@@ -130,17 +141,12 @@ struct BootPlan: Sendable {
         let job = try localBackgroundJob()
         let log = Self.backgroundLog
         let deadline = ProcessInfo.processInfo.systemUptime + 20
+        var retry = Retry()
         var triedDomainBootstrap = false
         log.notice("Starting the FSKit worker in the background user domain")
         repeat {
             guard installed else { throw PoolFailure("OpenZFS – approval changed") }
-            if Self.backgroundControl(["print", job.domain]) == nil {
-                // Ask launchd for just our own user domain without elevating.
-                if !triedDomainBootstrap {
-                    triedDomainBootstrap = true
-                    _ = Self.backgroundControl(["bootstrap", job.domain])
-                }
-            } else if let setup = try? lockSetup() {
+            if let setup = try? lockSetup() {
                 defer { close(setup) }
                 guard installed else { throw PoolFailure("OpenZFS – approval changed") }
                 defer { _ = unlink(job.plist.path) }
@@ -162,7 +168,15 @@ struct BootPlan: Sendable {
                     }
                 }
             }
-            Thread.sleep(forTimeInterval: 1)
+            if !triedDomainBootstrap, Self.backgroundControl(["print", job.domain]) == nil {
+                // Ask launchd for just our own user domain without elevating.
+                triedDomainBootstrap = true
+                _ = Self.backgroundControl(["bootstrap", job.domain])
+                continue
+            }
+            let delay = retry.delay(remaining: deadline - ProcessInfo.processInfo.systemUptime)
+            guard delay > 0 else { break }
+            Thread.sleep(forTimeInterval: delay)
         } while ProcessInfo.processInfo.systemUptime < deadline
         log.error("The background user domain or worker did not become available")
         throw PoolFailure("OpenZFS – background startup unavailable")
@@ -185,6 +199,19 @@ struct BootPlan: Sendable {
         Catalog.activityDir.appendingPathComponent(record.pool + ".connected")
     }
 
+    func openPoolLock() throws -> Int32 {
+        let lock = Catalog.activityDir.appendingPathComponent(record.pool + ".lock")
+        let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { throw PoolFailure("OpenZFS – lock") }
+        return fd
+    }
+
+    static func lockIfAvailable(_ fd: Int32) throws -> Bool {
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+        guard errno == EWOULDBLOCK else { throw PoolFailure("OpenZFS – lock") }
+        return false
+    }
+
     private func sessionID() throws -> String {
         var bytes = [CChar](repeating: 0, count: 64)
         var size = bytes.count
@@ -194,14 +221,42 @@ struct BootPlan: Sendable {
         return record.guid + "/" + uuid.uuidString
     }
 
-    func rememberMount() throws {
-        try JSONEncoder().encode(sessionID()).write(to: marker, options: .atomic)
+    static func importReserved(at marker: URL, session: String) throws -> Bool {
+        var metadata = stat()
+        if lstat(marker.path, &metadata) != 0 {
+            if errno == ENOENT { return false }
+            throw PoolFailure("OpenZFS – session")
+        }
+        guard let stored = try? Catalog.read(marker, as: String.self) else {
+            throw PoolFailure("OpenZFS – session")
+        }
+        let fields = stored.split(separator: "/", omittingEmptySubsequences: false)
+        guard fields.count == 2, let guid = UInt64(fields[0]), guid > 0, String(guid) == fields[0],
+              let uuid = UUID(uuidString: String(fields[1])), uuid.uuidString == fields[1] else {
+            throw PoolFailure("OpenZFS – session")
+        }
+        return stored == session
+    }
+
+    // Called with the pool locked, immediately before starting the importer.
+    func reserveImport() throws {
+        let session = try sessionID()
+        guard try !Self.importReserved(at: marker, session: session) else {
+            throw PoolFailure("OpenZFS – session")
+        }
+        try JSONEncoder().encode(session).write(to: marker, options: .atomic)
     }
 
     // Only an explicit user action can re-arm the login worker in the same boot.
     func reconnect() throws {
-        guard installed, try Mounted.all().isEmpty else { throw PoolFailure("OpenZFS – configuration") }
-        if unlink(marker.path) != 0 && errno != ENOENT { throw PoolFailure("OpenZFS – session") }
+        do {
+            let fd = try openPoolLock()
+            defer { close(fd) }
+            guard try Self.lockIfAvailable(fd), installed, try Mounted.all().isEmpty else {
+                throw PoolFailure("OpenZFS – configuration")
+            }
+            if unlink(marker.path) != 0 && errno != ENOENT { throw PoolFailure("OpenZFS – session") }
+        }
         let job = Self.domain + "/" + Self.label + ".login"
         if (try? capture(Self.launchctl, ["print", job])) == nil {
             _ = try capture(Self.launchctl, ["bootstrap", Self.domain, Self.loginAgent.path])
@@ -217,11 +272,44 @@ struct BootPlan: Sendable {
             record.members.allSatisfy { row.devices[$0] != nil }
     }
 
+    enum MountCheck: Equatable {
+        case mounted, blocked, retry, ready
+    }
+
+    static func mountCheck(_ row: Row?, record: PoolRecord, pending: Pending?) -> MountCheck {
+        if row?.mount != nil { return .mounted }
+        if pending != nil { return .blocked }
+        guard let row else { return .retry }
+        guard row.record == record, !row.mismatch else { return .blocked }
+        return eligible(row, record: record, pending: pending) ? .ready : .retry
+    }
+
+    private final class ModuleProbe: Sendable {
+        private let result = Mutex<Bool?>(nil)
+        private let finished = DispatchGroup()
+
+        init(tools: Tools) {
+            finished.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let ready = BootPlan.moduleReady(tools)
+                result.withLock { $0 = ready }
+                finished.leave()
+            }
+        }
+
+        var ready: Bool? { result.withLock { $0 } }
+
+        func wait(upTo delay: TimeInterval) {
+            _ = finished.wait(timeout: .now() + delay)
+        }
+    }
+
     static func run(_ parameters: [String]) throws {
         guard getuid() > 0, geteuid() == getuid(), parameters.count == 2,
               ["early", "background", "login"].contains(parameters[0]), nameOK(parameters[1]) else {
             throw PoolFailure("OpenZFS – startup arguments")
         }
+        let started = ProcessInfo.processInfo.systemUptime
         let mode = parameters[0]
         let early = mode == "background"
         let name = parameters[1]
@@ -237,22 +325,23 @@ struct BootPlan: Sendable {
             if let mounts = try? Mounted.all(), mounts.contains(where: { $0.pool == name }) {
                 let ready = moduleReady(tools)
                 backgroundLog.notice("Live check in system domain: FSKit ready=\(ready, privacy: .public)")
+            } else if try importReserved(at: plan.marker, session: plan.sessionID()) {
+                return
             }
             try plan.startBackground()
             return
         }
         let boot = try plan.sessionID()
-        let lock = Catalog.activityDir.appendingPathComponent(name + ".lock")
-        let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, 0o600)
-        guard fd >= 0 else { throw PoolFailure("OpenZFS – lock") }
+        let fd = try plan.openPoolLock()
         defer { close(fd) }
         let session = Session(tools: tools, record: record)
         let deadline = ProcessInfo.processInfo.systemUptime + (early ? 90 : 210)
         let log = Logger(subsystem: label, category: early ? "background" : "login")
+        var retry = Retry()
+        var probe: ModuleProbe?
+        var scannedWhileWaiting = false
         var waitingForModule = false
-        // Wait for USB enumeration and for the other worker to release the lock.
-        // Never retry an import or a write after a health or identity error.
-        repeat {
+        attempts: repeat {
             if let mounts = try? Mounted.all(), !mounts.isEmpty {
                 if let volume = mounts.first(where: { $0.pool == name }) {
                     if early {
@@ -264,45 +353,99 @@ struct BootPlan: Sendable {
                 }
                 return
             }
-            if (try? Catalog.read(plan.marker, as: String.self)) == boot { return }
-            // Query this session before taking the import lock. A slow FSKit
-            // response must leave the login worker free to take over.
-            guard moduleReady(tools) else {
-                if !waitingForModule { log.notice("Waiting for the installed FSKit extension") }
-                waitingForModule = true
-                Thread.sleep(forTimeInterval: 2)
+            if try importReserved(at: plan.marker, session: boot) {
+                if early { return }
+                // Aqua may have started while the background import is still
+                // mounting. Watch for that volume so Finder can be refreshed.
+                probe = nil
+                scannedWhileWaiting = false
+                if try lockIfAvailable(fd) {
+                    let stillReserved: Bool
+                    do {
+                        defer { _ = flock(fd, LOCK_UN) }
+                        stillReserved = try importReserved(at: plan.marker, session: boot)
+                    }
+                    if stillReserved {
+                        if let volume = try Mounted.all().first(where: { $0.pool == name }) {
+                            tools.refreshFinder(volume)
+                        }
+                        return
+                    }
+                    continue
+                }
+                let delay = retry.delay(remaining: deadline - ProcessInfo.processInfo.systemUptime)
+                guard delay > 0 else { return }
+                Thread.sleep(forTimeInterval: delay)
                 continue
             }
-            waitingForModule = false
-            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-                defer { _ = flock(fd, LOCK_UN) }
-                if (try? Catalog.read(plan.marker, as: String.self)) == boot { return }
-                if let scan = try? Catalog.scan(), let row = scan.rows.first(where: { $0.pool == name }) {
-                    if row.mount != nil { return }
-                    if row.record != record || row.mismatch || scan.pending[name] != nil { break }
-                    if eligible(row, record: record, pending: scan.pending[name]) {
-                        guard plan.installed, try Mounted.all().isEmpty else { return }
-                        log.notice("FSKit extension and approved drives ready")
-                        try session.note("mount", "running")
-                        do {
-                            try session.connect(background: plan)
-                            try session.note("mount", "done")
-                            return
-                        } catch {
-                            try? session.note("mount", "failed")
-                            throw error
+            // Overlap the session query with inventory. The inventory is
+            // always read after locking and discarded when the lock is released.
+            let current = probe ?? ModuleProbe(tools: tools)
+            probe = current
+            var ready = current.ready
+            if ready != false && (ready == true || !scannedWhileWaiting) {
+                if try lockIfAvailable(fd) {
+                    defer { _ = flock(fd, LOCK_UN) }
+                    if try importReserved(at: plan.marker, session: boot) { return }
+                    let scan = try? Catalog.scan(startupFor: record)
+                    scannedWhileWaiting = true
+                    let row = scan?.rows.first(where: { $0.pool == name })
+                    let pending = scan?.pending[name]
+                    switch mountCheck(row, record: record, pending: pending) {
+                    case .mounted:
+                        return
+                    case .blocked:
+                        waitingForModule = false
+                        probe = nil
+                        break attempts
+                    case .retry:
+                        ready = current.ready
+                    case .ready:
+                        // Allow a nearly complete query to share this scan.
+                        // Release the lock quickly if FSKit remains unresponsive.
+                        if current.ready == nil {
+                            current.wait(upTo: max(0, min(0.08, deadline - ProcessInfo.processInfo.systemUptime)))
+                        }
+                        ready = current.ready
+                        if ready == true {
+                            waitingForModule = false
+                            guard ProcessInfo.processInfo.systemUptime < deadline else { break attempts }
+                            guard plan.installed, try Mounted.all().isEmpty else { return }
+                            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                            log.notice("FSKit extension and approved drives ready elapsed_ms=\(elapsed, privacy: .public)")
+                            try session.note("mount", "running")
+                            do {
+                                try session.connect(background: plan)
+                                try session.note("mount", "done")
+                                return
+                            } catch {
+                                try? session.note("mount", "failed")
+                                throw error
+                            }
                         }
                     }
                 }
-            } else if errno != EWOULDBLOCK {
-                throw PoolFailure("OpenZFS – lock")
             }
-            Thread.sleep(forTimeInterval: 2)
+            if let ready {
+                if !ready && !waitingForModule { log.notice("Waiting for the installed FSKit extension") }
+                waitingForModule = !ready
+            }
+            let delay = retry.delay(remaining: deadline - ProcessInfo.processInfo.systemUptime)
+            guard delay > 0 else { break }
+            if ready == nil {
+                current.wait(upTo: delay)
+            } else {
+                probe = nil
+                scannedWhileWaiting = false
+                Thread.sleep(forTimeInterval: delay)
+            }
         } while ProcessInfo.processInfo.systemUptime < deadline
+        if try importReserved(at: plan.marker, session: boot) { return }
         if flock(fd, LOCK_EX | LOCK_NB) == 0, (try? Mounted.all().isEmpty) == true {
-            try? session.note("mount", "failed")
+            if try importReserved(at: plan.marker, session: boot) { return }
+            if plan.installed { try? session.note("mount", "failed") }
         }
-        if waitingForModule {
+        if waitingForModule || probe.map({ $0.ready != true }) == true {
             log.error("Startup timed out waiting for FSKit")
         } else {
             log.error("Startup stopped because the pool, drives or lock were unavailable")

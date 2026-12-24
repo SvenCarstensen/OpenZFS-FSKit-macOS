@@ -147,6 +147,17 @@ struct Inventory {
         let isOpen: Bool?
     }
 
+    struct StartupMedia {
+        let device: String?
+        let uuid: String?
+        var size: Int64?
+        var whole: Bool?
+        var content: String?
+        var contentHint: String?
+        var parent: String?
+        var invalidParent = false
+    }
+
     private struct List: Decodable {
         struct Disk: Decodable {
             struct Part: Decodable {
@@ -227,6 +238,108 @@ struct Inventory {
         return try read(data, choose: choose, media: registryMedia) { device in
             try capture(tool, ["info", "-plist", device])
         }
+    }
+
+    static func startup(_ record: PoolRecord) throws -> Inventory {
+        guard let matching = IOServiceMatching("IOMedia") else { return try scan() }
+        var iterator: io_iterator_t = 0
+        let status = IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator)
+        defer { if iterator != 0 { IOObjectRelease(iterator) } }
+        guard status == KERN_SUCCESS, iterator != 0 else { return try scan() }
+
+        let registered = Set(record.members)
+        var media: [StartupMedia] = []
+        while case let entry = IOIteratorNext(iterator), entry != 0 {
+            defer { IOObjectRelease(entry) }
+            guard let properties = registryProperties(entry) else { throw PoolFailure("IOKit inventory changed") }
+            let uuid = (properties["UUID"] as? String).flatMap(UUID.init(uuidString:))?.uuidString
+            var item = StartupMedia(device: properties["BSD Name"] as? String, uuid: uuid)
+            if let uuid, registered.contains(uuid) {
+                item.size = properties["Size"] as? Int64
+                item.whole = registryBoolean(properties["Whole"])
+                item.content = properties["Content"] as? String
+                item.contentHint = properties["Content Hint"] as? String
+                (item.parent, item.invalidParent) = startupParent(entry)
+            }
+            media.append(item)
+        }
+        // A live registry change can leave an incomplete list. Retry it with a
+        // fresh snapshot so a partial result cannot authorize startup.
+        guard IOIteratorIsValid(iterator) != 0 else { throw PoolFailure("IOKit inventory changed") }
+        return readStartup(record, media: media)
+    }
+
+    private static func registryProperties(_ entry: io_registry_entry_t) -> [String: Any]? {
+        var properties: Unmanaged<CFMutableDictionary>?
+        let status = IORegistryEntryCreateCFProperties(entry, &properties, nil, 0)
+        let dictionary = properties?.takeRetainedValue()
+        guard status == KERN_SUCCESS else { return nil }
+        return dictionary as? [String: Any]
+    }
+
+    private static func registryBoolean(_ property: Any?) -> Bool? {
+        guard let property = property as AnyObject?, CFGetTypeID(property) == CFBooleanGetTypeID() else { return nil }
+        return CFEqual(property, kCFBooleanTrue)
+    }
+
+    private static func startupParent(_ entry: io_registry_entry_t) -> (name: String?, invalid: Bool) {
+        var scheme: io_registry_entry_t = 0, whole: io_registry_entry_t = 0
+        defer {
+            if whole != 0 { IOObjectRelease(whole) }
+            if scheme != 0 { IOObjectRelease(scheme) }
+        }
+        guard IORegistryEntryGetParentEntry(entry, kIOServicePlane, &scheme) == KERN_SUCCESS, scheme != 0 else {
+            return (nil, false)
+        }
+        guard IOObjectConformsTo(scheme, "IOGUIDPartitionScheme") != 0 else { return (nil, true) }
+        guard IORegistryEntryGetParentEntry(scheme, kIOServicePlane, &whole) == KERN_SUCCESS, whole != 0 else {
+            return (nil, false)
+        }
+        guard IOObjectConformsTo(whole, "IOMedia") != 0 else { return (nil, true) }
+        guard let properties = registryProperties(whole), let isWhole = registryBoolean(properties["Whole"]),
+              let type = properties["Content"] as? String else { return (nil, false) }
+        guard isWhole, type == "GUID_partition_scheme" else { return (nil, true) }
+        return (properties["BSD Name"] as? String, false)
+    }
+
+    static func readStartup(_ record: PoolRecord, media: [StartupMedia]) -> Inventory {
+        let registered = Set(record.members)
+        let matches = media.compactMap { item -> (id: String, media: StartupMedia)? in
+            guard let id = item.uuid.flatMap(UUID.init(uuidString:))?.uuidString, registered.contains(id) else { return nil }
+            return (id, item)
+        }
+        let byUUID = Dictionary(grouping: matches, by: \.id)
+        let deviceCounts = Dictionary(media.compactMap(\.device).map { ($0, 1) }, uniquingKeysWith: +)
+        let parentCounts = Dictionary(matches.compactMap { $0.media.parent }.map { ($0, 1) }, uniquingKeysWith: +)
+        func wrongContent(_ content: String?) -> Bool {
+            content.map { !zfsTypes.contains($0.uppercased()) } == true
+        }
+        var inventory = Inventory()
+        for (id, expectedSize) in zip(record.members, record.sizes) {
+            guard let entries = byUUID[id], let item = entries.first?.media else { continue }
+            if entries.count > 1 { inventory.duplicates.insert(id) }
+            let invalidDevice = item.device.map {
+                deviceCounts[$0] != 1 || $0.range(of: #"\Adisk(?:0|[1-9][0-9]*)s[1-9][0-9]*\z"#,
+                                                  options: .regularExpression) == nil
+            } == true
+            let invalidParent = item.parent.map { parent in
+                parentCounts[parent] != 1 || deviceCounts[parent, default: 0] > 1 ||
+                    parent.range(of: #"\Adisk(?:0|[1-9][0-9]*)\z"#, options: .regularExpression) == nil ||
+                    item.device.map { !$0.hasPrefix(parent + "s") } == true
+            } == true
+            if entries.count > 1 || invalidDevice || invalidParent || item.invalidParent || item.whole == true ||
+                wrongContent(item.content) || wrongContent(item.contentHint) ||
+                item.size.map({ $0 != expectedSize }) == true {
+                inventory.sizes[id] = item.size ?? 0
+                continue
+            }
+            // Media can gain its BSD name or GPT parent after the UUID is visible.
+            guard let device = item.device, item.parent != nil, let size = item.size, item.whole == false,
+                  item.content != nil, item.contentHint != nil else { continue }
+            inventory.sizes[id] = size
+            inventory.devices[id] = device
+        }
+        return inventory
     }
 
     private static func registryMedia(_ device: String) -> Media? {

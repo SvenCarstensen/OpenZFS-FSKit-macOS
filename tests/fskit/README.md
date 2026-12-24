@@ -10,6 +10,25 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+## Build 2442 startup checks
+
+Run `tests/fskit/test_menu.sh` to check the boot job definitions, startup
+inventory, wait intervals, eligibility checks and per-boot marker handling
+with synthetic inputs. Two worker processes contend for a private test lock.
+The first reserves the import and is terminated. A new process must acquire
+the released lock but reject a second reservation. The test never imports a
+pool or starts a system service.
+
+For a cold start test, keep the approved enclosure connected and use a
+disposable pool. Record the boot time and the first console login time. When
+there is a separate login window, test both delayed and immediate sign-in.
+Check the [startup log](../../cmd/os/macos/ZFSFSKit/installer/README.md#startup-and-recovery)
+for the worker that verified the mount, the number of writable service starts
+and any failed identity or health checks. Verify that Finder shows the volume
+once, the expected service is running, and an intentional eject persists.
+Repeat with a late enclosure and check that no writable service starts until
+all expected members are available.
+
 ## Build 2440 signature checks
 
 Run `tests/fskit/test_menu.sh` as an ordinary user. It runs the login
