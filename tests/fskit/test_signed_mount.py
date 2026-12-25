@@ -3,9 +3,11 @@
 """Mount a disposable file pool using an already enabled, developer-signed macOS app."""
 
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
+import mmap
 import os
 from pathlib import Path
 import plistlib
@@ -16,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from urllib.parse import unquote_to_bytes, urlsplit
@@ -30,12 +33,16 @@ PAYLOAD_HARDLINK = "signed-mount-payload-hardlink.bin"
 PAYLOAD_MODE = 0o755
 PAYLOAD_FLAGS = stat.UF_HIDDEN | stat.UF_NODUMP
 IMMUTABLE_NAME = "protection-immutable.bin"
+IMMUTABLE_ALIAS = "protection-immutable-alias.bin"
+IMPORTED_IMMUTABLE = "protection-imported-immutable.bin"
 ATOMIC_SAVE_NAME = "protection-atomic-save.bin"
-APPEND_ONLY_NAME = "protection-append-only.bin"
+APPEND_REQUEST = "protection-append-request.bin"
+IMPORTED_APPEND = "protection-imported-append-only.bin"
+IMPORTED_APPEND_TO_CLEAR = "protection-imported-append-to-clear.bin"
+PROTECTED_DIRECTORY = "protection-directory"
 PROTECTION_ORIGINAL = b"original protected data\n"
 PROTECTION_REPLACEMENT = b"data from an atomic save\n"
-APPEND_BEFORE = b"append descriptor opened before protection\n"
-APPEND_AFTER = b"append descriptor opened after protection\n"
+PROTECTION_SUFFIX = b"ordinary append after clearing protection\n"
 PAYLOAD_BTIME = (1_500_000_000, 987_654_321)
 # Use microsecond precision for POSIX callers using futimes on macOS.
 PAYLOAD_MTIME_NS = 1_600_000_000_123_456_000
@@ -187,6 +194,10 @@ class DarwinMetadata:
                       ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
         self.libc.fgetattrlist.argtypes = self.libc.fsetattrlist.argtypes = attr_args
         self.libc.fchflags.argtypes = [ctypes.c_int, ctypes.c_uint32]
+        self.libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_int64]
+        self.libc.mmap.restype = ctypes.c_void_p
+        self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         self.libc.fgetxattr.argtypes = self.libc.fsetxattr.argtypes = xattr_args
         self.libc.fgetxattr.restype = ctypes.c_ssize_t
         self.libc.flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -220,6 +231,20 @@ class DarwinMetadata:
 
     def set_flags(self, fd, flags):
         self.check(self.libc.fchflags(fd, flags), "Setting BSD flags")
+
+    @contextmanager
+    def writable_mapping(self, fd, size):
+        # Python's mmap can duplicate the descriptor. Use mmap(2) directly
+        # so a shared writable mapping is the only retained write access.
+        address = self.libc.mmap(None, size, mmap.PROT_READ | mmap.PROT_WRITE,
+                                 mmap.MAP_SHARED, fd, 0)
+        if address == ctypes.c_void_p(-1).value:
+            error = ctypes.get_errno()
+            raise OSError(error, f"Mapping protection fixture failed. {os.strerror(error)}")
+        try:
+            yield address
+        finally:
+            self.check(self.libc.munmap(address, size), "Unmapping protection fixture")
 
     def set_xattr(self, fd, name, value):
         self.check(self.libc.fsetxattr(fd, name, value, len(value), 0, 0),
@@ -260,8 +285,8 @@ class DarwinMetadata:
                    "Packing the legacy AppleDouble companion")
 
 
-def command(*args):
-    result = subprocess.run(args, env=ENV, capture_output=True, timeout=TIMEOUT)
+def command(*args, env=ENV):
+    result = subprocess.run(args, env=env, capture_output=True, timeout=TIMEOUT)
     if result.returncode:
         detail = result.stderr.decode(errors="replace").strip()
         raise TestError(f"{Path(args[0]).name} exited with status {result.returncode}."
@@ -345,14 +370,18 @@ def open_protection_file(directory, name, flags):
         os.close(fd)
 
 
-def verify_protection_file(fd, data, flags):
+def verify_protection_file(fd, data, flags, phase="Checking protected file"):
     info = os.fstat(fd)
     actual_flags = info.st_flags & (stat.UF_IMMUTABLE | stat.UF_APPEND)
+    actual_data = os.pread(fd, len(data) + 1, 0)
     if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_uid != os.geteuid() or actual_flags != flags
-            or os.pread(fd, len(data) + 1, 0) != data):
-        raise TestError(f"Unexpected protected file state. Mode {info.st_mode:#o}, flags "
-                        f"{actual_flags:#x}, expected flags {flags:#x}.")
+            or info.st_uid != os.geteuid() or actual_flags != flags or actual_data != data
+            or info.st_size != len(data)):
+        raise TestError(f"{phase}. Mode {info.st_mode:#o} (expected 0o100600), "
+                        f"UID {info.st_uid} (expected {os.geteuid()}), flags "
+                        f"{actual_flags:#x} (expected {flags:#x}), "
+                        f"stat size {info.st_size} (expected {len(data)}), "
+                        f"read {actual_data!r} (expected {data!r}).")
 
 
 def write_protection_file(fd, data):
@@ -370,6 +399,53 @@ def expect_protection_denial(label, operation, *args, errors=(errno.EPERM,), **k
     raise TestError(f"{label} unexpectedly succeeded.")
 
 
+def expect_write_open_denial(directory, name, flags):
+    try:
+        fd = os.open(name, flags | os.O_NOFOLLOW, dir_fd=directory)
+    except OSError as error:
+        if error.errno in (errno.EPERM, errno.EACCES):
+            return
+        raise TestError(f"Opening {name!r} for writing returned {error}.") from error
+    os.close(fd)
+    raise TestError(f"Opening protected {name!r} for writing unexpectedly succeeded.")
+
+
+def verify_open_race(directory, metadata):
+    barrier = threading.Barrier(2)
+    release = threading.Event()
+
+    def open_writer():
+        barrier.wait(TIMEOUT)
+        try:
+            with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_WRONLY):
+                if not release.wait(TIMEOUT):
+                    raise TestError("Waiting for the concurrent flag change timed out.")
+                return True
+        except OSError as error:
+            if error.errno in (errno.EPERM, errno.EACCES):
+                return False
+            raise
+
+    with (open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader,
+          ThreadPoolExecutor(max_workers=1) as worker):
+        writer = worker.submit(open_writer)
+        changed = False
+        try:
+            barrier.wait(TIMEOUT)
+            try:
+                metadata.set_flags(reader, stat.UF_IMMUTABLE)
+                changed = True
+            except OSError as error:
+                if error.errno != errno.EBUSY:
+                    raise
+        finally:
+            release.set()
+        if writer.result(timeout=TIMEOUT) == changed:
+            raise TestError("Concurrent write open and immutable flag change disagreed.")
+        if changed:
+            metadata.set_flags(reader, 0)
+
+
 def verify_immutable_and_atomic_save(directory, metadata):
     create = os.O_RDWR | os.O_CREAT | os.O_EXCL
     with open_protection_file(directory, ATOMIC_SAVE_NAME, create) as staged:
@@ -378,78 +454,134 @@ def verify_immutable_and_atomic_save(directory, metadata):
     with open_protection_file(directory, IMMUTABLE_NAME, create) as writer:
         write_protection_file(writer, PROTECTION_ORIGINAL)
         os.fsync(writer)
+        expect_protection_denial("Immutable flag through the original create handle",
+                                 metadata.set_flags, writer, stat.UF_IMMUTABLE,
+                                 errors=(errno.EBUSY,))
+        verify_protection_file(writer, PROTECTION_ORIGINAL, 0)
+    os.link(IMMUTABLE_NAME, IMMUTABLE_ALIAS, src_dir_fd=directory, dst_dir_fd=directory)
+    with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_RDWR) as writer:
+        duplicate = os.dup(writer)
+    try:
         with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader:
+            expect_protection_denial("Immutable flag with a duplicated hard-link writer",
+                                     metadata.set_flags, reader, stat.UF_IMMUTABLE,
+                                     errors=(errno.EBUSY,))
             verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
-            metadata.set_flags(writer, stat.UF_IMMUTABLE)
-            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_IMMUTABLE)
-            expect_protection_denial("Immutable overwrite through the existing writer",
-                                     os.pwrite, writer, b"x", 0)
-            expect_protection_denial("Immutable append through the existing writer",
-                                     os.pwrite, writer, b"x", len(PROTECTION_ORIGINAL))
-            expect_protection_denial("Immutable truncate", os.ftruncate, writer, 0)
-            expect_protection_denial("Immutable chmod", os.fchmod, writer, 0o640)
-            # VFS path authorization can return either errno for a namespace operation.
-            entry_errors = (errno.EPERM, errno.EACCES)
-            expect_protection_denial("Immutable rename", os.rename, IMMUTABLE_NAME,
-                                     "protection-moved.bin", src_dir_fd=directory,
-                                     dst_dir_fd=directory, errors=entry_errors)
-            expect_protection_denial("Immutable unlink", os.unlink, IMMUTABLE_NAME,
-                                     dir_fd=directory, errors=entry_errors)
-            expect_protection_denial("Atomic replacement over an immutable destination",
-                                     os.replace, ATOMIC_SAVE_NAME, IMMUTABLE_NAME,
-                                     src_dir_fd=directory, dst_dir_fd=directory,
-                                     errors=entry_errors)
-            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_IMMUTABLE)
-            os.fsync(writer)
-            metadata.set_flags(writer, 0)
-            verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
+        with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader:
+            expect_protection_denial("Immutable flag after closing another alias descriptor",
+                                     metadata.set_flags, reader, stat.UF_IMMUTABLE,
+                                     errors=(errno.EBUSY,))
+    finally:
+        os.close(duplicate)
+
+    with ExitStack() as mapping:
+        with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_RDWR) as writer:
+            address = mapping.enter_context(metadata.writable_mapping(writer, len(PROTECTION_ORIGINAL)))
+        with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader:
+            expect_protection_denial("Immutable flag with a retained writable mapping",
+                                     metadata.set_flags, reader, stat.UF_IMMUTABLE,
+                                     errors=(errno.EBUSY,))
+            if ctypes.string_at(address, len(PROTECTION_ORIGINAL)) != PROTECTION_ORIGINAL:
+                raise TestError("The retained mapping returned incorrect data.")
+
+    verify_open_race(directory, metadata)
+    with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader:
+        metadata.set_flags(reader, stat.UF_IMMUTABLE)
+        for name in (IMMUTABLE_NAME, IMMUTABLE_ALIAS):
+            for flags in (os.O_WRONLY, os.O_RDWR, os.O_WRONLY | os.O_APPEND,
+                          os.O_WRONLY | os.O_TRUNC):
+                expect_write_open_denial(directory, name, flags)
+            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_IMMUTABLE,
+                                   "Reading after denied immutable write opens")
+        expect_protection_denial("Immutable chmod", os.fchmod, reader, 0o640)
+        entry_errors = (errno.EPERM, errno.EACCES)
+        expect_protection_denial("Immutable rename", os.rename, IMMUTABLE_ALIAS,
+                                 "protection-moved.bin", src_dir_fd=directory,
+                                 dst_dir_fd=directory, errors=entry_errors)
+        expect_protection_denial("Immutable unlink", os.unlink, IMMUTABLE_NAME,
+                                 dir_fd=directory, errors=entry_errors)
+        expect_protection_denial("Atomic replacement over an immutable destination",
+                                 os.replace, ATOMIC_SAVE_NAME, IMMUTABLE_NAME,
+                                 src_dir_fd=directory, dst_dir_fd=directory, errors=entry_errors)
+        metadata.set_flags(reader, 0)
+        verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
     with open_protection_file(directory, ATOMIC_SAVE_NAME, os.O_RDONLY) as staged:
         verify_protection_file(staged, PROTECTION_REPLACEMENT, 0)
     os.replace(ATOMIC_SAVE_NAME, IMMUTABLE_NAME, src_dir_fd=directory, dst_dir_fd=directory)
-    with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDWR) as saved:
-        verify_protection_file(saved, PROTECTION_REPLACEMENT, 0)
+    with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as saved:
         metadata.set_flags(saved, stat.UF_IMMUTABLE)
         verify_protection_file(saved, PROTECTION_REPLACEMENT, stat.UF_IMMUTABLE)
-        os.fsync(saved)
+    with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_RDONLY) as old:
+        verify_protection_file(old, PROTECTION_ORIGINAL, 0)
 
 
-def verify_append_only(directory, metadata):
-    create = os.O_RDWR | os.O_CREAT | os.O_EXCL
-    append = os.O_WRONLY | os.O_APPEND
-    with (open_protection_file(directory, APPEND_ONLY_NAME, create) as writer,
-          open_protection_file(directory, APPEND_ONLY_NAME, os.O_RDONLY) as reader,
-          open_protection_file(directory, APPEND_ONLY_NAME, append) as existing_appender):
-        write_protection_file(writer, PROTECTION_ORIGINAL)
-        os.fsync(writer)
-        verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
-        metadata.set_flags(writer, stat.UF_APPEND)
-        verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_APPEND)
-        expect_protection_denial("Append-only overwrite through the existing writer",
-                                 os.pwrite, writer, b"x", 0)
-        expect_protection_denial("Append-only sparse write through the existing writer",
-                                 os.pwrite, writer, b"x", len(PROTECTION_ORIGINAL) + 1)
-        expect_protection_denial("Append-only truncate", os.ftruncate, writer, 0)
-        expect_protection_denial("Append-only unlink", os.unlink, APPEND_ONLY_NAME,
-                                 dir_fd=directory, errors=(errno.EPERM, errno.EACCES))
-        write_protection_file(existing_appender, APPEND_BEFORE)
-        verify_protection_file(reader, PROTECTION_ORIGINAL + APPEND_BEFORE, stat.UF_APPEND)
-        with open_protection_file(directory, APPEND_ONLY_NAME, append) as new_appender:
-            write_protection_file(new_appender, APPEND_AFTER)
-            os.fsync(new_appender)
-        verify_protection_file(reader, PROTECTION_ORIGINAL + APPEND_BEFORE + APPEND_AFTER,
-                               stat.UF_APPEND)
+def verify_existing_protection(directory, read_only, metadata):
+    for name, flag in ((IMPORTED_IMMUTABLE, stat.UF_IMMUTABLE),
+                       (IMPORTED_APPEND, stat.UF_APPEND),
+                       (IMPORTED_APPEND_TO_CLEAR, stat.UF_APPEND)):
+        with open_protection_file(directory, name, os.O_RDONLY) as reader:
+            if read_only and name == IMPORTED_APPEND_TO_CLEAR:
+                verify_protection_file(reader, PROTECTION_ORIGINAL + PROTECTION_SUFFIX, 0)
+                continue
+            verify_protection_file(reader, PROTECTION_ORIGINAL, flag)
+            if not read_only:
+                for flags in (os.O_WRONLY, os.O_RDONLY | os.O_TRUNC, os.O_RDWR,
+                              os.O_WRONLY | os.O_APPEND):
+                    expect_write_open_denial(directory, name, flags)
+                verify_protection_file(reader, PROTECTION_ORIGINAL, flag,
+                                       "Reading an imported file after denied write opens")
+                if name == IMPORTED_APPEND_TO_CLEAR:
+                    metadata.set_flags(reader, 0)
+    if not read_only:
+        with open_protection_file(directory, IMPORTED_APPEND_TO_CLEAR,
+                                  os.O_WRONLY | os.O_APPEND) as writer:
+            write_protection_file(writer, PROTECTION_SUFFIX)
+            os.fsync(writer)
+
+
+def verify_protected_directory(directory, read_only, metadata):
+    if not read_only:
+        os.mkdir(PROTECTED_DIRECTORY, 0o700, dir_fd=directory)
+    with open_protection_file(directory, PROTECTED_DIRECTORY, os.O_RDONLY | os.O_DIRECTORY) as child:
+        if not read_only:
+            entry_errors = (errno.EPERM, errno.EACCES)
+            metadata.set_flags(child, stat.UF_IMMUTABLE)
+            expect_protection_denial("Creating an entry in an immutable directory",
+                                     os.mkdir, "created", dir_fd=child, errors=entry_errors)
+            metadata.set_flags(child, 0)
+            metadata.set_flags(child, stat.UF_APPEND)
+            os.mkdir("created", 0o700, dir_fd=child)
+            expect_protection_denial("Removing an entry from an append-only directory",
+                                     os.rmdir, "created", dir_fd=child, errors=entry_errors)
+        if os.fstat(child).st_flags & (stat.UF_APPEND | stat.UF_IMMUTABLE) != stat.UF_APPEND:
+            raise TestError("The protected directory lost its append-only flag.")
+        if not stat.S_ISDIR(os.stat("created", dir_fd=child, follow_symlinks=False).st_mode):
+            raise TestError("The append-only directory lost its new child.")
 
 
 def verify_file_protection(directory, read_only, metadata):
+    verify_existing_protection(directory, read_only, metadata)
+    verify_protected_directory(directory, read_only, metadata)
     if not read_only:
+        create = os.O_RDWR | os.O_CREAT | os.O_EXCL
+        with open_protection_file(directory, APPEND_REQUEST, create) as writer:
+            write_protection_file(writer, PROTECTION_ORIGINAL)
+            expect_protection_denial("Append-only flag on a regular file with a writer",
+                                     metadata.set_flags, writer, stat.UF_APPEND,
+                                     errors=(errno.ENOTSUP,))
+        with open_protection_file(directory, APPEND_REQUEST, os.O_RDONLY) as reader:
+            expect_protection_denial("Append-only flag on a quiescent regular file",
+                                     metadata.set_flags, reader, stat.UF_APPEND,
+                                     errors=(errno.ENOTSUP,))
+            verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
         verify_immutable_and_atomic_save(directory, metadata)
-        verify_append_only(directory, metadata)
         return
     with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as immutable:
         verify_protection_file(immutable, PROTECTION_REPLACEMENT, stat.UF_IMMUTABLE)
-    with open_protection_file(directory, APPEND_ONLY_NAME, os.O_RDONLY) as append_only:
-        verify_protection_file(append_only, PROTECTION_ORIGINAL + APPEND_BEFORE + APPEND_AFTER,
-                               stat.UF_APPEND)
+    with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_RDONLY) as old:
+        verify_protection_file(old, PROTECTION_ORIGINAL, 0)
+    with open_protection_file(directory, APPEND_REQUEST, os.O_RDONLY) as ordinary:
+        verify_protection_file(ordinary, PROTECTION_ORIGINAL, 0)
 
 
 def prepare_payload(directory, payload, metadata):
@@ -954,7 +1086,7 @@ def verify_unicode_names(root, payload):
 
 
 class Fixture:
-    def __init__(self, base, host, helper, mounts):
+    def __init__(self, base, host, helper, mounts, seeder=ROOT / "fskit-remote-test"):
         base.mkdir(mode=0o700, exist_ok=True)
         info = base.lstat()
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
@@ -962,11 +1094,13 @@ class Fixture:
             raise TestError(".local-build must be an owned directory with no shared write access.")
         self.work = Path(tempfile.mkdtemp(prefix="signed-mount-", dir=base))
         self.members = [self.work / f"{slot}.img" for slot in range(1, 5)]
-        self.logs = [self.work / f"{operation}.log" for operation in ("serve", "serve-ro")]
+        self.logs = [self.work / f"{operation}.log"
+                     for operation in ("serve", "serve-ro", "seed-protection")]
         self.pool = "fskit_smoke_" + secrets.token_hex(12)
         self.url = f"zfs://localhost/{self.pool}"
         self.host = host
         self.helper = helper
+        self.seeder = seeder
         self.mounts = mounts
         self.metadata = DarwinMetadata()
         self.legacy_appledouble = None
@@ -989,6 +1123,30 @@ class Fixture:
             if (not stat.S_ISREG(info.st_mode) or info.st_size != IMAGE_SIZE
                     or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077):
                 raise TestError("The helper did not create the expected private image files.")
+        self.seed_protection()
+
+    def seed_protection(self):
+        # Leave the App Group socket untouched while seeding real ZPL flags.
+        with tempfile.TemporaryDirectory(prefix="fskit-seed-") as private:
+            env = {**ENV, "ZFS_FSKIT_SOCKET": str(Path(private) / "s")}
+            log = self.logs[2]
+            with log.open("xb") as output:
+                self.service = subprocess.Popen(
+                    [self.helper, "serve", self.pool, *self.members], env=env,
+                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            self.safe_to_remove = False
+            try:
+                wait_ready(self.service, log, self.url)
+                command(self.seeder, "--seed-protection", self.pool, env=env)
+            finally:
+                if self.service.poll() is None:
+                    self.service.terminate()
+                if self.service.wait(timeout=TIMEOUT) != 0:
+                    raise TestError(f"The seed service did not export cleanly. See {log.name}.")
+                self.service = None
+                self.safe_to_remove = True
 
     def session(self, read_only, payload):
         self.require_absent()
@@ -1074,6 +1232,8 @@ class Fixture:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path, help="path to the signed ZFSFSKit.app")
+    parser.add_argument("--protection-seeder", type=Path, default=ROOT / "fskit-remote-test",
+                        help="matching lab fskit-remote-test executable")
     args = parser.parse_args()
     fixture = None
     try:
@@ -1081,8 +1241,11 @@ def main():
             raise TestError("This test requires 64-bit macOS.")
         if not os.geteuid() or os.getuid() != os.geteuid():
             raise TestError("Run as an ordinary user.")
+        seeder = args.protection_seeder.expanduser().resolve(strict=True)
+        if not seeder.is_file() or not os.access(seeder, os.X_OK):
+            raise TestError("Expected the matching executable lab fskit-remote-test.")
         host, helper = preflight(args.app)
-        fixture = Fixture(ROOT / ".local-build", host, helper, MountTable())
+        fixture = Fixture(ROOT / ".local-build", host, helper, MountTable(), seeder)
         try:
             payload = secrets.token_bytes(32787)
             fixture.create()

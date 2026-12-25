@@ -126,6 +126,47 @@ test_smoke(const char *mode, const char *target_pool, const char *suffix)
 	return (0);
 }
 
+static int
+seed_protection_fixture(const char *target_pool)
+{
+	const char prefix[] = "fskit_smoke_";
+	const char data[] = "original protected data\n";
+	static const struct {
+		const char *name;
+		uint32_t flag;
+	} files[] = {
+		{ "protection-imported-immutable.bin", UF_IMMUTABLE },
+		{ "protection-imported-append-only.bin", UF_APPEND },
+		{ "protection-imported-append-to-clear.bin", UF_APPEND },
+	};
+	if (strncmp(target_pool, prefix, sizeof (prefix) - 1) != 0 ||
+	    strlen(target_pool) != sizeof (prefix) - 1 + 24 ||
+	    strspn(target_pool + sizeof (prefix) - 1, "0123456789abcdef") != 24 ||
+	    getenv("ZFS_FSKIT_SOCKET") == NULL) {
+		fprintf(stderr, "Expected the disposable signed test pool and private socket.\n");
+		return (2);
+	}
+	uint64_t guid, root;
+	zfs_fskit_remote_t *r;
+	EXPECT(zfs_fskit_remote_probe(target_pool, &guid), 0);
+	EXPECT(zfs_fskit_remote_open(target_pool, guid, &r), 0);
+	EXPECT(zfs_fskit_remote_root_obj(r, &root), 0);
+	for (size_t i = 0; i < sizeof (files) / sizeof (files[0]); i++) {
+		uint64_t obj;
+		zfs_item_attrs_t attr;
+		EXPECT(zfs_fskit_remote_create(r, root, files[i].name, S_IFREG | 0600,
+		    getuid(), getgid(), &obj), 0);
+		transfer_smoke_chunk(r, obj, 0, data, sizeof (data) - 1, true);
+		zfs_fskit_metadata_t change = {
+		    .fields = ZFS_FSKIT_META_FLAGS, .flags = files[i].flag };
+		EXPECT(zfs_fskit_remote_set_metadata(r, obj, &change, &attr), 0);
+		REQUIRE(attr.flags == files[i].flag);
+	}
+	EXPECT(zfs_fskit_remote_sync(r), 0);
+	zfs_fskit_remote_close(r);
+	return (0);
+}
+
 /* Distinguish invalid versions, handshake framing, and overlong I/O on
  * a valid, authenticated connection. No payload follows the oversized write. */
 static void
@@ -613,11 +654,14 @@ main(int argc, char **argv)
 		return (test_smoke(argv[1], argv[2], argv[3]));
 	if (argc == 2 && !strcmp(argv[1], "handles"))
 		return (test_handles());
+	if (argc == 3 && !strcmp(argv[1], "--seed-protection"))
+		return (seed_protection_fixture(argv[2]));
 	if (argc != 2 || (strcmp(argv[1], "write") &&
 	    strcmp(argv[1], "verify") && strcmp(argv[1], "readonly"))) {
 		fprintf(stderr, "usage: %s <write|verify|readonly|handles>\n"
 		    "       %s <--smoke-write|--smoke-verify|--smoke-remove> "
-		    "POOL UNIQUE_SUFFIX\n", argv[0], argv[0]);
+		    "POOL UNIQUE_SUFFIX\n       %s --seed-protection POOL\n",
+		    argv[0], argv[0], argv[0]);
 		return (2);
 	}
 	bool read_only = !strcmp(argv[1], "readonly");

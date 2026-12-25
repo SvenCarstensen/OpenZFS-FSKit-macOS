@@ -341,7 +341,16 @@ test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
 	};
 	setFlags(context, SF_IMMUTABLE, ENOTSUP);
 	setFlags(context, SF_APPEND, ENOTSUP);
+	setFlags(context, UF_APPEND, ENOTSUP);
+	setFlags(context, UF_IMMUTABLE, EBUSY);
+	[volume closeItem:file keepingModes:FSVolumeOpenModesRead context:context
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
+	setFlags(context, UF_IMMUTABLE, EBUSY);
+	[volume closeItem:file keepingModes:0 context:context
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
 	setFlags(context, UF_IMMUTABLE, 0);
+	[volume openItem:file withModes:FSVolumeOpenModesWrite context:context
+	    replyHandler:^(NSError *error) { CHECK(error.code == EPERM); }];
 	[volume writeBytes:[NSData dataWithBytes:"x" length:1] toFile:file atOffset:0
 	    replyHandler:^(size_t written, NSError *error) {
 		CHECK(written == 0 && error.code == EPERM);
@@ -351,8 +360,11 @@ test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
 	    replyHandler:^(NSError *error) { CHECK(error.code == EPERM); }];
 	setFlags(foreign, 0, EPERM);
 	setFlags(context, 0, 0);
-	setFlags(context, UF_APPEND, 0);
-	setFlags(context, 0, 0);
+	[volume openItem:file withModes:FSVolumeOpenModesWrite context:context
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
+	setFlags(context, UF_IMMUTABLE, EBUSY);
+	[volume closeItem:file keepingModes:0 context:context
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
 }
 
 static void

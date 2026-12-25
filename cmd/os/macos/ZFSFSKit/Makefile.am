@@ -218,6 +218,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	scripts/fskit-disks.py tests/fskit/test_disks.py tests/fskit/DISKS.md \
 	tests/fskit/README.md tests/fskit/DATA_INTEGRITY.md \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
+	tests/fskit/test_signed_archive.py \
 	tests/fskit/test_mac_metadata.py tests/fskit/test_mac_restore.py \
 	tests/fskit/test_mac_archive.py tests/fskit/archive_sync_fault.c tests/fskit/test_mac_permissions.py \
 	tests/fskit/test_mac_metadata_compare.py \

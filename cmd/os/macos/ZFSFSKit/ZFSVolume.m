@@ -25,6 +25,9 @@
 @property (nonatomic, strong) NSObject *attributeGate;
 @property (nonatomic) NSUInteger waitingReaders;
 @property (nonatomic) BOOL retiring;
+/* FSKit keeps open state per object, including through hard-link aliases. */
+@property (nonatomic) NSUInteger pendingWritableOpens;
+@property (nonatomic) BOOL requiresFinalClose;
 @property (nonatomic) BOOL hasCompanion;
 @property (nonatomic) BOOL hasProvenanceCompanion;
 /* A hint for a live existence check, never cached evidence of absence. */
@@ -71,6 +74,31 @@ posix_error(int rc)
 	return (rc == 0 ? nil : fs_errorForPOSIXError(rc));
 }
 
+static const char archive_sync_prefix[] = "org.openzfsonosx.fskit.archive-sync-v1.";
+
+static BOOL
+archive_sync_name(NSData *name)
+{
+	size_t prefix = sizeof (archive_sync_prefix) - 1;
+	return (name.length >= prefix &&
+	    !memcmp(name.bytes, archive_sync_prefix, prefix));
+}
+
+static BOOL
+valid_archive_sync_name(NSData *name)
+{
+	size_t prefix = sizeof (archive_sync_prefix) - 1;
+	if (name.length != prefix + 32)
+		return (NO);
+	const unsigned char *bytes = name.bytes;
+	for (size_t i = prefix; i < name.length; i++) {
+		unsigned char c = bytes[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+			return (NO);
+	}
+	return (YES);
+}
+
 /* FSFileName can contain native filename bytes that aren't UTF-8. */
 static int
 copy_component(FSFileName *name, char dst[NAME_MAX + 1], BOOL lookup)
@@ -114,9 +142,6 @@ prepare_timestamps_and_flags(FSItemSetAttributesRequest *attrs,
 		uint32_t writable = flags & ZFS_FSKIT_WRITABLE_FLAGS;
 		const uint32_t sourceFlags = UF_COMPRESSED | UF_TRACKED;
 		if (flags & ~(ZFS_FSKIT_WRITABLE_FLAGS | sourceFlags))
-			return (ENOTSUP);
-		/* Legacy FSKit cannot guarantee synchronous write rejection. */
-		if (!ZFS_FSKIT_HANDLERS && (writable & ZFS_FSKIT_USER_PROTECTION))
 			return (ENOTSUP);
 		/* Compression and document tracking are local to the source. */
 		if (flags == 0 || writable != 0) {
@@ -603,7 +628,8 @@ struct lookup_attributes {
 	caps.supports2TBFiles = YES;
 	caps.supports64BitObjectIDs = YES;
 	caps.supportsHiddenFiles = _isURLVolume;
-	caps.doesNotSupportImmutableFiles = !_isURLVolume || !ZFS_FSKIT_HANDLERS;
+	/* This volume-wide capability also covers directories. */
+	caps.doesNotSupportImmutableFiles = !_isURLVolume;
 	/* A bare object number cannot reauthorize an item after reclaim. */
 	caps.supportsPersistentObjectIDs = NO;
 	caps.caseFormat = FSVolumeCaseFormatSensitive;
@@ -780,11 +806,33 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				consumed |= FSItemAttributeMode;
 			}
 
+			/* FSKit can expose rejected writes through its cache. A
+			 * regular file must quiesce before gaining immutability.
+			 * The public API lacks the per-descriptor append mode. */
+			uint32_t protection = change.flags & ZFS_FSKIT_USER_PROTECTION;
+			if (rc == 0 && protection != 0) {
+				rc = [self statObject:zitem.object into:&raw];
+				[self invalidateMetadataIfRemoteFailed];
+				if (rc == 0 && raw.obj_id != zitem.object)
+					rc = EIO;
+				if (rc == 0 && !S_ISDIR(raw.mode)) {
+					uint32_t added = protection & ~raw.flags;
+					if (added && (!S_ISREG(raw.mode) ||
+					    !ZFS_FSKIT_HANDLERS || (added & UF_APPEND)))
+						rc = ENOTSUP;
+					else if (added && (zitem.pendingWritableOpens ||
+					    zitem.requiresFinalClose))
+						rc = EBUSY;
+				}
+			}
+
 			/* A real resize and metadata updates require separate
 			 * transactions. FSKit ignores sizes of nonregular items. */
 			if (rc == 0 && resize && change.fields != 0) {
-				rc = [self statObject:zitem.object into:&raw];
-				[self invalidateMetadataIfRemoteFailed];
+				if (protection == 0) {
+					rc = [self statObject:zitem.object into:&raw];
+					[self invalidateMetadataIfRemoteFailed];
+				}
 				if (rc == 0 && S_ISREG(raw.mode)) {
 					sameSize = raw.size == newAttributes.size;
 					if (!sameSize)
@@ -926,10 +974,11 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 - (int)openErrorForItem:(FSItem *)item modes:(FSVolumeOpenModes)modes
 {
 	uint64_t object;
+	ZFSItem *live;
 	@synchronized (self) {
 		BOOL writing = (modes & FSVolumeOpenModesWrite) != 0;
 		int rc = writing ? [self mutationError] : 0;
-		ZFSItem *live = [self liveItem:item];
+		live = [self liveItem:item];
 		if (rc != 0)
 			return (rc);
 		if (live == nil)
@@ -937,6 +986,10 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		if (!writing)
 			return (0);
 		object = live.object;
+		/* Mark the pending open before dropping the monitor. SETATTR
+		 * waits for the I/O lease and still sees a pending open until
+		 * its result is registered here. */
+		live.pendingWritableOpens++;
 		dispatch_group_enter(_activeIO);
 	}
 	zfs_item_attrs_t raw = {0};
@@ -948,18 +1001,26 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	} @finally {
 		dispatch_group_leave(_activeIO);
 	}
-	if (rc != 0)
+	/* FSKit supplies neither the descriptor's O_APPEND state nor a
+	 * reliable way to keep rejected writes out of the kernel cache. */
+	uint32_t deniedFlags = UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND;
+	@synchronized (self) {
+		live.pendingWritableOpens--;
+		if (rc != 0)
+			return (rc);
+		if (raw.obj_id != object)
+			return (EIO);
+		if ([self liveItem:item] != live)
+			return (ESTALE);
+		if (raw.flags & deniedFlags)
+			return (EPERM);
+		rc = [self mutationError];
+		if (rc == 0)
+			live.requiresFinalClose = YES;
 		return (rc);
-	if (raw.obj_id != object)
-		return (EIO);
-	uint32_t deniedFlags = UF_IMMUTABLE | SF_IMMUTABLE;
-	/* Existing append-only files are writable only with synchronous I/O. */
-	if (!ZFS_FSKIT_HANDLERS)
-		deniedFlags |= UF_APPEND | SF_APPEND;
-	return (raw.flags & deniedFlags ? EPERM : 0);
+	}
 }
 
-#if !ZFS_FSKIT_HANDLERS || defined(ZFS_FSKIT_NO_EXTENSION_MAIN)
 - (void)openItem:(FSItem *)item withModes:(FSVolumeOpenModes)modes
     replyHandler:(void (^)(NSError *))reply
 {
@@ -970,10 +1031,14 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
      replyHandler:(void (^)(NSError *))reply
 {
 	@synchronized (self) {
-		reply(posix_error([self liveItem:item] == nil ? ESTALE : 0));
+		ZFSItem *live = [self liveItem:item];
+		if (modes & FSVolumeOpenModesWrite)
+			live.requiresFinalClose = YES;
+		else if (modes == 0 && live.pendingWritableOpens == 0)
+			live.requiresFinalClose = NO;
+		reply(posix_error(live == nil ? ESTALE : 0));
 	}
 }
-#endif
 
 /* A second, advisory metadata request cannot undo a confirmed write or
  * namespace change. On failure report only the ID from the pinned item.
@@ -1178,7 +1243,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 
 - (BOOL)isPrivateXattr:(FSFileName *)name
 {
-	return ([name.data isEqualToData:
+	return (archive_sync_name(name.data) || [name.data isEqualToData:
 	    [FSFileName nameWithCString:ZFS_FSKIT_ACL_BACKUP].data] ||
 	    [name.data isEqualToData:
 	    [FSFileName nameWithCString:ZFS_FSKIT_PERMISSIONS_BACKUP].data]);
@@ -1218,6 +1283,26 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	return (rc == 0 ? EPROTO : rc);
 }
 
+/* The nonce receipt is virtual and never enters the native xattr list.
+ * The existing mount session is the only one that can acknowledge the
+ * pool transaction. An ordinary VFS fsync may not reach that session. */
+- (NSData *)archiveSyncReceipt:(NSData *)name forItem:(ZFSItem *)item error:(int *)err
+{
+	*err = valid_archive_sync_name(name) ? [self mutationError] : EINVAL;
+	if (*err != 0)
+		return (nil);
+	dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
+	zfs_item_attrs_t attrs;
+	*err = [self statObject:item.object into:&attrs];
+	if (*err == 0)
+		*err = S_ISDIR(attrs.mode) ? zfs_fskit_remote_sync(_remote) : ENOTDIR;
+	if (*err != 0) {
+		[self invalidateMetadata];
+		return (nil);
+	}
+	return (name);
+}
+
 - (NSData *)readXattr:(FSFileName *)name ofItem:(FSItem *)item error:(int *)err
 {
 	zfs_fskit_remote_t *remote;
@@ -1233,6 +1318,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				record_xattr_event(&_xattrDiagnostics, "get", name, *err, NO);
 			return (nil);
 		}
+		if (name && archive_sync_name(name.data))
+			return ([self archiveSyncReceipt:name.data forItem:live error:err]);
 		if (name && fskit_xattr_name_is(name.data, ZFS_FSKIT_MACL)) {
 			*err = [self probeMaclForItem:live];
 			record_xattr_event(&_xattrDiagnostics, "get", name, *err,
@@ -1567,7 +1654,10 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			newAttributes.consumedAttributes = consumed |
 			    creation_attributes(newAttributes, &raw);
 		}
-		reply([self itemForObject:object parent:dir.object name:name], name, nil);
+		ZFSItem *created = [self itemForObject:object parent:dir.object name:name];
+		/* A regular create can hand the kernel its first writer. */
+		created.requiresFinalClose = type == FSItemTypeFile;
+		reply(created, name, nil);
 	}
 }
 
@@ -1992,34 +2082,16 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
 	}];
 }
 
-- (void)openItem:(FSItem *)item modes:(FSVolumeOpenModes)modes
-       cacheMode:(FSDataCacheMode)cacheMode context:(FSContext *)context
-    replyHandler:(void (^)(FSOpenItemResult *, NSError *))reply
+- (void)openItem:(FSItem *)item withModes:(FSVolumeOpenModes)modes
+         context:(FSContext *)context replyHandler:(void (^)(NSError *))reply
 {
-	int rc = [self openErrorForItem:item modes:modes];
-	/* A cached write can report success before reaching the bridge. Grant
-	 * no cache even to readers, since FSKit can reuse or upgrade an item's
-	 * open state and protection can change while descriptors are live. */
-	FSOpenItemResult *result = rc ? nil : [[FSOpenItemResult alloc]
-	    initWithGrantedCoherency:FSKernelCacheCoherencyTypeNoCache];
-	reply(result, result ? nil : posix_error(rc ?: EIO));
+	[self openItem:item withModes:modes replyHandler:reply];
 }
 
-- (void)upgradeItem:(FSItem *)item cacheMode:(FSDataCacheMode)cacheMode
-            context:(FSContext *)context
-       replyHandler:(void (^)(FSUpgradeItemResult *, NSError *))reply
+- (void)closeItem:(FSItem *)item keepingModes:(FSVolumeOpenModes)modes
+          context:(FSContext *)context replyHandler:(void (^)(NSError *))reply
 {
-	int rc = [self openErrorForItem:item modes:0];
-	FSUpgradeItemResult *result = rc ? nil : [[FSUpgradeItemResult alloc]
-	    initWithGrantedCoherency:FSKernelCacheCoherencyTypeNoCache];
-	reply(result, result ? nil : posix_error(rc ?: EIO));
-}
-
-- (void)closeItem:(FSItem *)item context:(FSContext *)context
-     replyHandler:(void (^)(void))reply
-{
-	/* Item lifetime is managed by reclaim. No cache remains to flush. */
-	reply();
+	[self closeItem:item keepingModes:modes replyHandler:reply];
 }
 
 - (void)setVolumeName:(FSFileName *)name context:(FSContext *)context

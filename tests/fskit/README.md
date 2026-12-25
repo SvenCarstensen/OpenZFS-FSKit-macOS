@@ -28,10 +28,12 @@ Archive creation synchronizes the staged archive before publication. Restore
 synchronizes files, symlinks and directories with their restored metadata in
 place. The process needs enough access to open those items for synchronization.
 Both operations synchronize the staging and destination directories after
-adding the final name. They request a full device flush before and after
-publication and report when the filesystem only supports ordinary
-synchronization. If an error follows publication, the destination may already
-exist. Inspect that path and the retained stage before retrying.
+adding the final name. On an OpenZFS FSKit mount the command waits for the
+live pool service to acknowledge a ZFS transaction sync before and after
+publication. On native destinations it requests a full device flush and
+reports when the filesystem only supports ordinary synchronization. If an
+error follows publication, the destination may already exist. Inspect that
+path and the retained stage before retrying.
 
 On macOS 27.2.1, Apple Archive can apply the immutable flag to an inode before
 creating its remaining hard links. If extraction fails at an additional link,
@@ -40,7 +42,8 @@ in private staging with the flag set.
 
 `tests/fskit/test_installer_cli.sh` injects synchronization failures in its
 private archive fixtures. It checks refusal before publication, error reporting
-after publication and retry after an interrupted synchronization call.
+after publication, retry after an interrupted synchronization call and rejection
+of a reused pool synchronization receipt after publication.
 
 The callback crash test stops its own client or service after two append chunks reach the engine, checks the entire recovered tree, then scrubs and repeats the read-only verification. The endurance client aligns three independent reader threads with each replacement write and verifies each reader's bytes, FinderInfo and resource fork. Previous protocol clients require a matching service.
 
@@ -491,6 +494,7 @@ normal user and pass the installed app path. The test verifies the Apple
 signature and the exact enabled extension path reported by FSClient.
 
 ```sh
+make fskit-remote-test
 python3 -B tests/fskit/test_signed_mount.py "$HOME/Applications/ZFSFSKit.app"
 ```
 
@@ -501,6 +505,13 @@ following them, then unmounts and exports the pool. It reimports the
 pool read-only, checks the bytes and link metadata and requires creation to fail
 with `EROFS`.
 
+The lab remote test seeds immutable and append-only flags through a private
+socket before mounting the disposable pool. Pass `--protection-seeder PATH`
+when the matching `fskit-remote-test` executable is in a separate build
+directory. The signed checks exercise existing flags, directory protection,
+refusal to add append-only to a regular file, and the lifetime of write access
+before immutability can be set.
+
 The test checks the mount identity before a direct unmount. It uses
 `diskutil unmount` without `force` only after `EPERM` or `EACCES` and a
 second identity check. It confirms that the mount is gone
@@ -508,6 +519,35 @@ before exporting. If cleanup is blocked, the test reports the retained
 directory and any running helper PID. Close open files and unmount the
 test volume normally before stopping the helper. Wait for export before
 deleting the test directory.
+
+## Optional signed archive and metadata comparison test
+
+Enable the exact signed host as described above. Use an idle App Group and
+supply the signed CLI and standalone files helper from the same build. The
+test accepts the canonical `zfs` app or an independently signed `zfslab` app.
+It reads the enabled app's scheme and reuses its local pool helper.
+
+```sh
+app="$HOME/Applications/ZFSFSKit.app"
+cli="$app/Contents/Helpers/FSKitCLI"
+python3 -B tests/fskit/test_signed_archive.py "$app" "$cli/zfs-fskit" "$cli/zfs-fskit-files"
+```
+
+The test creates four new file vdevs under `.local-build` and verifies the
+identity of their writable mount. It checks that a direct copy reports
+missing links, FinderInfo, the resource fork and an ACL on the affected
+paths. Immediately after archive creation reports success, the test
+suspends its own helper and makes copy-on-write checkpoints of the four
+vdevs. It resumes the helper and cleanly exports the original images.
+
+A separate read-only service then opens the saved checkpoints on a
+private socket. The test verifies that recovery leaves those images
+byte-identical and returns the published archive. After restoring to a
+native directory, it checks the data fork, hard link, symlink, ordered
+ACL, FinderInfo and a resource fork larger than 1 MiB. The CLI comparison
+must also succeed. On success the test removes its fixture. On failure it
+reports the retained fixture and any helper still running. Use
+`--work-dir` to select another private APFS workspace.
 
 ## Coverage limits
 

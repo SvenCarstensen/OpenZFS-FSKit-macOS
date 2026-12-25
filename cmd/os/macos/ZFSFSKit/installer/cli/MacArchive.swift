@@ -107,6 +107,27 @@ enum MacArchive {
         throw ioError("Could not flush the device", url, code)
     }
 
+    private static func flushPublication(_ fd: Int32, _ url: URL, poolFD: Int32?) throws -> Bool {
+        guard let poolFD else { return try flushDevice(fd, url) }
+        // The freshly created private stage and unpredictable nonce prevent a
+        // cached or AppleDouble value from satisfying this exact receipt check.
+        let nonce = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let key = "org.openzfsonosx.fskit.archive-sync-v1." + nonce
+        let expected = Array(key.utf8)
+        var receipt = [UInt8](repeating: 0, count: expected.count)
+        var count: Int
+        repeat {
+            count = receipt.withUnsafeMutableBytes {
+                fgetxattr(poolFD, key, $0.baseAddress, $0.count, 0, 0)
+            }
+        } while count < 0 && errno == EINTR
+        guard count >= 0 else { throw ioError("Could not synchronize the mounted pool", url, errno) }
+        guard count == expected.count, receipt == expected else {
+            throw ArchiveError("Invalid synchronization receipt for the mounted pool at \(url.path).")
+        }
+        return true
+    }
+
     private static func syncRestoreTree(_ url: URL) throws {
         var expected = stat()
         guard lstat(url.path, &expected) == 0 else { throw ioError("Could not inspect", url, errno) }
@@ -207,7 +228,7 @@ enum MacArchive {
         try FileManager.default.removeItem(at: links)
     }
 
-    static func run(_ args: [String]) throws {
+    static func run(_ args: [String], isMountedOpenZFS: (statfs) -> Bool) throws {
         guard args.count == 3, ["create", "restore"].contains(args[0]),
               !args[1].isEmpty, !args[2].isEmpty else {
             throw ArchiveError("Usage: zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE | restore TRUSTED_ARCHIVE NEW_DIR")
@@ -230,12 +251,17 @@ enum MacArchive {
         let parentFD = open(parent.path, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard parentFD >= 0 else { throw ioError("Could not open destination parent", parent, errno) }
         defer { close(parentFD) }
+        var fs = statfs()
+        guard fstatfs(parentFD, &fs) == 0 else {
+            throw ioError("Could not identify destination filesystem", parent, errno)
+        }
         guard fstatat(parentFD, final.lastPathComponent, &st, AT_SYMLINK_NOFOLLOW) != 0 else {
             throw ioError("Destination already exists", final, EEXIST)
         }
         guard errno == ENOENT else { throw ioError("Could not inspect destination", final, errno) }
         let (stage, stageFD) = try workDirectory(in: parent, parentFD: parentFD)
         defer { close(stageFD) }
+        let poolFD = isMountedOpenZFS(fs) ? stageFD : nil
         let manifest = stage.appendingPathComponent("manifest")
         // Publish the enclosing restore directory. The tree root itself can have
         // a delete-denying ACL or an immutable flag that forbids a rename.
@@ -262,7 +288,7 @@ enum MacArchive {
                 try syncRestoreTree(result)
             }
             try sync(stageFD, stage)
-            fullFlushBeforePublish = try flushDevice(stageFD, stage)
+            fullFlushBeforePublish = try flushPublication(stageFD, stage, poolFD: poolFD)
             let resultName = result.lastPathComponent
             let finalName = final.lastPathComponent
             if renameatx_np(stageFD, resultName, parentFD, finalName, UInt32(RENAME_EXCL)) != 0 {
@@ -285,7 +311,7 @@ enum MacArchive {
             // A cross-directory rename modifies both directories.
             try sync(stageFD, stage)
             try sync(parentFD, parent)
-            fullFlushAfterPublish = try flushDevice(parentFD, parent)
+            fullFlushAfterPublish = try flushPublication(parentFD, parent, poolFD: poolFD)
         } catch {
             // Preserve a partial tree and any restored protection flags for inspection.
             if published {

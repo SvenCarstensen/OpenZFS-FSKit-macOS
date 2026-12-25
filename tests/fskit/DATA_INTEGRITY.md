@@ -23,14 +23,26 @@ be lost with the enclosure.
 
 ## Development build 2444
 
-On the signed 2443 mount a write through an existing descriptor reported
-success after the file became immutable. Closing the descriptor then
-reported EPERM. The failed test did not establish the on-disk contents.
-On macOS 27 the 2444 volume negotiates uncached file data with FSKit on
-open and cache upgrade. The storage service checks the protection flags
-on each write. The signed mount regression checks the original syscall,
-an independent reader, atomic replacement after unlocking, append-only
-writes and the protected contents after read-only reimport.
+On the signed 2443 mount, a write through an existing descriptor reported
+success after the file became immutable. Closing the descriptor reported
+`EPERM`. An early signed 2444 build negotiated no data cache and returned
+`EPERM` directly from the write. Existing and freshly opened readers still
+saw the rejected byte while that mount was active. A clean read-only
+reimport returned the original bytes with the immutable flag intact.
+
+The revised 2444 mount on macOS 27 permits regular-file immutability after
+FSKit confirms that writable access has ended. It returns `EBUSY` while a
+writable descriptor or mapping may remain. New append-only flags on mounted
+regular files return `ENOTSUP`. Existing flags remain visible and prevent
+writable opens, including append opens. An authorized owner can clear user
+flags. Both directory protection flags can still be set and cleared. The
+[signed test](test_signed_mount.py) checks a duplicate hard-link writer, a
+retained writable mapping, a concurrent write-open race, atomic replacement
+after unlocking, imported flags and byte-exact read-only reimport.
+On macOS 27.2.1 the signed disposable pool passed the writable mount and
+the read-only reimport. A separate 120-attempt race through a hard link
+admitted one operation per attempt. It granted 80 immutable flag changes
+and 40 writable opens.
 
 The archive CLI synchronizes the staged archive or extracted inodes and
 directories, publishes the result exclusively, then synchronizes both
@@ -39,6 +51,20 @@ the visible destination. Read the reported status before retrying.
 The CLI reports when the destination accepts fsync but lacks a full
 device flush. The native tests also inject errors before and after the
 rename. [Archive tests](test_mac_archive.py)
+
+On macOS 27.2.1 the signed module passed 120 concurrent attempts to open
+a writer through a hard link and set the immutable flag through its other
+name. Each attempt granted one of the two operations. The bytes and flags
+survived read-only reimport.
+
+In the original archive test, killing the pool service immediately after
+the CLI returned success left the archive name absent on read-only recovery.
+The revised CLI waits for the mounted service to confirm its ZFS transaction
+before and after publication. Two independent service termination tests then
+recovered the archive from all four file-backed RAIDZ1 members. Restoring to
+APFS reproduced the data fork, resource fork, FinderInfo, POSIX permissions,
+ACL, hard links and symbolic link. The [signed checkpoint test](test_signed_archive.py)
+checks the same publication boundary without terminating the service.
 
 To verify a copy, run `zfs-fskit compare SOURCE_DIR DESTINATION_DIR`
 on two stable directory trees. A nonzero result identifies differences

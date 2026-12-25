@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote
 import uuid
 
 from test_mac_metadata import NativeMetadata, chmod_ace, FINDER_INFO, RESOURCE_FORK
@@ -117,15 +118,25 @@ def test_temporary_paths(cli):
 
 
 def test_sync_failures(cli, fault_library, native, root, source, bundle):
-    def run(operation, original, target, *, fail=False, fault=None, interrupt=False):
+    def environment(directory, fault=None, interrupt=False, pool=None):
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("DYLD_", "FSKIT_TEST_ARCHIVE_SYNC_"))}
-        if fault is not None:
+        if fault is not None or pool is not None:
             env.update(DYLD_INSERT_LIBRARIES=str(fault_library),
-                       FSKIT_TEST_ARCHIVE_SYNC_ROOT=str(target.parent.resolve()),
-                       FSKIT_TEST_ARCHIVE_SYNC_NAME=fault)
+                       FSKIT_TEST_ARCHIVE_SYNC_ROOT=str(directory.resolve()))
+        if fault is not None:
+            env["FSKIT_TEST_ARCHIVE_SYNC_NAME"] = fault
+        if pool is not None:
+            mode, mount_type, mount_source = pool
+            env.update(FSKIT_TEST_ARCHIVE_SYNC_POOL=mode,
+                       FSKIT_TEST_ARCHIVE_SYNC_MOUNT_TYPE=mount_type,
+                       FSKIT_TEST_ARCHIVE_SYNC_MOUNT_SOURCE=mount_source)
         if interrupt:
             env["FSKIT_TEST_ARCHIVE_SYNC_INTERRUPT"] = "1"
+        return env
+
+    def run(operation, original, target, *, fail=False, fault=None, interrupt=False, pool=None):
+        env = environment(target.parent, fault, interrupt, pool)
         result = subprocess.run([cli, "archive", operation, original, target],
                                 env=env, capture_output=True, text=True, timeout=60)
         assert (result.returncode != 0) == fail, (operation, target, result.stderr)
@@ -164,8 +175,37 @@ def test_sync_failures(cli, fault_library, native, root, source, bundle):
         assert "Destination already exists" in error, error
 
     run("create", source, root / "interrupted.aar", fault="archive", interrupt=True)
+    long_name = "Archive Lab:" + " fixture" * 10
+    pool_url = "zfs://localhost/" + quote(long_name, safe=":")
+    for mode, published, failure, receipts in (
+            ("offline", False, "Could not synchronize the mounted pool", 1),
+            ("stale", True, "Invalid synchronization receipt", 2),
+            ("good", True, None, 2)):
+        pool = (mode, "zfs", long_name) if mode != "stale" else (mode, "fskit", pool_url)
+        isolated = root / f"pool-{mode}"
+        isolated.mkdir()
+        target = isolated / "archive.aar"
+        detail = run("create", source, target, fail=failure is not None, pool=pool)
+        assert detail.count("Injected pool receipt ") == receipts, detail
+        assert target.exists() == published, target
+        if failure is not None:
+            assert failure in detail, detail
+        if mode == "stale":
+            assert "Durability could not be confirmed" in detail, detail
+
+    restored = root / "compare-restore"
+    run("restore", bundle, restored)
+    compare_target = restored / source.name
+    for kind, mount_source in (("zfs", long_name), ("fskit", pool_url)):
+        result = subprocess.run([cli, "compare", source, compare_target],
+                                env=environment(compare_target, pool=("good", kind, mount_source)),
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 1, (result.stdout, result.stderr)
+        assert "OpenZFS FSKit mount cannot store or expose native ACLs" in result.stdout, result.stdout
+
     print("Synchronization failures preserve staging before publication and report published paths after it")
     print("Interrupted synchronization is retried")
+    print("Mounts with long pool names require fresh receipts and report unsupported ACLs")
 
 
 def main():

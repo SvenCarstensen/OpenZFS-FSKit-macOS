@@ -827,21 +827,12 @@ test_url(FSTaskOptions *options)
 		}];
 #if ZFS_FSKIT_HANDLERS
 		FSContext *context = (FSContext *)[FixtureOperationContext new];
-		[zvol openItem:root modes:FSVolumeOpenModesRead
-		    cacheMode:FSDataCacheModeReadWithCache context:context
-		    replyHandler:^(FSOpenItemResult *result, NSError *err) {
-			assert(result != nil && err == nil);
-		}];
-		[zvol upgradeItem:root cacheMode:FSDataCacheModeReadWriteWithCache
-		    context:context replyHandler:^(FSUpgradeItemResult *result, NSError *err) {
-			assert(result != nil && err == nil);
-		}];
-		[zvol openItem:root modes:FSVolumeOpenModesWrite
-		    cacheMode:FSDataCacheModeReadWriteWithCache context:context
-		    replyHandler:^(FSOpenItemResult *result, NSError *err) {
-			assert(result == nil);
-			expect_error(err, EROFS);
-		}];
+		[zvol openItem:root withModes:FSVolumeOpenModesRead context:context
+		    replyHandler:^(NSError *err) { assert(err == nil); }];
+		[zvol closeItem:root keepingModes:0 context:context
+		    replyHandler:^(NSError *err) { assert(err == nil); }];
+		[zvol openItem:root withModes:FSVolumeOpenModesWrite context:context
+		    replyHandler:^(NSError *err) { expect_error(err, EROFS); }];
 #else
 		[zvol openItem:root withModes:FSVolumeOpenModesWrite replyHandler:^(NSError *err) {
 			expect_error(err, EROFS);
@@ -852,6 +843,64 @@ test_url(FSTaskOptions *options)
 		assert(error == nil);
 	}];
 	assert(close_count == 1 && export_count == 0);
+}
+
+static void
+test_archive_sync(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSFileName *name = [FSFileName nameWithCString:
+	    "org.openzfsonosx.fskit.archive-sync-v1.0123456789abcdef0123456789abcdef"];
+	unsigned syncs = remote_sync_count;
+	[volume getXattrNamed:name ofItem:root replyHandler:^(NSData *value, NSError *error) {
+		assert(error == nil && [value isEqualToData:name.data]);
+	}];
+	assert(remote_sync_count == syncs + 1);
+	FSFileName *invalid = [FSFileName nameWithCString:
+	    "org.openzfsonosx.fskit.archive-sync-v1.invalid"];
+	[volume getXattrNamed:invalid ofItem:root replyHandler:^(NSData *value, NSError *error) {
+		assert(value == nil);
+		expect_error(error, EINVAL);
+	}];
+	[volume setXattrNamed:name toData:name.data onItem:root policy:FSSetXattrPolicyAlwaysSet
+	    replyHandler:^(NSError *error) {
+		expect_error(error, EPERM);
+	}];
+	[volume listXattrsOfItem:root replyHandler:^(NSArray<FSFileName *> *names, NSError *error) {
+		assert(error == nil);
+		for (FSFileName *entry in names)
+			assert(![entry.data isEqualToData:name.data]);
+	}];
+	assert(remote_sync_count == syncs + 1);
+	sync_error = EIO;
+	[volume getXattrNamed:name ofItem:root replyHandler:^(NSData *value, NSError *error) {
+		assert(value == nil);
+		expect_error(error, EIO);
+	}];
+	sync_error = 0;
+	remote->drop_on_sync = true;
+	[volume getXattrNamed:name ofItem:root replyHandler:^(NSData *value, NSError *error) {
+		assert(value == nil);
+		expect_error(error, ECONNRESET);
+	}];
+	assert(remote_sync_count == syncs + 3);
+	assert([volume finishWithForce:YES] == 0);
+
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *readonly = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:YES];
+	root = activate(readonly, options);
+	syncs = remote_sync_count;
+	[readonly getXattrNamed:name ofItem:root replyHandler:^(NSData *value, NSError *error) {
+		assert(value == nil);
+		expect_error(error, EROFS);
+	}];
+	assert(remote_sync_count == syncs);
+	assert([readonly finishWithForce:NO] == 0);
 }
 
 static void
@@ -1505,7 +1554,7 @@ test_set_metadata(FSTaskOptions *options, FSItemType type)
 	set.birthTime = (struct timespec){ .tv_sec = 40 };
 	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(attrs == nil);
-		expect_error(error, ZFS_FSKIT_HANDLERS ? EPERM : ENOTSUP);
+		expect_error(error, file ? ENOTSUP : EPERM);
 	}];
 	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
 	assert(remote->btime.tv_sec == birth.tv_sec && remote->flags == (UF_NODUMP | UF_HIDDEN));
@@ -1705,8 +1754,7 @@ test_rename_over_reclaim(FSTaskOptions *options)
 	    poolGUID:fixture_guid remote:remote readOnly:NO];
 	FSVolumeSupportedCapabilities *caps = volume.supportedVolumeCapabilities;
 	assert(caps.supports64BitObjectIDs && !caps.supportsPersistentObjectIDs);
-	assert(caps.supportsHiddenFiles &&
-	    caps.doesNotSupportImmutableFiles == !ZFS_FSKIT_HANDLERS &&
+	assert(caps.supportsHiddenFiles && !caps.doesNotSupportImmutableFiles &&
 	    !caps.doesNotSupportSettingFilePermissions && !caps.supportsDocumentID);
 	FSItem *root = activate(volume, options);
 	FSFileName *temporaryName = [FSFileName nameWithString:@"copy-temporary"];
@@ -2400,6 +2448,7 @@ main(void)
 		test_url((FSTaskOptions *)options);
 		options.taskOptions = @[];
 		test_operations((FSTaskOptions *)options);
+		test_archive_sync((FSTaskOptions *)options);
 		test_provenance_xattrs((FSTaskOptions *)options);
 		test_macl_xattr((FSTaskOptions *)options);
 		test_macl_name_change((FSTaskOptions *)options, false);
@@ -2499,6 +2548,10 @@ zfs_fskit_remote_listxattr(zfs_fskit_remote_t *remote, uint64_t object,
 	if (remote->parallel_metadata != NULL)
 		return (fixture_parallel_xattr(remote->parallel_metadata,
 		    object, false, NULL, value, length));
+	if (object == root_object) {
+		*length = 0;
+		return (0);
+	}
 	assert(object == child_object);
 	const char tag[] = "com.apple.metadata:_kMDItemUserTags";
 	const char provenance[] = ZFS_FSKIT_PROVENANCE;

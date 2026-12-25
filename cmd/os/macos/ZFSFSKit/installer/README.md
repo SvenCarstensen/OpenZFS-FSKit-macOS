@@ -186,10 +186,13 @@ from the original and restore it on an ACL-capable volume.
 
 Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture a native directory tree on the mounted pool. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
 
-Build 2444 synchronizes the staged data and the final directory entry. If a
-failure occurs after the final name becomes visible, the CLI reports its path
-and whether synchronization succeeded. Inspect that path before retrying.
-An unsupported full device flush is reported separately. On macOS 27.2.1
+Build 2444 synchronizes the staged data and the final directory entry. On a
+mounted OpenZFS destination it requires an acknowledgment from the active pool
+service before and after publication. Use a matching CLI and extension. On a
+native destination it reports when a full device flush is unavailable.
+If a failure occurs after the final name becomes visible, the CLI reports its
+path and whether synchronization succeeded. Inspect that path before retrying.
+On macOS 27.2.1
 Apple Archive can refuse to recreate a second hard link to an immutable
 file. In that case the restore command reports failure and retains the
 private staging directory.

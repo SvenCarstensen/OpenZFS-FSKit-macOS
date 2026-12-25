@@ -584,9 +584,18 @@ private struct Mount: Decodable {
         return (used.partialValue, available.partialValue)
     }
 
+    private var isFSKit: Bool {
+        extendedFlags & UInt32(MNT_EXT_FSKIT) != 0 && flags & UInt32(MNT_ROOTFS) == 0
+    }
+
+    // Archive and comparison identify the filesystem independently of the
+    // pool names accepted by the registry and management commands.
+    var isOpenZFS: Bool {
+        isFSKit && (type == "zfs" || source.lowercased().hasPrefix("zfs://localhost/"))
+    }
+
     var pool: String? {
-        guard extendedFlags & UInt32(MNT_EXT_FSKIT) != 0,
-              flags & UInt32(MNT_ROOTFS) == 0 else { return nil }
+        guard isFSKit else { return nil }
         if type == "zfs", validPool(source) { return source }
         guard source.lowercased().hasPrefix("zfs://localhost/"),
               let parts = URLComponents(string: source),
@@ -1544,11 +1553,11 @@ private func runCLI() throws -> Int32 {
     let executable = URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent
     let args = Array(CommandLine.arguments.dropFirst())
     if executable == "zfs-fskit", args.first == "archive" {
-        try MacArchive.run(Array(args.dropFirst()))
+        try MacArchive.run(Array(args.dropFirst())) { mountFromStatFS($0).isOpenZFS }
         return 0
     }
     if executable == "zfs-fskit", args.first == "compare" {
-        return MacMetadataCompare.run(Array(args.dropFirst())) { mountFromStatFS($0).pool != nil }
+        return MacMetadataCompare.run(Array(args.dropFirst())) { mountFromStatFS($0).isOpenZFS }
     }
     let commands = Commands(runtime: try Runtime())
     switch executable {
