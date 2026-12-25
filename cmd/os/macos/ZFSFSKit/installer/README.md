@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2444) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2445) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -192,10 +192,9 @@ service before and after publication. Use a matching CLI and extension. On a
 native destination it reports when a full device flush is unavailable.
 If a failure occurs after the final name becomes visible, the CLI reports its
 path and whether synchronization succeeded. Inspect that path before retrying.
-On macOS 27.2.1
-Apple Archive can refuse to recreate a second hard link to an immutable
-file. In that case the restore command reports failure and retains the
-private staging directory.
+The restore command creates all hard-link names before setting the archived immutable and
+append-only flags. It verifies the restored tree before publishing the private
+enclosing directory.
 
 A compatible standalone pool service also supports `zfs-fskit-files put-mac-full POOL LOCAL_SOURCE NAME` and `zfs-fskit-files get-mac-full POOL NAME LOCAL_TARGET` for single regular files. The full command fails if the source lacks a complete supported record or the target cannot reproduce it. Legacy `get-mac` uses mode 0600 and the stored ACL. The mounted FSKit volume does not implement native macOS ACL enforcement.
 

@@ -28,6 +28,7 @@
 /* FSKit keeps open state per object, including through hard-link aliases. */
 @property (nonatomic) NSUInteger pendingWritableOpens;
 @property (nonatomic) BOOL requiresFinalClose;
+@property (nonatomic) NSUInteger deferredAppendWrites;
 @property (nonatomic) BOOL hasCompanion;
 @property (nonatomic) BOOL hasProvenanceCompanion;
 /* A hint for a live existence check, never cached evidence of absence. */
@@ -38,6 +39,23 @@
 
 @implementation ZFSItem
 @end
+
+@interface ZFSDeferredAppend : NSObject
+@property (nonatomic, strong) ZFSItem *item;
+@property (nonatomic, strong) dispatch_group_t completion;
+@property (nonatomic) size_t length;
+@property (nonatomic) int error;
+@end
+
+@implementation ZFSDeferredAppend
+@end
+
+typedef struct {
+	NSTimeInterval started;
+	NSTimeInterval lastProgress;
+	uint64_t lastEOF;
+	int64_t delay;
+} ZFSAppendWait;
 
 NSString *
 ZFSVolumeDisplayName(NSString *pool, uint64_t guid)
@@ -222,6 +240,10 @@ struct lookup_attributes {
 	BOOL _nativeProvenance;
 	XattrDiagnostics _xattrDiagnostics;
 	dispatch_group_t _activeIO;
+	NSMutableSet<ZFSDeferredAppend *> *_deferredAppends;
+	NSObject *_deferredAppendGate;
+	size_t _deferredAppendBytes;
+	uint64_t _deferredAppendFailures;
 	NSObject *_attributeGate;
 	atomic_uint_fast64_t _localStale, _remoteStale, _queuedAttributes;
 #if ZFS_FSKIT_HANDLERS
@@ -255,6 +277,8 @@ struct lookup_attributes {
 	    volumeName:[FSFileName nameWithString:label ?: poolName]];
 	if (self) {
 		_activeIO = dispatch_group_create();
+		_deferredAppends = [[NSMutableSet alloc] init];
+		_deferredAppendGate = [NSObject new];
 		_attributeGate = [NSObject new];
 		for (unsigned i = 0; i < 64; i++)
 			_ioLocks[i] = [NSObject new];
@@ -362,6 +386,70 @@ struct lookup_attributes {
 	return (_readOnly ? EROFS : 0);
 }
 
+/* Deferred writeback releases its I/O lease so an earlier page can run.
+ * The separate gate accounts for its retained bytes while it waits. */
+- (ZFSDeferredAppend *)reserveDeferredAppend:(ZFSItem *)item length:(size_t)length
+{
+	const size_t maxBytes = 64 * 1024 * 1024;
+	@synchronized (_deferredAppendGate) {
+		if (_deferredAppends.count >= 16 || length > maxBytes - _deferredAppendBytes) {
+			_deferredAppendFailures++;
+			return (nil);
+		}
+		ZFSDeferredAppend *entry = [ZFSDeferredAppend new];
+		entry.item = item;
+		entry.length = length;
+		entry.completion = dispatch_group_create();
+		dispatch_group_enter(entry.completion);
+		[_deferredAppends addObject:entry];
+		_deferredAppendBytes += length;
+		item.deferredAppendWrites++;
+		return (entry);
+	}
+}
+
+- (void)completeDeferredAppend:(ZFSDeferredAppend *)entry error:(int)error
+{
+	@synchronized (_deferredAppendGate) {
+		entry.error = error;
+		if (error != 0)
+			_deferredAppendFailures++;
+		entry.item.deferredAppendWrites--;
+		_deferredAppendBytes -= entry.length;
+		[_deferredAppends removeObject:entry];
+		dispatch_group_leave(entry.completion);
+	}
+}
+
+- (NSArray<ZFSDeferredAppend *> *)deferredAppendSnapshot:(uint64_t *)failures
+{
+	@synchronized (_deferredAppendGate) {
+		*failures = _deferredAppendFailures;
+		return (_deferredAppends.allObjects);
+	}
+}
+
+- (BOOL)hasDeferredAppends
+{
+	@synchronized (_deferredAppendGate) {
+		return (_deferredAppends.count != 0);
+	}
+}
+
+- (uint64_t)deferredAppendFailures
+{
+	@synchronized (_deferredAppendGate) {
+		return (_deferredAppendFailures);
+	}
+}
+
+- (BOOL)hasDeferredAppend:(ZFSItem *)item
+{
+	@synchronized (_deferredAppendGate) {
+		return (item.deferredAppendWrites != 0);
+	}
+}
+
 /* The caller holds the volume monitor. Invalidate before a mutation since
  * an error can reach the caller after the transaction committed. */
 - (void)invalidateMetadata
@@ -452,6 +540,8 @@ struct lookup_attributes {
 		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		if (_finished)
 			return (0);
+		if ([self hasDeferredAppends])
+			return (EBUSY);
 		int rc = _remote != NULL && !_readOnly ?
 		    zfs_fskit_remote_sync(_remote) : 0;
 		if (rc != 0 && !force)
@@ -561,19 +651,54 @@ struct lookup_attributes {
 
 #endif
 
+/* The monitor is held and active I/O has drained. Sync confirmed data even
+ * when this barrier also has a deferred write failure to report. */
+- (int)synchronizeAfterDeferredFailure:(BOOL)failed
+{
+	int rc = _finished ? ENODEV : 0;
+	if (rc == 0 && !_readOnly) {
+		rc = zfs_fskit_remote_sync(_remote);
+		if (rc != 0)
+			[self invalidateMetadata];
+	}
+	return (rc == 0 && failed ? EIO : rc);
+}
+
 - (void)synchronizeWithFlags:(FSSyncFlags)flags
                 replyHandler:(void (^)(NSError *))reply
 {
+	uint64_t before = [self deferredAppendFailures];
+	uint64_t after;
+	NSArray<ZFSDeferredAppend *> *pending;
 	@synchronized (self) {
 		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
-		int rc = _finished ? ENODEV : 0;
-		if (rc == 0 && !_readOnly) {
-			rc = zfs_fskit_remote_sync(_remote);
-			if (rc != 0)
-				[self invalidateMetadata];
+		pending = [self deferredAppendSnapshot:&after];
+		if (pending.count == 0) {
+			reply(posix_error([self synchronizeAfterDeferredFailure:before != after]));
+			return;
+		}
+	}
+
+	/* Later deferred writes must not postpone this barrier. */
+	dispatch_group_t barrier = dispatch_group_create();
+	dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+	for (ZFSDeferredAppend *entry in pending) {
+		dispatch_group_enter(barrier);
+		dispatch_group_notify(entry.completion, queue, ^{
+			dispatch_group_leave(barrier);
+		});
+	}
+	dispatch_group_notify(barrier, queue, ^{
+		BOOL failed = before != after;
+		for (ZFSDeferredAppend *entry in pending)
+			failed |= entry.error != 0;
+		int rc;
+		@synchronized (self) {
+			dispatch_group_wait(self->_activeIO, DISPATCH_TIME_FOREVER);
+			rc = [self synchronizeAfterDeferredFailure:failed];
 		}
 		reply(posix_error(rc));
-	}
+	});
 }
 
 - (BOOL)isVolumeRenameInhibited
@@ -796,6 +921,9 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			zfs_fskit_metadata_t change = {0};
 			FSItemAttribute consumed = 0;
 			rc = prepare_timestamps_and_flags(newAttributes, &change, &consumed);
+			if (rc == 0 && (change.fields & ZFS_FSKIT_META_FLAGS) &&
+			    [self hasDeferredAppend:zitem])
+				rc = EBUSY;
 			if (rc == 0)
 				consumed |= prepare_ownership(newAttributes, &change);
 			if (rc == 0 && [newAttributes isValid:FSItemAttributeMode]) {
@@ -806,9 +934,8 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				consumed |= FSItemAttributeMode;
 			}
 
-			/* FSKit can expose rejected writes through its cache. A
-			 * regular file must quiesce before gaining immutability.
-			 * The public API lacks the per-descriptor append mode. */
+			/* FSKit can expose rejected writes through its cache.
+			 * A regular file must quiesce before gaining protection. */
 			uint32_t protection = change.flags & ZFS_FSKIT_USER_PROTECTION;
 			if (rc == 0 && protection != 0) {
 				rc = [self statObject:zitem.object into:&raw];
@@ -818,7 +945,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 				if (rc == 0 && !S_ISDIR(raw.mode)) {
 					uint32_t added = protection & ~raw.flags;
 					if (added && (!S_ISREG(raw.mode) ||
-					    !ZFS_FSKIT_HANDLERS || (added & UF_APPEND)))
+					    !ZFS_FSKIT_HANDLERS))
 						rc = ENOTSUP;
 					else if (added && (zitem.pendingWritableOpens ||
 					    zitem.requiresFinalClose))
@@ -959,6 +1086,10 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 			reply(nil);
 			return;
 		}
+		if ([self hasDeferredAppend:zitem]) {
+			reply(posix_error(EBUSY));
+			return;
+		}
 		[self invalidateMetadata];
 		__block int rc = 0;
 		void (^reclaim)(void) = ^{
@@ -1001,9 +1132,11 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	} @finally {
 		dispatch_group_leave(_activeIO);
 	}
-	/* FSKit supplies neither the descriptor's O_APPEND state nor a
-	 * reliable way to keep rejected writes out of the kernel cache. */
-	uint32_t deniedFlags = UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND;
+	/* Modern FSKit enforces O_APPEND during vnode access. Earlier
+	 * builds provide no safe append-only write path. */
+	uint32_t deniedFlags = UF_IMMUTABLE | SF_IMMUTABLE | SF_APPEND;
+	if (!ZFS_FSKIT_HANDLERS)
+		deniedFlags |= UF_APPEND;
 	@synchronized (self) {
 		live.pendingWritableOpens--;
 		if (rc != 0)
@@ -1073,12 +1206,13 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 - (int)transferItem:(FSItem *)item writing:(BOOL)write
              offset:(off_t)offset length:(size_t)length
          attributes:(FSItemAttributes **)attributes
-          operation:(int (^)(uint64_t object))operation
+          operation:(int (^)(ZFSItem *item))operation
 {
 	uint64_t object, parent;
+	ZFSItem *live;
 	@synchronized (self) {
 		int rc = write ? [self mutationError] : 0;
-		ZFSItem *live = [self liveItem:item];
+		live = [self liveItem:item];
 		if (rc)
 			return (rc);
 		if (live == nil)
@@ -1097,7 +1231,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	}
 	@try {
 		@synchronized (_ioLocks[object % 64]) {
-			int rc = length == 0 ? 0 : operation(object);
+			int rc = length == 0 ? 0 : operation(live);
 			if (rc == 0 && attributes != NULL) {
 				zfs_item_attrs_t raw = {0};
 				rc = [self statObject:object into:&raw];
@@ -1123,22 +1257,102 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 {
 	size_t count = MIN(length, buffer.length);
 	return ([self transferItem:item writing:NO offset:offset length:count
-	    attributes:attributes operation:^int(uint64_t obj) {
+	    attributes:attributes operation:^int(ZFSItem *live) {
 		void *dst = buffer.mutableBytes;
 		return (self->_remote != NULL ? zfs_fskit_remote_read(self->_remote,
-		    obj, offset, count, dst, actual) : zfs_fskit_read(
-		    self->_poolName.UTF8String, obj, offset, count, dst, actual));
+		    live.object, offset, count, dst, actual) : zfs_fskit_read(
+		    self->_poolName.UTF8String, live.object, offset, count, dst, actual));
 	}]);
 }
 
+#if ZFS_FSKIT_HANDLERS
+/* FSKit can write an append as a page containing the old tail and new
+ * bytes. The caller holds the object's I/O stripe and a volume lease.
+ * The service allows one connection, so no other writer can change the
+ * comparison range before the normal EOF-checked write. */
+- (int)writeAppendPage:(NSData *)contents toObject:(uint64_t)object
+             atOffset:(off_t)offset actual:(size_t *)actual
+       predecessorEOF:(uint64_t *)predecessorEOF
+{
+	zfs_item_attrs_t raw = {0};
+	int rc = [self statObject:object into:&raw];
+	if (rc != 0)
+		return (rc);
+	if (raw.obj_id != object)
+		return (EIO);
+	const uint32_t protection = UF_APPEND | UF_IMMUTABLE | SF_APPEND | SF_IMMUTABLE;
+	if (!S_ISREG(raw.mode) || (raw.flags & protection) != UF_APPEND)
+		return (EPERM);
+	if ((uint64_t)offset > raw.size) {
+		*predecessorEOF = raw.size;
+		return (EPERM);
+	}
+
+	const unsigned char *bytes = contents.bytes;
+	size_t prefix = MIN(raw.size - (uint64_t)offset, contents.length);
+	unsigned char stored[64 * 1024];
+	for (size_t checked = 0; checked < prefix;) {
+		size_t length = MIN(prefix - checked, sizeof (stored));
+		size_t received = 0;
+		rc = zfs_fskit_remote_read(_remote, object, (uint64_t)offset + checked,
+		    length, stored, &received);
+		if (rc != 0)
+			return (rc);
+		if (received != length)
+			return (EIO);
+		if (memcmp(stored, bytes + checked, length) != 0)
+			return (EPERM);
+		checked += length;
+	}
+
+	if (prefix == contents.length) {
+		*actual = prefix;
+		return (0);
+	}
+	size_t appended = 0;
+	rc = zfs_fskit_remote_write(_remote, object, raw.size,
+	    contents.length - prefix, bytes + prefix, &appended);
+	if (rc == 0 || appended != 0)
+		*actual = prefix + appended;
+	return (rc);
+}
+#endif
+
 - (int)writeData:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
           actual:(size_t *)actual attributes:(FSItemAttributes **)attributes
+     deferred:(ZFSDeferredAppend **)deferred predecessorEOF:(uint64_t *)predecessorEOF
 {
-	return ([self transferItem:item writing:YES offset:offset length:contents.length
-	    attributes:attributes operation:^int(uint64_t obj) {
-		return (zfs_fskit_remote_write(self->_remote, obj, offset,
-		    contents.length, contents.bytes, actual));
-	}]);
+	ZFSDeferredAppend *pending = deferred == NULL ? nil : *deferred;
+	BOOL mayDefer = deferred != NULL;
+	__block ZFSDeferredAppend *reserved = nil;
+	__block uint64_t gapAt = UINT64_MAX;
+	int error = [self transferItem:item writing:YES offset:offset length:contents.length
+	    attributes:attributes operation:^int(ZFSItem *live) {
+		if (pending != nil && pending.item != live)
+			return (ESTALE);
+		uint64_t object = live.object;
+		int rc = pending != nil ? EPERM : zfs_fskit_remote_write(self->_remote,
+		    object, offset, contents.length, contents.bytes, actual);
+#if ZFS_FSKIT_HANDLERS
+		if (rc == EPERM && *actual == 0)
+			rc = [self writeAppendPage:contents toObject:object atOffset:offset
+			    actual:actual predecessorEOF:&gapAt];
+		if (gapAt != UINT64_MAX && mayDefer && pending == nil) {
+			/* Register while the volume lease still excludes sync. */
+			reserved = [self reserveDeferredAppend:live length:contents.length];
+			if (reserved == nil) {
+				gapAt = UINT64_MAX;
+				return (EIO);
+			}
+		}
+#endif
+		return (rc);
+	}];
+	if (reserved != nil)
+		*deferred = reserved;
+	if (predecessorEOF != NULL)
+		*predecessorEOF = gapAt;
+	return (error);
 }
 
 #if !ZFS_FSKIT_HANDLERS || defined(ZFS_FSKIT_NO_EXTENSION_MAIN)
@@ -1157,7 +1371,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 {
 	size_t actual = 0;
 	int rc = [self writeData:contents toFile:item atOffset:offset
-	    actual:&actual attributes:NULL];
+	    actual:&actual attributes:NULL deferred:NULL predecessorEOF:NULL];
 	reply(actual, posix_error(rc));
 }
 #endif
@@ -1191,15 +1405,52 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 }
 
 - (void)writeContents:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
+             deferred:(ZFSDeferredAppend *)pending wait:(ZFSAppendWait)wait
          replyHandler:(void (^)(FSWriteFileResult *, NSError *))reply
 {
 	size_t actual = 0;
 	FSItemAttributes *attrs = nil;
+	uint64_t predecessorEOF = UINT64_MAX;
 	int rc = [self writeData:contents toFile:item atOffset:offset
-	    actual:&actual attributes:&attrs];
+	    actual:&actual attributes:&attrs deferred:&pending
+	    predecessorEOF:&predecessorEOF];
+	if (predecessorEOF != UINT64_MAX) {
+		NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+		BOOL first = wait.started == 0;
+		if (first)
+			wait.started = now;
+		if (first || predecessorEOF > wait.lastEOF) {
+			wait.lastProgress = now;
+			wait.lastEOF = predecessorEOF;
+			wait.delay = 10 * NSEC_PER_MSEC;
+		}
+		if (now - wait.lastProgress < 5.0 && now - wait.started < 30.0) {
+			/* FSKit can dispatch later pages first. Let the missing page
+			 * run without holding this request's lease or I/O stripe. */
+			int64_t delay = wait.delay;
+			wait.delay = MIN(delay * 2, 100 * NSEC_PER_MSEC);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay),
+			    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				[self writeContents:contents toFile:item atOffset:offset
+				    deferred:pending wait:wait replyHandler:reply];
+			});
+			return;
+		}
+		rc = EIO;
+	}
 	FSWriteFileResult *result = rc ? nil : [[FSWriteFileResult alloc]
 	    initWithBytesWritten:actual itemAttributes:attrs freeSpace:[self spaceUpdate]];
-	reply(result, result ? nil : posix_error(rc ?: EIO));
+	rc = result ? 0 : (rc ?: EIO);
+	if (pending != nil)
+		[self completeDeferredAppend:pending error:rc];
+	reply(result, posix_error(rc));
+}
+
+- (void)writeContents:(NSData *)contents toFile:(FSItem *)item atOffset:(off_t)offset
+         replyHandler:(void (^)(FSWriteFileResult *, NSError *))reply
+{
+	[self writeContents:contents toFile:item atOffset:offset deferred:nil
+	    wait:(ZFSAppendWait){0} replyHandler:reply];
 }
 #endif
 
@@ -1292,6 +1543,10 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	if (*err != 0)
 		return (nil);
 	dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
+	if ([self hasDeferredAppends]) {
+		*err = EBUSY;
+		return (nil);
+	}
 	zfs_item_attrs_t attrs;
 	*err = [self statObject:item.object into:&attrs];
 	if (*err == 0)

@@ -21,6 +21,31 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2445
+
+In each of three runs of the signed build on macOS 27.2.1, six concurrent
+appenders wrote 216 distinct records through two hard links to an append-only file. A subsequent
+single write appended over 22 MiB. The live mount and a read-only reimport
+both contained the original prefix, every record exactly once, and the final
+payload. A positioned overwrite, truncation, removal of the descriptor's
+append mode and shared writable mapping requests were rejected.
+[Signed filesystem tests](test_signed_mount.py)
+
+If FSKit delivers a later page first, the driver waits for the missing bytes
+before acknowledging that page. It returns an I/O error if the gap persists
+for five seconds without progress, lasts thirty seconds in total, or exceeds
+the volume's limit of 16 pending writes or 64 MiB of pending data. The
+[frontend regression](test_frontend.m) checks a delayed predecessor, an
+unfilled gap and a synchronization request while appends continue.
+
+A signed 2445 CLI restored a 2444 archive containing two protected hard-link
+groups on separate APFS storage. The comparison covered twelve paths and
+reported zero differences. The restore recreated the shared inodes and their
+immutable and append-only flags. A separate recovery test restored a shared
+immutable inode with an ACL that denied attribute changes. Both names had
+the original ACL, and the data fork, FinderInfo and resource fork matched.
+[Archive regression](test_mac_archive.py) and [signed recovery test](test_signed_archive.py)
+
 ## Development build 2444
 
 On the signed 2443 mount, a write through an existing descriptor reported

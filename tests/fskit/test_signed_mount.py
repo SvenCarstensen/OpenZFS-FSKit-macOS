@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import ctypes
 import errno
+import fcntl
 import mmap
 import os
 from pathlib import Path
@@ -37,12 +38,18 @@ IMMUTABLE_ALIAS = "protection-immutable-alias.bin"
 IMPORTED_IMMUTABLE = "protection-imported-immutable.bin"
 ATOMIC_SAVE_NAME = "protection-atomic-save.bin"
 APPEND_REQUEST = "protection-append-request.bin"
+APPEND_ALIAS = "protection-append-alias.bin"
 IMPORTED_APPEND = "protection-imported-append-only.bin"
 IMPORTED_APPEND_TO_CLEAR = "protection-imported-append-to-clear.bin"
 PROTECTED_DIRECTORY = "protection-directory"
 PROTECTION_ORIGINAL = b"original protected data\n"
 PROTECTION_REPLACEMENT = b"data from an atomic save\n"
 PROTECTION_SUFFIX = b"ordinary append after clearing protection\n"
+APPEND_SUFFIX = b"append to a protected file\n"
+APPEND_LARGE_SIZE = 22 * 1024 * 1024 + 407
+APPEND_RECORD_SIZE = 4093
+APPEND_WRITERS = 6
+APPEND_RECORDS = 36
 PAYLOAD_BTIME = (1_500_000_000, 987_654_321)
 # Use microsecond precision for POSIX callers using futimes on macOS.
 PAYLOAD_MTIME_NS = 1_600_000_000_123_456_000
@@ -198,6 +205,7 @@ class DarwinMetadata:
                                   ctypes.c_int, ctypes.c_int, ctypes.c_int64]
         self.libc.mmap.restype = ctypes.c_void_p
         self.libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.libc.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
         self.libc.fgetxattr.argtypes = self.libc.fsetxattr.argtypes = xattr_args
         self.libc.fgetxattr.restype = ctypes.c_ssize_t
         self.libc.flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
@@ -233,11 +241,10 @@ class DarwinMetadata:
         self.check(self.libc.fchflags(fd, flags), "Setting BSD flags")
 
     @contextmanager
-    def writable_mapping(self, fd, size):
+    def shared_mapping(self, fd, size, protection=mmap.PROT_READ | mmap.PROT_WRITE):
         # Python's mmap can duplicate the descriptor. Use mmap(2) directly
         # so a shared writable mapping is the only retained write access.
-        address = self.libc.mmap(None, size, mmap.PROT_READ | mmap.PROT_WRITE,
-                                 mmap.MAP_SHARED, fd, 0)
+        address = self.libc.mmap(None, size, protection, mmap.MAP_SHARED, fd, 0)
         if address == ctypes.c_void_p(-1).value:
             error = ctypes.get_errno()
             raise OSError(error, f"Mapping protection fixture failed. {os.strerror(error)}")
@@ -245,6 +252,9 @@ class DarwinMetadata:
             yield address
         finally:
             self.check(self.libc.munmap(address, size), "Unmapping protection fixture")
+
+    def protect_mapping(self, address, size, protection):
+        self.check(self.libc.mprotect(address, size, protection), "Changing mapping protection")
 
     def set_xattr(self, fd, name, value):
         self.check(self.libc.fsetxattr(fd, name, value, len(value), 0, 0),
@@ -476,7 +486,7 @@ def verify_immutable_and_atomic_save(directory, metadata):
 
     with ExitStack() as mapping:
         with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_RDWR) as writer:
-            address = mapping.enter_context(metadata.writable_mapping(writer, len(PROTECTION_ORIGINAL)))
+            address = mapping.enter_context(metadata.shared_mapping(writer, len(PROTECTION_ORIGINAL)))
         with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader:
             expect_protection_denial("Immutable flag with a retained writable mapping",
                                      metadata.set_flags, reader, stat.UF_IMMUTABLE,
@@ -525,8 +535,10 @@ def verify_existing_protection(directory, read_only, metadata):
                 continue
             verify_protection_file(reader, PROTECTION_ORIGINAL, flag)
             if not read_only:
-                for flags in (os.O_WRONLY, os.O_RDONLY | os.O_TRUNC, os.O_RDWR,
-                              os.O_WRONLY | os.O_APPEND):
+                denied_modes = (os.O_WRONLY, os.O_RDONLY | os.O_TRUNC, os.O_RDWR)
+                if flag != stat.UF_APPEND:
+                    denied_modes += (os.O_WRONLY | os.O_APPEND,)
+                for flags in denied_modes:
                     expect_write_open_denial(directory, name, flags)
                 verify_protection_file(reader, PROTECTION_ORIGINAL, flag,
                                        "Reading an imported file after denied write opens")
@@ -559,29 +571,130 @@ def verify_protected_directory(directory, read_only, metadata):
             raise TestError("The append-only directory lost its new child.")
 
 
+def append_records(writer):
+    return [f"{writer}:{record}\n".encode().ljust(APPEND_RECORD_SIZE, bytes([writer + 33]))
+            for record in range(APPEND_RECORDS)]
+
+
+def large_append_data():
+    pattern = bytes(range(251))
+    return (pattern * (APPEND_LARGE_SIZE // len(pattern) + 1))[:APPEND_LARGE_SIZE]
+
+
+def verify_append_payload(directory):
+    prefix = PROTECTION_ORIGINAL + APPEND_SUFFIX
+    expected = [record for writer in range(APPEND_WRITERS) for record in append_records(writer)]
+    end_of_records = len(prefix) + len(expected) * APPEND_RECORD_SIZE
+    length = end_of_records + APPEND_LARGE_SIZE
+    with open_protection_file(directory, APPEND_REQUEST, os.O_RDONLY) as reader:
+        info = os.fstat(reader)
+        with os.fdopen(reader, "rb", closefd=False) as stream:
+            data = stream.read(length + 1)
+    if info.st_flags & (stat.UF_APPEND | stat.UF_IMMUTABLE) != stat.UF_APPEND:
+        raise TestError("The appended file lost its append-only flag.")
+    if info.st_size != length or len(data) != length or not data.startswith(prefix):
+        raise TestError(f"The appended data prefix or length changed. "
+                        f"stat size {info.st_size}, read size {len(data)}, expected {length}.")
+    if data[end_of_records:] != large_append_data():
+        raise TestError("The large append changed after synchronization or reimport.")
+    records = [data[at:at + APPEND_RECORD_SIZE] for at in
+               range(len(prefix), end_of_records, APPEND_RECORD_SIZE)]
+    if sorted(records) != sorted(expected):
+        raise TestError("Parallel appends split, changed, lost or duplicated a record.")
+    alias = os.stat(APPEND_ALIAS, dir_fd=directory, follow_symlinks=False)
+    if alias.st_ino != info.st_ino or alias.st_nlink != 2:
+        raise TestError("The append-only file lost its hard-link identity.")
+
+
+def verify_mounted_append(directory, metadata):
+    create = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    with open_protection_file(directory, APPEND_REQUEST, create) as writer:
+        write_protection_file(writer, PROTECTION_ORIGINAL)
+        os.fsync(writer)
+        expect_protection_denial("Adding append-only with an active writer", metadata.set_flags,
+                                 writer, stat.UF_APPEND, errors=(errno.EBUSY,))
+    os.link(APPEND_REQUEST, APPEND_ALIAS, src_dir_fd=directory, dst_dir_fd=directory)
+    with open_protection_file(directory, APPEND_REQUEST, os.O_RDONLY) as reader:
+        metadata.set_flags(reader, stat.UF_APPEND)
+        for flags in (os.O_WRONLY, os.O_RDWR, os.O_WRONLY | os.O_TRUNC,
+                      os.O_WRONLY | os.O_APPEND | os.O_TRUNC, os.O_RDONLY | os.O_TRUNC):
+            expect_write_open_denial(directory, APPEND_REQUEST, flags)
+        verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_APPEND)
+        with open_protection_file(directory, APPEND_REQUEST, os.O_RDWR | os.O_APPEND) as writer:
+            expect_protection_denial("Append-only positioned overwrite", os.pwrite, writer, b"x", 0)
+            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_APPEND,
+                                   "Reading after a denied append-only positioned overwrite")
+            with open_protection_file(directory, APPEND_ALIAS, os.O_RDONLY) as independent:
+                verify_protection_file(independent, PROTECTION_ORIGINAL, stat.UF_APPEND,
+                                       "Reading through an alias after a denied overwrite")
+            expect_protection_denial("Append-only truncate", os.ftruncate, writer, 0)
+            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_APPEND,
+                                   "Reading after a denied append-only truncate")
+            map_denials = (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.ENODEV)
+            size = len(PROTECTION_ORIGINAL)
+            try:
+                with metadata.shared_mapping(writer, size):
+                    raise TestError("Append-only file accepted a writable shared mapping.")
+            except OSError as error:
+                if error.errno not in map_denials:
+                    raise
+            with ExitStack() as mapping:
+                try:
+                    address = mapping.enter_context(metadata.shared_mapping(writer, size, mmap.PROT_READ))
+                except OSError as error:
+                    if error.errno not in map_denials:
+                        raise
+                else:
+                    expect_protection_denial("Adding write access to an append-only shared mapping",
+                                             metadata.protect_mapping, address, size,
+                                             mmap.PROT_READ | mmap.PROT_WRITE, errors=map_denials)
+            modes = fcntl.fcntl(writer, fcntl.F_GETFL)
+            try:
+                fcntl.fcntl(writer, fcntl.F_SETFL, modes & ~os.O_APPEND)
+            except OSError as error:
+                if error.errno not in (errno.EPERM, errno.EACCES):
+                    raise
+            else:
+                expect_protection_denial("Writing after clearing O_APPEND", os.write, writer, b"x")
+                expect_protection_denial("Positioned write at EOF after clearing O_APPEND",
+                                         os.pwrite, writer, b"x", len(PROTECTION_ORIGINAL))
+                verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_APPEND,
+                                       "Reading after denied writes without O_APPEND")
+                fcntl.fcntl(writer, fcntl.F_SETFL, modes)
+            write_protection_file(writer, APPEND_SUFFIX)
+            os.fsync(writer)
+        verify_protection_file(reader, PROTECTION_ORIGINAL + APPEND_SUFFIX, stat.UF_APPEND)
+
+    barrier = threading.Barrier(APPEND_WRITERS)
+
+    def append_records_through_alias(writer):
+        name = APPEND_ALIAS if writer % 2 else APPEND_REQUEST
+        with open_protection_file(directory, name, os.O_WRONLY | os.O_APPEND) as fd:
+            barrier.wait(TIMEOUT)
+            for record in append_records(writer):
+                write_protection_file(fd, record)
+            os.fsync(fd)
+
+    with ThreadPoolExecutor(max_workers=APPEND_WRITERS) as workers:
+        tuple(workers.map(append_records_through_alias, range(APPEND_WRITERS), timeout=TIMEOUT))
+    with open_protection_file(directory, APPEND_ALIAS, os.O_WRONLY | os.O_APPEND) as writer:
+        write_protection_file(writer, large_append_data())
+        os.fsync(writer)
+    verify_append_payload(directory)
+
+
 def verify_file_protection(directory, read_only, metadata):
     verify_existing_protection(directory, read_only, metadata)
     verify_protected_directory(directory, read_only, metadata)
     if not read_only:
-        create = os.O_RDWR | os.O_CREAT | os.O_EXCL
-        with open_protection_file(directory, APPEND_REQUEST, create) as writer:
-            write_protection_file(writer, PROTECTION_ORIGINAL)
-            expect_protection_denial("Append-only flag on a regular file with a writer",
-                                     metadata.set_flags, writer, stat.UF_APPEND,
-                                     errors=(errno.ENOTSUP,))
-        with open_protection_file(directory, APPEND_REQUEST, os.O_RDONLY) as reader:
-            expect_protection_denial("Append-only flag on a quiescent regular file",
-                                     metadata.set_flags, reader, stat.UF_APPEND,
-                                     errors=(errno.ENOTSUP,))
-            verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
+        verify_mounted_append(directory, metadata)
         verify_immutable_and_atomic_save(directory, metadata)
         return
     with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as immutable:
         verify_protection_file(immutable, PROTECTION_REPLACEMENT, stat.UF_IMMUTABLE)
     with open_protection_file(directory, IMMUTABLE_ALIAS, os.O_RDONLY) as old:
         verify_protection_file(old, PROTECTION_ORIGINAL, 0)
-    with open_protection_file(directory, APPEND_REQUEST, os.O_RDONLY) as ordinary:
-        verify_protection_file(ordinary, PROTECTION_ORIGINAL, 0)
+    verify_append_payload(directory)
 
 
 def prepare_payload(directory, payload, metadata):

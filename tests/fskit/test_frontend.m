@@ -73,6 +73,8 @@ struct zfs_fskit_remote {
 	uint64_t available_bytes;
 	unsigned char data[32];
 	size_t size;
+	int read_error;
+	bool short_read;
 	size_t xattr_size;
 	int macl_probe_error;
 	unsigned macl_probe_count;
@@ -313,8 +315,12 @@ zfs_fskit_remote_read(zfs_fskit_remote_t *remote, uint64_t object, off_t offset,
 	} else {
 		assert(object == child_object && remote->created);
 	}
+	if (remote->read_error != 0)
+		return (remote->read_error);
 	size_t start = MIN((uint64_t)offset, size);
 	*actual = MIN(length, size - start);
+	if (remote->short_read && *actual != 0)
+		(*actual)--;
 	memcpy(buffer, (const char *)data + start, *actual);
 	return (0);
 }
@@ -417,6 +423,7 @@ int
 zfs_fskit_remote_write(zfs_fskit_remote_t *remote, uint64_t object, off_t offset,
     size_t length, const void *buffer, size_t *actual)
 {
+	*actual = 0;
 	struct fixture_parallel_writes *writes = remote->parallel_writes;
 	if (writes != NULL) {
 		assert((object == child_object || object == second_child_object) &&
@@ -434,6 +441,9 @@ zfs_fskit_remote_write(zfs_fskit_remote_t *remote, uint64_t object, off_t offset
 	    !remote->second_lookup && !remote->second_unlinked))
 		return (ESTALE);
 	assert(object == child_object && remote->created);
+	if ((remote->flags & (UF_IMMUTABLE | SF_IMMUTABLE)) ||
+	    ((remote->flags & (UF_APPEND | SF_APPEND)) && (uint64_t)offset != remote->size))
+		return (EPERM);
 	if ((uint64_t)offset >= sizeof (remote->data))
 		return (ENOSPC);
 	*actual = MIN(length, sizeof (remote->data) - offset);
@@ -1552,9 +1562,10 @@ test_set_metadata(FSTaskOptions *options, FSItemType type)
 	[set invalidateAllProperties];
 	set.flags = UF_HIDDEN | UF_APPEND;
 	set.birthTime = (struct timespec){ .tv_sec = 40 };
+	int appendError = file ? (ZFS_FSKIT_HANDLERS ? EBUSY : ENOTSUP) : EPERM;
 	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(attrs == nil);
-		expect_error(error, file ? ENOTSUP : EPERM);
+		expect_error(error, appendError);
 	}];
 	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
 	assert(remote->btime.tv_sec == birth.tv_sec && remote->flags == (UF_NODUMP | UF_HIDDEN));
@@ -1593,8 +1604,144 @@ test_set_metadata(FSTaskOptions *options, FSItemType type)
 		assert(error == nil && attrs.flags == 0 && attrs.birthTime.tv_sec == 40);
 	}];
 	assert(set.consumedAttributes == FSItemAttributeFlags && remote->metadata_count == 4);
+	if (file && !ZFS_FSKIT_HANDLERS) {
+		remote->flags = UF_APPEND;
+		[volume openItem:child withModes:FSVolumeOpenModesWrite
+		    replyHandler:^(NSError *error) { expect_error(error, EPERM); }];
+		[volume openItem:child withModes:FSVolumeOpenModesRead
+		    replyHandler:^(NSError *error) { expect_error(error, 0); }];
+	}
 	assert([volume finishWithForce:NO] == 0);
 }
+
+#if ZFS_FSKIT_HANDLERS
+static void
+test_append_writeback(FSTaskOptions *options)
+{
+	zfs_fskit_remote_t *remote;
+	assert(zfs_fskit_remote_open("Fixture", fixture_guid, &remote) == 0);
+	ZFSVolume *volume = [[ZFSVolume alloc] initWithPoolName:@"Fixture"
+	    poolGUID:fixture_guid remote:remote readOnly:NO];
+	FSItem *root = activate(volume, options);
+	FSFileName *name = [FSFileName nameWithString:@"append-writeback"];
+	__block FSItem *child = nil;
+	[volume createItemNamed:name type:FSItemTypeFile inDirectory:root
+	    attributes:[FSItemSetAttributesRequest new]
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		assert(item && used == name && !error);
+		child = item;
+	}];
+	void (^write)(const char *, off_t, int) = ^(const char *bytes, off_t offset,
+	    int expected) {
+		NSData *data = [NSData dataWithBytes:bytes length:strlen(bytes)];
+		[volume writeBytes:data toFile:child atOffset:offset
+		    replyHandler:^(size_t actual, NSError *error) {
+			expect_error(error, expected);
+			assert(actual == (expected == 0 ? data.length : 0));
+		}];
+	};
+	write("original", 0, 0);
+	FSItemSetAttributesRequest *flags = [FSItemSetAttributesRequest new];
+	flags.flags = UF_APPEND;
+	[volume setAttributes:flags onItem:child
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(!attrs && flags.consumedAttributes == 0);
+		expect_error(error, EBUSY);
+	}];
+	[volume closeItem:child keepingModes:0 replyHandler:^(NSError *error) {
+		expect_error(error, 0);
+	}];
+	[volume setAttributes:flags onItem:child
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(attrs && attrs.flags == UF_APPEND && !error);
+	}];
+
+	unsigned writes = remote_write_count;
+	write("orig", 0, 0);
+	write("changed!suffix", 0, EPERM);
+	write("hole", 9, EPERM);
+	remote->read_error = ETIMEDOUT;
+	write("original-suffix", 0, ETIMEDOUT);
+	remote->read_error = 0;
+	remote->short_read = true;
+	write("original-suffix", 0, EIO);
+	remote->short_read = false;
+	assert(remote_write_count == writes + 5 && remote->size == 8);
+	assert(memcmp(remote->data, "original", remote->size) == 0);
+	write("inal-tail", 4, 0);
+	assert(remote_write_count == writes + 7 && remote->size == 13);
+	assert(memcmp(remote->data, "original-tail", remote->size) == 0);
+	write("original-tail", 0, 0);
+	assert(remote_write_count == writes + 8 && remote->size == 13);
+
+	id<FSVolumeReadWriteHandler> handler = volume;
+	dispatch_semaphore_t later = dispatch_semaphore_create(0);
+	dispatch_semaphore_t synced = dispatch_semaphore_create(0);
+	dispatch_semaphore_t afterSync = dispatch_semaphore_create(0);
+	[handler writeContents:[NSData dataWithBytes:"later" length:5] toFile:child atOffset:17
+	    replyHandler:^(FSWriteFileResult *result, NSError *error) {
+		assert(result && !error);
+		dispatch_semaphore_signal(later);
+	}];
+	assert(dispatch_semaphore_wait(later, DISPATCH_TIME_NOW) != 0 && remote->size == 13);
+	flags.flags = 0;
+	[volume setAttributes:flags onItem:child
+	    replyHandler:^(FSItemAttributes *attrs, NSError *error) {
+		assert(!attrs && flags.consumedAttributes == 0);
+		expect_error(error, EBUSY);
+	}];
+	[volume reclaimItem:child replyHandler:^(NSError *error) {
+		expect_error(error, EBUSY);
+	}];
+	assert([volume finishWithForce:NO] == EBUSY);
+	FSFileName *receipt = [FSFileName nameWithCString:
+	    "org.openzfsonosx.fskit.archive-sync-v1.0123456789abcdef0123456789abcdef"];
+	[volume getXattrNamed:receipt ofItem:root replyHandler:^(NSData *value, NSError *error) {
+		assert(!value);
+		expect_error(error, EBUSY);
+	}];
+	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+		expect_error(error, 0);
+		dispatch_semaphore_signal(synced);
+	}];
+	assert(dispatch_semaphore_wait(synced, DISPATCH_TIME_NOW) != 0);
+	[handler writeContents:[NSData dataWithBytes:"new" length:3] toFile:child atOffset:24
+	    replyHandler:^(FSWriteFileResult *result, NSError *error) {
+		assert(result && !error);
+		dispatch_semaphore_signal(afterSync);
+	}];
+	/* Each advance arrives within the inactivity bound. The total delay
+	 * exceeds it, so a fixed deadline would fail this legitimate append. */
+	assert(dispatch_semaphore_wait(later,
+	    dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0);
+	write("he", 13, 0);
+	assert(dispatch_semaphore_wait(later,
+	    dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0);
+	write("ad", 15, 0);
+	wait_for_event(later, "later append after predecessor");
+	wait_for_event(synced, "sync after deferred append");
+	assert(remote->size == 22 && memcmp(remote->data, "original-tailheadlater", 22) == 0);
+	assert(dispatch_semaphore_wait(afterSync, DISPATCH_TIME_NOW) != 0);
+	write("++", 22, 0);
+	wait_for_event(afterSync, "append admitted after the earlier sync");
+
+	[handler writeContents:[NSData dataWithBytes:"gap" length:3] toFile:child atOffset:29
+	    replyHandler:^(FSWriteFileResult *result, NSError *error) {
+		assert(!result);
+		expect_error(error, EIO);
+		dispatch_semaphore_signal(later);
+	}];
+	[volume synchronizeWithFlags:FSSyncFlagsWait replyHandler:^(NSError *error) {
+		expect_error(error, EIO);
+		dispatch_semaphore_signal(synced);
+	}];
+	assert(dispatch_semaphore_wait(synced, DISPATCH_TIME_NOW) != 0);
+	wait_for_event(later, "append timeout with no predecessor");
+	wait_for_event(synced, "sync reports the failed append");
+	assert(remote->size == 27 && memcmp(remote->data, "original-tailheadlater++new", 27) == 0);
+	assert([volume finishWithForce:NO] == 0);
+}
+#endif
 
 static void
 test_set_metadata_readonly(FSTaskOptions *options)
@@ -2458,6 +2605,9 @@ main(void)
 		test_create_metadata((FSTaskOptions *)options, FSItemTypeSymlink);
 		test_set_metadata((FSTaskOptions *)options, FSItemTypeFile);
 		test_set_metadata((FSTaskOptions *)options, FSItemTypeDirectory);
+#if ZFS_FSKIT_HANDLERS
+		test_append_writeback((FSTaskOptions *)options);
+#endif
 		test_set_metadata_readonly((FSTaskOptions *)options);
 		test_statistics();
 		assert(rmdir(dir) == 0);

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: CDDL-1.0
+module MacArchiveACL {
+    header "MacArchiveACL.h"
+    link "AppleArchive"
+    export *
+}

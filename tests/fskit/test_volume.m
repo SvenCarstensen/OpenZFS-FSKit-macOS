@@ -341,7 +341,7 @@ test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
 	};
 	setFlags(context, SF_IMMUTABLE, ENOTSUP);
 	setFlags(context, SF_APPEND, ENOTSUP);
-	setFlags(context, UF_APPEND, ENOTSUP);
+	setFlags(context, UF_APPEND, EBUSY);
 	setFlags(context, UF_IMMUTABLE, EBUSY);
 	[volume closeItem:file keepingModes:FSVolumeOpenModesRead context:context
 	    replyHandler:^(NSError *error) { CHECK(!error); }];
@@ -365,6 +365,12 @@ test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
 	setFlags(context, UF_IMMUTABLE, EBUSY);
 	[volume closeItem:file keepingModes:0 context:context
 	    replyHandler:^(NSError *error) { CHECK(!error); }];
+	setFlags(context, UF_APPEND, 0);
+	[volume openItem:file withModes:FSVolumeOpenModesWrite context:context
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
+	[volume closeItem:file keepingModes:0 context:context
+	    replyHandler:^(NSError *error) { CHECK(!error); }];
+	setFlags(context, 0, 0);
 }
 
 static void

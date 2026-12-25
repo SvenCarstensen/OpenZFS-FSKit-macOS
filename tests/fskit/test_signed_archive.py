@@ -29,6 +29,7 @@ DATA_NAME = "Données"
 FINDER_INFO = b"TEXTttxt" + bytes(24)
 RESOURCE_FORK = bytes(range(251)) * 5615
 TOOL_TIMEOUT = 120
+O_NOFOLLOW_ANY = 0x20000000
 
 
 def require(condition, detail):
@@ -141,6 +142,7 @@ class SignedArchiveFixture(Fixture):
         self.archive_digest = None
         self.reader = None
         self.socket_dir = None
+        self.protected_payloads = {}
 
     def seed_protection(self):
         """Use the freshly created file pool for the archive publication test."""
@@ -157,9 +159,22 @@ class SignedArchiveFixture(Fixture):
         self.native = NativeMetadata()
         self.native.set_xattr(path, b"com.apple.FinderInfo", FINDER_INFO)
         self.native.set_xattr(path, b"com.apple.ResourceFork", RESOURCE_FORK)
-        chmod_ace(path, 0, "everyone allow read,readattr")
+        chmod_ace(path, 0, "everyone deny writeattr")
+        chmod_ace(path, 1, "everyone allow read,readattr")
         self.acl = self.native.acl(path)
         require(self.acl is not None, "The native fixture must expose its extended ACL.")
+        os.chflags(path, stat.UF_IMMUTABLE, follow_symlinks=False)
+        self.record_protected_payload(self.source)
+
+    def record_protected_payload(self, directory):
+        path = directory / DATA_NAME
+        info = path.lstat()
+        alias = (directory / "alias").lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and os.path.samestat(info, alias) and info.st_nlink == 2
+                and info.st_flags == stat.UF_IMMUTABLE,
+                f"Expected two names for the same immutable fixture inode at {path}.")
+        self.protected_payloads[path] = info
 
     def cli(self, *args):
         return subprocess.run([self.archive_cli, *args], env=ENV, capture_output=True,
@@ -217,6 +232,9 @@ class SignedArchiveFixture(Fixture):
                     ["missing", f'"{DATA_NAME}"', "ACL"])
                     and row[3].startswith("destination") for row in diagnostics),
                 f"Expected a destination ACL diagnostic for {DATA_NAME}. {output}")
+        require(any(row[:3] == ["different", f'"{DATA_NAME}"', "BSD flags (hex)"]
+                    for row in diagnostics),
+                f"Expected a BSD flags diagnostic for {DATA_NAME}. {output}")
         for path, field in (
             (DATA_NAME, '"com.apple.FinderInfo"'),
             (DATA_NAME, "com.apple.ResourceFork"),
@@ -225,8 +243,8 @@ class SignedArchiveFixture(Fixture):
         ):
             require(["missing", f'"{path}"', field, "destination"] in diagnostics,
                     f"Expected a destination diagnostic for {path} and {field}. {output}")
-        print("Direct mounted comparison reported ACL, FinderInfo, resource fork and missing links.",
-              flush=True)
+        print("Direct mounted comparison reported ACL, BSD flags, FinderInfo, resource fork "
+              "and missing links.", flush=True)
 
     def capture_checkpoint(self):
         writer = self.service
@@ -290,11 +308,13 @@ class SignedArchiveFixture(Fixture):
         require_ok(result, "Restoring from the read-only checkpoint")
         restored = target / self.source.name
         payload = restored / DATA_NAME
+        self.record_protected_payload(restored)
         require(payload.read_bytes() == self.data, "Restored data fork differs.")
-        require(os.path.samefile(payload, restored / "alias"), "The restored hard link is split.")
         require((restored / "symlink").is_symlink()
                 and os.readlink(restored / "symlink") == DATA_NAME, "Restored symbolic link differs.")
-        require(self.native.acl(payload) == self.acl, "Restored ordered ACL differs.")
+        for name in (DATA_NAME, "alias"):
+            require(self.native.acl(restored / name) == self.acl,
+                    f"Restored ordered ACL differs at {name}.")
         require(self.native.xattr(payload, b"com.apple.FinderInfo") == FINDER_INFO,
                 "Restored FinderInfo differs.")
         require(self.native.xattr(payload, b"com.apple.ResourceFork") == RESOURCE_FORK,
@@ -308,6 +328,17 @@ class SignedArchiveFixture(Fixture):
         require(self.safe_to_remove and self.service is None and self.reader is None,
                 "Only remove the fixture after both test services have exited.")
         self.require_absent()
+        for path, recorded in self.protected_payloads.items():
+            fd = os.open(path, os.O_RDONLY | O_NOFOLLOW_ANY | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                current = os.fstat(fd)
+                require(stat.S_ISREG(current.st_mode) and current.st_uid == os.geteuid()
+                        and os.path.samestat(current, recorded) and current.st_nlink == 2
+                        and current.st_flags == stat.UF_IMMUTABLE,
+                        f"Unexpected protected fixture inode at {path}.")
+                self.metadata.set_flags(fd, current.st_flags & ~stat.UF_IMMUTABLE)
+            finally:
+                os.close(fd)
         shutil.rmtree(self.work)
 
 

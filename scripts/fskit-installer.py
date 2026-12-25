@@ -79,9 +79,9 @@ def sign(item, args, suffix=None):
         "-R=" + requirement, item)
 
 
-def swift(executable, *sources):
+def swift(executable, *arguments):
     run("/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-O", "-parse-as-library",
-        "-target", TARGET, *sources, "-o", executable)
+        "-target", TARGET, *arguments, "-o", executable)
     if pkg.mach_archs(executable) != {"arm64"}:
         raise Error(f"Expected an Apple Silicon executable for {executable.name}")
     loads, rpaths, _, _ = pkg.macho_metadata(executable, "arm64")
@@ -173,7 +173,8 @@ def stage(work, args, ids, profiles):
     contents = payload / "Contents"
     cli = contents / "Helpers/FSKitCLI"
     cli.mkdir()
-    swift(cli / "zfs-fskit", SOURCES / "Foreground.swift", SOURCES / "Compression.swift",
+    swift(cli / "zfs-fskit", "-I", SOURCES / "cli/MacArchiveACL",
+          SOURCES / "Foreground.swift", SOURCES / "Compression.swift",
           SOURCES / "cli/TerraCLI.swift", SOURCES / "cli/MacArchive.swift",
           SOURCES / "cli/MacLinkPermissions.swift", SOURCES / "cli/MacMetadataCompare.swift")
     tool = args.build_dir / "zfs-fskit-files"

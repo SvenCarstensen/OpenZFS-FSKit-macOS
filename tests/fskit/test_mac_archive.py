@@ -21,6 +21,8 @@ def unlock_fixtures(root):
         for path in (Path(directory), *(Path(directory) / name for name in files)):
             attrs = path.lstat()
             if stat.S_ISLNK(attrs.st_mode):
+                if attrs.st_flags:
+                    os.chflags(path, 0, follow_symlinks=False)
                 continue
             if attrs.st_flags:
                 os.chflags(path, 0)
@@ -70,6 +72,102 @@ def verify_tree(native, source, target):
             assert left.read_bytes() == right.read_bytes(), rel
             for key in (FINDER_INFO, RESOURCE_FORK):
                 assert native.xattr(left, key) == native.xattr(right, key), (rel, key)
+
+
+def assert_hardlink_group(root, paths, flags):
+    members = [(root / rel).lstat() for rel in paths]
+    inode = members[0].st_dev, members[0].st_ino
+    for rel, info in zip(paths, members):
+        assert stat.S_ISREG(info.st_mode), rel
+        assert (info.st_dev, info.st_ino) == inode, rel
+        assert info.st_nlink == len(paths), (rel, info.st_nlink)
+        assert info.st_flags == flags, (rel, info.st_flags, flags)
+    return inode
+
+
+def test_protected_hardlinks(native, root, output, run):
+    source = root / "Geschützte Dateien"
+    first_dir = Path("Geräte") / "Prüfung"
+    second_dir = Path("Ablage") / "Entwürfe"
+    for parent in (first_dir, second_dir):
+        (source / parent).mkdir(parents=True, mode=0o750)
+    chmod_ace(source / first_dir, 0,
+              "everyone allow read,readattr,readextattr,search,file_inherit,directory_inherit")
+
+    groups = (
+        (stat.UF_IMMUTABLE | stat.UF_NODUMP,
+         (first_dir / "Mäßig", second_dir / "Fixierter Verweis", Path("Alias für Prüfung"))),
+        (stat.UF_APPEND | stat.UF_NODUMP,
+         (second_dir / "Änderungen", first_dir / "Angehängter Verweis", Path("Alias für Änderungen"))),
+    )
+    # Both groups have identical data forks and distinct metadata and inodes.
+    data = bytes(range(251)) * 150 + b"\x00same data fork\n"
+    locators = []
+    for index, (flags, paths) in enumerate(groups):
+        primary = source / paths[0]
+        primary.write_bytes(data)
+        primary.chmod(0o640)
+        for alias in paths[1:]:
+            os.link(primary, source / alias)
+        chmod_ace(primary, 0, "everyone deny delete")
+        chmod_ace(primary, 1, "everyone allow read,readattr,readextattr")
+        assert native.acl(primary) is not None, primary
+        finder_info = (b"TEXTttxt" if index == 0 else b"BINAtxtt") + bytes(24)
+        resource_fork = bytes(range(index, 251)) * 4300 + b"resource fork"
+        native.set_xattr(primary, FINDER_INFO, finder_info)
+        native.set_xattr(primary, RESOURCE_FORK, resource_fork)
+        assert native.xattr(primary, FINDER_INFO) == finder_info
+        assert native.xattr(primary, RESOURCE_FORK) == resource_fork
+        locators.append((primary, flags))
+
+    symlink = source / "Symbolischer Verweis"
+    make_symlink_with_acl(native, symlink, str(groups[0][1][1]))
+    os.chflags(symlink, stat.UF_IMMUTABLE, follow_symlinks=False)
+    assert symlink.lstat().st_flags == stat.UF_IMMUTABLE
+    for primary, flags in locators:
+        os.chflags(primary, flags)
+    os.chflags(source / first_dir, stat.UF_IMMUTABLE)
+    os.chflags(source / second_dir, stat.UF_APPEND)
+    assert len({assert_hardlink_group(source, paths, flags) for flags, paths in groups}) == len(groups)
+
+    archive = output / "ProtectedHardlinks.aar"
+    target = output / "ProtectedHardlinksRestore"
+    run("create", source, archive)
+    assert_private(native, archive, 0o600, stat.S_ISREG)
+    run("restore", archive, target)
+    assert_private(native, target, 0o700, stat.S_ISDIR)
+    assert {path.name for path in target.iterdir()} == {source.name}
+    restored = target / source.name
+    verify_tree(native, source, restored)
+    assert len({assert_hardlink_group(restored, paths, flags) for flags, paths in groups}) == len(groups)
+    print("Restored every immutable and append-only hard link, its exact flags and macOS metadata")
+
+
+def test_immutable_hardlink_attribute_denial(native, root, output, run):
+    source = root / "Attribute Denial"
+    members = (Path("Nested/Original"), Path("First Alias"), Path("Nested/Second Alias"))
+    original = source / members[0]
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"immutable hard-link fixture with a writeattr-denying ACL")
+    for rel in members[1:]:
+        os.link(original, source / rel)
+    chmod_ace(original, 0, "everyone deny writeattr")
+    chmod_ace(original, 1, "everyone allow read,readattr,readextattr")
+    saved_acl = native.acl(original)
+    assert saved_acl is not None, original
+    os.chflags(original, stat.UF_IMMUTABLE)
+    assert_hardlink_group(source, members, stat.UF_IMMUTABLE)
+
+    archive = output / "AttributeDenial.aar"
+    target = output / "AttributeDenialRestore"
+    run("create", source, archive)
+    run("restore", archive, target)
+    restored = target / source.name
+    assert_hardlink_group(restored, members, stat.UF_IMMUTABLE)
+    for rel in members:
+        assert native.acl(restored / rel) == saved_acl, (rel, "writeattr-denying ACL differs")
+    verify_tree(native, source, restored)
+    print("Restored immutable hard links with an exact ordered ACL denying attribute writes")
 
 
 def test_volume_root(cli, root):
@@ -283,8 +381,7 @@ def main():
         def run(*args, fail=False):
             proc = subprocess.run([cli, "archive", *args], capture_output=True, text=True,
                                   errors="replace", timeout=60, env={**os.environ, "LC_ALL": "C"})
-            if fail is not None:
-                assert (proc.returncode != 0) == fail, (args, proc.returncode, proc.stdout, proc.stderr)
+            assert (proc.returncode != 0) == fail, (args, proc.returncode, proc.stdout, proc.stderr)
             return proc
 
         chmod_ace(source, 0, "everyone deny delete")
@@ -335,30 +432,8 @@ def main():
         assert_private(native, stage, 0o700, stat.S_ISDIR)
         assert_private(native, stage / "restore", 0o700, stat.S_ISDIR)
 
-        immutable_source = root / "ImmutableHardlink"
-        immutable_source.mkdir()
-        locked = immutable_source / "locked"
-        locked.write_bytes(b"immutable hard-link fixture\n")
-        os.link(locked, immutable_source / "alias")
-        os.chflags(locked, stat.UF_IMMUTABLE)
-        immutable_archive = output / "ImmutableHardlink.aar"
-        immutable_target = output / "ImmutableHardlinkRestore"
-        run("create", immutable_source, immutable_archive)
-        before = set(output.iterdir())
-        result = run("restore", immutable_archive, immutable_target, fail=None)
-        if result.returncode == 0:
-            restored = immutable_target / immutable_source.name
-            verify_tree(native, immutable_source, restored)
-            assert (restored / "locked").stat().st_ino == (restored / "alias").stat().st_ino
-        else:
-            assert "failed to create hard link" in result.stderr, result.stderr
-            assert "Apple Archive extract failed" in result.stderr, result.stderr
-            assert not os.path.lexists(immutable_target)
-            retained_stage, = set(output.iterdir()) - before
-            assert_private(native, retained_stage, 0o700, stat.S_ISDIR)
-            partial = retained_stage / "restore" / immutable_source.name
-            assert any(item.lstat().st_flags & stat.UF_IMMUTABLE for item in partial.iterdir())
-            print("Apple Archive declined the additional immutable hard link before publication")
+        test_protected_hardlinks(native, root, output, run)
+        test_immutable_hardlink_attribute_denial(native, root, output, run)
 
         print("Native tree contents, permissions and ACLs matched for files, directories and symlinks")
         print("Archive, wrapper and retained staging directory were private under an ACL-inheriting parent")

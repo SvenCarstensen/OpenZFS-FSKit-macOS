@@ -437,6 +437,8 @@ zfs-fskit archive restore "/Volumes/POOL/Documents.aar" "/path/to/new-restore"
 
 The example restores the original directory as `/path/to/new-restore/original`. Its enclosing directory is private so the original root can carry an immutable flag or an ACL that denies deletion. The archive carries numeric owners and groups, POSIX modes, ACLs, BSD flags, xattrs, data forks, hard links and symbolic links.
 
+Build 2445 restores all hard-link names before it reapplies immutable or append-only flags. It verifies the staged tree against the archive before publication. This also applies to archives created with build 2444.
+
 Use the FSKit CLI to restore the supplementary symlink permission record. It stores each link's permissions independently of its target. An archive can hold up to 256 MiB of these records. A larger inventory fails during capture. Creation stays on the source filesystem.
 
 Use a stable original and a trusted archive. macOS must permit each ownership and permission change. Use volumes with ownership enabled to preserve distinctions between users. A restore failure reports the staging directory for inspection. ACL identities on the destination Mac must represent the intended principals.
@@ -458,7 +460,7 @@ Ordinary writes preserve the file's POSIX access mode and clear set-user-ID and 
 
 Explicit ownership requests must match the caller and service identities. Directories support the sticky bit. An owner can set or clear `uchg` and `uappnd` on an existing directory in a separate flag change. An immutable directory refuses entry changes. An append-only directory allows new entries and prevents removal or replacement.
 
-On macOS 27, a regular file can gain `uchg` after FSKit reports that its writable access has ended. The operation returns `EBUSY` while a writer may remain through an open descriptor, a hard link or a retained mapping. Builds using the earlier FSKit interface refuse adding `uchg` to a mounted regular file. Adding `uappnd` to mounted regular files returns `ENOTSUP` because the public API does not expose per-descriptor append mode. The mount reports existing flags and refuses new writable opens for files bearing either flag. An authorized owner can clear user flags. System immutable and append-only flags remain protected.
+On macOS 27, an owner can set `uchg` (immutable) or `uappnd` (append-only) on a regular file once its writable descriptors and shared writable mappings have closed. The change returns `EBUSY` while a writer may remain, including through a hard link. Open an append-only file with `O_APPEND`, for example with shell redirection `>>`. Existing bytes remain protected. An owner can clear either user flag. Builds using the earlier FSKit interface refuse to add these flags to regular files.
 
 The public FSKit SDK has no native macOS ACL read/write interface. Finder and rsync therefore cannot install or enforce a custom macOS ACL through the mounted path. The archive and single-file backup commands capture permissions at backup time. A previously omitted ACL requires the original or another backup. See the [Apple developer discussion](https://developer.apple.com/forums/thread/841771).
 

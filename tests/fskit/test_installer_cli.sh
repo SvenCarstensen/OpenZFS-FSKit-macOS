@@ -43,8 +43,9 @@ sources=(
     "$source" "$cli_sources/MacArchive.swift" "$cli_sources/MacLinkPermissions.swift"
     "$cli_sources/MacMetadataCompare.swift" "$foreground" "$compression"
 )
-"${swiftc[@]}" "${sources[@]}" -o "$fixture/production"
-"${swiftc[@]}" -DTESTING "${sources[@]}" -o "$cli"
+cli_imports=(-I "$cli_sources/MacArchiveACL")
+"${swiftc[@]}" "${cli_imports[@]}" "${sources[@]}" -o "$fixture/production"
+"${swiftc[@]}" -DTESTING "${cli_imports[@]}" "${sources[@]}" -o "$cli"
 /usr/bin/xcrun clang -Wall -Wextra -Werror -dynamiclib "$repo/tests/fskit/archive_sync_fault.c" \
     -o "$fixture/archive_sync_fault.dylib"
 (cd "$repo" && python3 -B tests/fskit/test_mac_archive.py "$cli" --sync-faults "$fixture/archive_sync_fault.dylib")

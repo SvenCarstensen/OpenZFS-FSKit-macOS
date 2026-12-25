@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: CDDL-1.0
+import AppleArchive
 import Darwin
 import Foundation
+import MacArchiveACL
+import System
 
 private struct ArchiveError: LocalizedError {
     let errorDescription: String?
@@ -11,16 +14,15 @@ private struct ArchiveError: LocalizedError {
 // Keep the manifest derived from the exact archive used for the restore.
 enum MacArchive {
     private static let fields = "uid,gid,mod,flg,acl,xat,sh2"
-    private static let tool = URL(fileURLWithPath: "/usr/bin/aa")
+    private static let protectionFlags = UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND)
+    private static let aclBlobLimit = 1024 * 1024
 
     private static func execute(_ arguments: [String]) throws {
-        let task = Process()
-        task.executableURL = tool
-        task.arguments = arguments
-        try task.run()
-        task.waitUntilExit()
-        guard task.terminationReason == .exit, task.terminationStatus == 0 else {
-            throw ArchiveError("Apple Archive \(arguments.first ?? "") failed (\(task.terminationStatus)).")
+        // Foundation Process normalizes argv as paths. Manifest selectors need
+        // the exact Unicode bytes recorded in the archive.
+        let task = try runForeground("/usr/bin/aa", arguments, capture: false)
+        guard task.status == 0 else {
+            throw ArchiveError("Apple Archive \(arguments.first ?? "") failed (\(task.status)).")
         }
     }
 
@@ -178,6 +180,162 @@ enum MacArchive {
         return root.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame ? name + "-alt" : name
     }
 
+    private static func decode<T>(_ url: URL, _ body: (ArchiveStream) throws -> T) throws -> T {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw ioError("Could not open Apple Archive stream", url, errno) }
+        defer { close(fd) }
+        return try ArchiveByteStream.withFileStream(fd: FileDescriptor(rawValue: fd), automaticClose: false) { input in
+            try ArchiveByteStream.withDecompressionStream(readingFrom: input) { bytes in
+                try ArchiveStream.withDecodeStream(readingFrom: bytes, body)
+            }
+        }
+    }
+
+    private static func archiveRootName(in manifest: URL) throws -> String {
+        // The archive path can retain a different Unicode spelling from the URL.
+        try decode(manifest) { stream in
+            while let header = try stream.readHeader() {
+                if header.entryType == .directory, let path = header.entryPath,
+                   path.isRelative, path.components.count == 1, let name = path.lastComponent,
+                   name.kind == .regular, let spelling = name.withPlatformString({ String(validatingCString: $0) }) {
+                    return spelling
+                }
+            }
+            throw ArchiveError("Apple Archive manifest has no top-level directory.")
+        }
+    }
+
+    private static func deferredACL(in header: ArchiveHeader) -> Int? {
+        guard header.entryType == .regularFile,
+              header.field(forKey: ArchiveHeader.FieldKey("HLC")) != nil else { return nil }
+        return header.fieldKey.firstIndex(of: ArchiveHeader.FieldKey("ACL"))
+    }
+
+    private static func relativePath(of header: ArchiveHeader) throws -> FilePath {
+        guard let path = header.entryPath, path.isRelative, !path.components.isEmpty,
+              path.components.allSatisfy({ $0.kind == .regular }) else {
+            throw ArchiveError("Invalid metadata path in the Apple Archive manifest.")
+        }
+        return path
+    }
+
+    private static func extract(_ archive: URL, to result: URL) throws {
+        let filter: ArchiveHeader.EntryFilter = { @Sendable message, _, data in
+            if message == .extractAttributes, case .entryAttributes(let attrs) = data,
+               let flags = attrs.flg {
+                // Preserve compression and all unrelated flags in the native extractor.
+                // Only flags that can obstruct later hard links and descendants are delayed.
+                attrs.flg = flags & ~protectionFlags
+            }
+            return message == .extractFail ? .cancel : .ok
+        }
+        do {
+            try decode(archive) { decoder in
+                try ArchiveStream.withExtractStream(extractingTo: FilePath(result.path), selectUsing: filter,
+                                                    flags: [.extractNoAutoDeduplicate, .extractNoAutoSparse]) { extractor in
+                    _ = try ArchiveStream.process(readingFrom: decoder, writingTo: extractor,
+                                                  selectUsing: { @Sendable message, _, data in
+                        // Transfer the data and other metadata first. Replaying a shared
+                        // ACL early can forbid attribute updates through another name.
+                        if message == .processExclude, case .header(let header) = data,
+                           let index = deferredACL(in: header) {
+                            _ = header.remove(at: index)
+                        }
+                        return .ok
+                    })
+                }
+            }
+        } catch {
+            throw ArchiveError("Apple Archive extraction failed at \(result.path). \(error.localizedDescription)")
+        }
+    }
+
+    private static func applyDeferredACLs(from manifest: URL, in result: URL) throws {
+        let directory = open(result.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard directory >= 0 else { throw ioError("Could not open staged restore", result, errno) }
+        defer { close(directory) }
+        let key = ArchiveHeader.FieldKey("ACL")
+        try decode(manifest) { stream in
+            while let header = try stream.readHeader() {
+                guard let index = deferredACL(in: header) else { continue }
+                guard case .blob(_, let size, _) = header[index], size <= aclBlobLimit else {
+                    throw ArchiveError("Invalid hard-link ACL in the Apple Archive manifest.")
+                }
+                if size == 0 { continue }
+                let path = try relativePath(of: header)
+                let url = result.appendingPathComponent(path.string)
+                var bytes = [UInt8](repeating: 0, count: Int(size))
+                try bytes.withUnsafeMutableBytes { try stream.readBlob(key: key, into: $0) }
+                try path.withPlatformString { component in
+                    let fd = openat(directory, component, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+                    guard fd >= 0 else { throw ioError("Could not open archive hard link", url, errno) }
+                    defer { close(fd) }
+                    var opened = stat()
+                    guard fstat(fd, &opened) == 0 else { throw ioError("Could not inspect archive hard link", url, errno) }
+                    guard opened.st_mode & S_IFMT == S_IFREG else {
+                        throw ArchiveError("Expected an archive hard link at \(url.path).")
+                    }
+                    // This path is inside the private, caller-owned staging tree.
+                    let error = bytes.withUnsafeBufferPointer {
+                        fskit_archive_apply_acl(result.path, component, $0.baseAddress, $0.count)
+                    }
+                    guard error == 0 else { throw ioError("Could not restore and verify hard-link ACL", url, error) }
+                    var current = stat()
+                    guard fstatat(directory, component, &current, AT_SYMLINK_NOFOLLOW_ANY) == 0,
+                          current.st_dev == opened.st_dev, current.st_ino == opened.st_ino,
+                          current.st_gen == opened.st_gen, current.st_mode & S_IFMT == S_IFREG else {
+                        throw ArchiveError("Archive hard link changed at \(url.path).")
+                    }
+                }
+            }
+        }
+    }
+
+    private static func applyProtectionFlags(from manifest: URL, in result: URL) throws {
+        let directory = open(result.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard directory >= 0 else { throw ioError("Could not open staged restore", result, errno) }
+        defer { close(directory) }
+        let key = ArchiveHeader.FieldKey("FLG")
+        try decode(manifest) { stream in
+            while let header = try stream.readHeader() {
+                guard let field = header.field(forKey: key) else { continue }
+                guard case .uint(_, let value) = field, let saved = UInt32(exactly: value) else {
+                    throw ArchiveError("Invalid BSD flags in the Apple Archive manifest.")
+                }
+                let deferred = saved & protectionFlags
+                if deferred == 0 { continue }
+                let path = try relativePath(of: header)
+                let options: Int32
+                let kind: mode_t
+                switch header.entryType {
+                case .regularFile: (options, kind) = (O_RDONLY | O_NONBLOCK, S_IFREG)
+                case .directory: (options, kind) = (O_RDONLY | O_DIRECTORY, S_IFDIR)
+                case .link: (options, kind) = (O_EVTONLY | O_SYMLINK, S_IFLNK)
+                default: throw ArchiveError("Unsupported protected archive entry at \(path).")
+                }
+                let url = result.appendingPathComponent(path.string)
+                let fd = path.withPlatformString { openat(directory, $0, options | O_NOFOLLOW_ANY | O_CLOEXEC) }
+                guard fd >= 0 else { throw ioError("Could not open protected archive entry", url, errno) }
+                defer { close(fd) }
+                var current = stat()
+                guard fstat(fd, &current) == 0 else { throw ioError("Could not inspect archive entry", url, errno) }
+                let active = current.st_flags & protectionFlags
+                guard current.st_mode & S_IFMT == kind, active == 0 || active == deferred else {
+                    throw ArchiveError("Conflicting protected archive entry at \(url.path).")
+                }
+                if active == deferred { continue }
+                let restoredFlags = current.st_flags | deferred
+                guard fchflags(fd, restoredFlags) == 0 else {
+                    throw ioError("Could not restore BSD protection flags", url, errno)
+                }
+                guard fstat(fd, &current) == 0 else { throw ioError("Could not verify BSD flags", url, errno) }
+                guard current.st_flags == restoredFlags else {
+                    throw ArchiveError("Restored BSD flags do not match at \(url.path).")
+                }
+            }
+        }
+    }
+
     private static func create(from root: URL, archive: URL, manifest: URL, stage: URL) throws {
         let metadata = stage.appendingPathComponent("metadata")
         try makePrivateDirectory(metadata, in: stage)
@@ -192,8 +350,9 @@ enum MacArchive {
         // Verify from the source itself. Scanning its parent skips a source
         // that is a mount point, such as a whole external volume.
         let relative = stage.appendingPathComponent("source-manifest")
+        let archivedName = try archiveRootName(in: manifest)
         try execute(["convert", "-i", manifest.path, "-o", relative.path,
-                     "-rename", root.lastPathComponent, ""])
+                     "-rename", archivedName, ""])
         try execute(["verify", "-i", relative.path, "-d", root.path, "-x", "-no-ignore-eperm"])
         try execute(["verify", "-i", manifest.path, "-d", metadata.path, "-include-path", name,
                      "-no-ignore-eperm"])
@@ -206,7 +365,7 @@ enum MacArchive {
     private static func restore(from archive: URL, into result: URL, manifest: URL, stage: URL) throws {
         try makePrivateDirectory(result, in: stage)
         try execute(["convert", "-manifest", "-i", archive.path, "-o", manifest.path])
-        try execute(["extract", "-i", archive.path, "-d", result.path, "-no-ignore-eperm"])
+        try extract(archive, to: result)
         let contents = try FileManager.default.contentsOfDirectory(at: result, includingPropertiesForKeys: nil)
         let roots = try contents.filter { url in
             var st = stat()
@@ -221,7 +380,13 @@ enum MacArchive {
         guard lstat(links.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1 else {
             throw ArchiveError("Invalid link permission record.")
         }
-        try execute(["verify", "-i", manifest.path, "-d", result.path, "-include-path", root.lastPathComponent,
+        let archivedName = try archiveRootName(in: manifest)
+        guard archivedName == root.lastPathComponent else {
+            throw ArchiveError("Extracted directory does not match the archive manifest.")
+        }
+        try applyDeferredACLs(from: manifest, in: result)
+        try applyProtectionFlags(from: manifest, in: result)
+        try execute(["verify", "-i", manifest.path, "-d", result.path, "-include-path", archivedName,
                      "-include-path", links.lastPathComponent, "-x", "-no-ignore-eperm"])
         try MacLinkPermissions.restore(root: root, from: links)
         try MacLinkPermissions.verify(root: root, from: links)

@@ -234,6 +234,8 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
 	%D%/installer/cli/MacArchive.swift %D%/installer/cli/MacLinkPermissions.swift \
 	%D%/installer/cli/MacMetadataCompare.swift \
+	%D%/installer/cli/MacArchiveACL/module.modulemap \
+	%D%/installer/cli/MacArchiveACL/MacArchiveACL.h \
 	%D%/installer/menu/Menu.swift %D%/installer/menu/Actions.swift \
 	%D%/installer/menu/PoolState.swift %D%/installer/menu/Sessions.swift \
 	%D%/installer/menu/PoolDetails.swift %D%/installer/menu/CreatePool.swift \

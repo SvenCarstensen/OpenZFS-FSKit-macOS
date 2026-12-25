@@ -35,10 +35,14 @@ reports when the filesystem only supports ordinary synchronization. If an
 error follows publication, the destination may already exist. Inspect that
 path and the retained stage before retrying.
 
-On macOS 27.2.1, Apple Archive can apply the immutable flag to an inode before
-creating its remaining hard links. If extraction fails at an additional link,
-the command reports the Apple Archive error and preserves the partial extraction
-in private staging with the flag set.
+The native archive test restores separate immutable and append-only hard-link
+groups across nested directories with Unicode names. It checks the shared
+inode, exact link count, BSD flags, ordered ACL, data, FinderInfo and resource
+fork for each group. It also verifies protected parent directories and a
+symbolic link with its own immutable flag and ACL. A separate case requires
+an exact ordered ACL that denies attribute writes on an immutable hard link.
+Restore reapplies protection flags after Apple Archive has created the links
+and directories.
 
 `tests/fskit/test_installer_cli.sh` injects synchronization failures in its
 private archive fixtures. It checks refusal before publication, error reporting
@@ -509,8 +513,8 @@ The lab remote test seeds immutable and append-only flags through a private
 socket before mounting the disposable pool. Pass `--protection-seeder PATH`
 when the matching `fskit-remote-test` executable is in a separate build
 directory. The signed checks exercise existing flags, directory protection,
-refusal to add append-only to a regular file, and the lifetime of write access
-before immutability can be set.
+ordinary appends and rejected overwrites on regular files, and the lifetime
+of writable access before a protection flag can be set.
 
 The test checks the mount identity before a direct unmount. It uses
 `diskutil unmount` without `force` only after `EPERM` or `EACCES` and a
@@ -543,8 +547,9 @@ vdevs. It resumes the helper and cleanly exports the original images.
 A separate read-only service then opens the saved checkpoints on a
 private socket. The test verifies that recovery leaves those images
 byte-identical and returns the published archive. After restoring to a
-native directory, it checks the data fork, hard link, symlink, ordered
-ACL, FinderInfo and a resource fork larger than 1 MiB. The CLI comparison
+native directory, it checks the data fork, two names for the immutable
+inode, the symlink, the ordered ACL denying attribute writes, FinderInfo
+and a resource fork larger than 1 MiB. The CLI comparison
 must also succeed. On success the test removes its fixture. On failure it
 reports the retained fixture and any helper still running. Use
 `--work-dir` to select another private APFS workspace.
