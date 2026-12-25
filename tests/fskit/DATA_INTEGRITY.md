@@ -21,6 +21,31 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2444
+
+On the signed 2443 mount a write through an existing descriptor reported
+success after the file became immutable. Closing the descriptor then
+reported EPERM. The failed test did not establish the on-disk contents.
+On macOS 27 the 2444 volume negotiates uncached file data with FSKit on
+open and cache upgrade. The storage service checks the protection flags
+on each write. The signed mount regression checks the original syscall,
+an independent reader, atomic replacement after unlocking, append-only
+writes and the protected contents after read-only reimport.
+
+The archive CLI synchronizes the staged archive or extracted inodes and
+directories, publishes the result exclusively, then synchronizes both
+directories affected by the rename. A failure after publication reports
+the visible destination. Read the reported status before retrying.
+The CLI reports when the destination accepts fsync but lacks a full
+device flush. The native tests also inject errors before and after the
+rename. [Archive tests](test_mac_archive.py)
+
+To verify a copy, run `zfs-fskit compare SOURCE_DIR DESTINATION_DIR`
+on two stable directory trees. A nonzero result identifies differences
+or fields the CLI could not verify. A source ACL on a mounted FSKit
+destination and a volume that ignores ownership have separate diagnostics.
+[Compared metadata](../../cmd/os/macos/ZFSFSKit/installer/README.md#compare-a-copied-directory)
+
 ## Development build 2443
 
 The regular-file RAIDZ1 tests check sticky directories, immutable and
@@ -35,8 +60,9 @@ source, including hard links, dangling symlinks, independent link and
 target ACLs, ordered and inherited directory ACLs, both
 set-ID bits, flags and a resource fork larger than 1 MiB. It verifies
 that a truncated archive cannot publish a restore. Changing a file to a
-different user's UID and editing via a signed build 2443 Finder mount
-still need separate verification. Native ACLs on restored APFS files
+different user's UID still needs separate verification. The subsequent
+signed 2443 write-protection test failed as described above.
+Native ACLs on restored APFS files
 can express rules that the mounted FSKit interface cannot enforce.
 
 ## Development build 2441

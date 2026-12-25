@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2443) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2444) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -155,9 +155,44 @@ A dash or a message in the overview indicates unavailable or stale data.
 For an exported pool, the CLI obtains both counters during its existing
 read-only status check.
 
+### Compare a copied directory
+
+```sh
+~/.local/bin/zfs-fskit compare "$HOME/Documents/Original" "/Volumes/POOL/Original"
+```
+
+Choose the two corresponding directory roots, with no symlinks in the root paths.
+Run the comparison while both trees are stable. The report uses paths relative to
+the selected roots. It checks names, entry types, regular file data, symbolic link
+targets, hard-link counts and relationships, numeric owners and groups, POSIX
+modes, BSD flags, creation and modification times, ACLs, visible extended
+attributes, FinderInfo and resource forks. It reads data and resource forks in
+blocks. The command returns 0 when the checked fields match, 1 for differences or
+anything it could not verify, and 2 for invalid usage.
+
+The report includes unreadable entries, unsupported files and nested mounts.
+A missing or unreadable directory also covers its descendants. Reading a tree
+can update access times. Change times are specific to each filesystem, so the
+comparison excludes both access and change times. Ordinary extended attributes
+and name lists over 16 MiB are reported as unsupported. Enable ownership on both
+volumes to verify numeric owners and groups.
+
+OpenZFS FSKit's mounted path cannot store or expose native ACLs. If a source
+entry has an ACL, the report identifies that entry as unsupported on the
+destination. For a copy that must retain native permissions, create an archive
+from the original and restore it on an ACL-capable volume.
+
 ### Restore macOS permissions
 
 Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture a native directory tree on the mounted pool. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
+
+Build 2444 synchronizes the staged data and the final directory entry. If a
+failure occurs after the final name becomes visible, the CLI reports its path
+and whether synchronization succeeded. Inspect that path before retrying.
+An unsupported full device flush is reported separately. On macOS 27.2.1
+Apple Archive can refuse to recreate a second hard link to an immutable
+file. In that case the restore command reports failure and retains the
+private staging directory.
 
 A compatible standalone pool service also supports `zfs-fskit-files put-mac-full POOL LOCAL_SOURCE NAME` and `zfs-fskit-files get-mac-full POOL NAME LOCAL_TARGET` for single regular files. The full command fails if the source lacks a complete supported record or the target cannot reproduce it. Legacy `get-mac` uses mode 0600 and the stored ACL. The mounted FSKit volume does not implement native macOS ACL enforcement.
 

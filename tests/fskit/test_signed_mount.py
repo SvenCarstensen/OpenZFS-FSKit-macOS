@@ -3,6 +3,7 @@
 """Mount a disposable file pool using an already enabled, developer-signed macOS app."""
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 import errno
 import os
@@ -28,6 +29,13 @@ PAYLOAD_NAME = "signed-mount-payload.bin"
 PAYLOAD_HARDLINK = "signed-mount-payload-hardlink.bin"
 PAYLOAD_MODE = 0o755
 PAYLOAD_FLAGS = stat.UF_HIDDEN | stat.UF_NODUMP
+IMMUTABLE_NAME = "protection-immutable.bin"
+ATOMIC_SAVE_NAME = "protection-atomic-save.bin"
+APPEND_ONLY_NAME = "protection-append-only.bin"
+PROTECTION_ORIGINAL = b"original protected data\n"
+PROTECTION_REPLACEMENT = b"data from an atomic save\n"
+APPEND_BEFORE = b"append descriptor opened before protection\n"
+APPEND_AFTER = b"append descriptor opened after protection\n"
 PAYLOAD_BTIME = (1_500_000_000, 987_654_321)
 # Use microsecond precision for POSIX callers using futimes on macOS.
 PAYLOAD_MTIME_NS = 1_600_000_000_123_456_000
@@ -319,6 +327,129 @@ def verify_bsd_flags(info, expected, name):
     flags = info.st_flags & PAYLOAD_FLAGS
     if flags != expected:
         raise TestError(f"{name!r} has BSD flags {flags:#x}, expected {expected:#x}.")
+
+
+@contextmanager
+def open_protection_file(directory, name, flags):
+    fd = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    try:
+        yield fd
+    except BaseException:
+        # A deferred write error on close must not hide an unexpected pwrite success.
+        try:
+            os.close(fd)
+        except OSError as error:
+            print(f"Closing {name!r} also failed. {error}", file=sys.stderr)
+        raise
+    else:
+        os.close(fd)
+
+
+def verify_protection_file(fd, data, flags):
+    info = os.fstat(fd)
+    actual_flags = info.st_flags & (stat.UF_IMMUTABLE | stat.UF_APPEND)
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.geteuid() or actual_flags != flags
+            or os.pread(fd, len(data) + 1, 0) != data):
+        raise TestError(f"Unexpected protected file state. Mode {info.st_mode:#o}, flags "
+                        f"{actual_flags:#x}, expected flags {flags:#x}.")
+
+
+def write_protection_file(fd, data):
+    if os.write(fd, data) != len(data):
+        raise TestError("A protection fixture write was incomplete.")
+
+
+def expect_protection_denial(label, operation, *args, errors=(errno.EPERM,), **kwargs):
+    try:
+        operation(*args, **kwargs)
+    except OSError as error:
+        if error.errno in errors:
+            return
+        raise TestError(f"{label} returned {error.strerror} ({error.errno}).") from error
+    raise TestError(f"{label} unexpectedly succeeded.")
+
+
+def verify_immutable_and_atomic_save(directory, metadata):
+    create = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    with open_protection_file(directory, ATOMIC_SAVE_NAME, create) as staged:
+        write_protection_file(staged, PROTECTION_REPLACEMENT)
+        os.fsync(staged)
+    with open_protection_file(directory, IMMUTABLE_NAME, create) as writer:
+        write_protection_file(writer, PROTECTION_ORIGINAL)
+        os.fsync(writer)
+        with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as reader:
+            verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
+            metadata.set_flags(writer, stat.UF_IMMUTABLE)
+            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_IMMUTABLE)
+            expect_protection_denial("Immutable overwrite through the existing writer",
+                                     os.pwrite, writer, b"x", 0)
+            expect_protection_denial("Immutable append through the existing writer",
+                                     os.pwrite, writer, b"x", len(PROTECTION_ORIGINAL))
+            expect_protection_denial("Immutable truncate", os.ftruncate, writer, 0)
+            expect_protection_denial("Immutable chmod", os.fchmod, writer, 0o640)
+            # VFS path authorization can return either errno for a namespace operation.
+            entry_errors = (errno.EPERM, errno.EACCES)
+            expect_protection_denial("Immutable rename", os.rename, IMMUTABLE_NAME,
+                                     "protection-moved.bin", src_dir_fd=directory,
+                                     dst_dir_fd=directory, errors=entry_errors)
+            expect_protection_denial("Immutable unlink", os.unlink, IMMUTABLE_NAME,
+                                     dir_fd=directory, errors=entry_errors)
+            expect_protection_denial("Atomic replacement over an immutable destination",
+                                     os.replace, ATOMIC_SAVE_NAME, IMMUTABLE_NAME,
+                                     src_dir_fd=directory, dst_dir_fd=directory,
+                                     errors=entry_errors)
+            verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_IMMUTABLE)
+            os.fsync(writer)
+            metadata.set_flags(writer, 0)
+            verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
+    with open_protection_file(directory, ATOMIC_SAVE_NAME, os.O_RDONLY) as staged:
+        verify_protection_file(staged, PROTECTION_REPLACEMENT, 0)
+    os.replace(ATOMIC_SAVE_NAME, IMMUTABLE_NAME, src_dir_fd=directory, dst_dir_fd=directory)
+    with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDWR) as saved:
+        verify_protection_file(saved, PROTECTION_REPLACEMENT, 0)
+        metadata.set_flags(saved, stat.UF_IMMUTABLE)
+        verify_protection_file(saved, PROTECTION_REPLACEMENT, stat.UF_IMMUTABLE)
+        os.fsync(saved)
+
+
+def verify_append_only(directory, metadata):
+    create = os.O_RDWR | os.O_CREAT | os.O_EXCL
+    append = os.O_WRONLY | os.O_APPEND
+    with (open_protection_file(directory, APPEND_ONLY_NAME, create) as writer,
+          open_protection_file(directory, APPEND_ONLY_NAME, os.O_RDONLY) as reader,
+          open_protection_file(directory, APPEND_ONLY_NAME, append) as existing_appender):
+        write_protection_file(writer, PROTECTION_ORIGINAL)
+        os.fsync(writer)
+        verify_protection_file(reader, PROTECTION_ORIGINAL, 0)
+        metadata.set_flags(writer, stat.UF_APPEND)
+        verify_protection_file(reader, PROTECTION_ORIGINAL, stat.UF_APPEND)
+        expect_protection_denial("Append-only overwrite through the existing writer",
+                                 os.pwrite, writer, b"x", 0)
+        expect_protection_denial("Append-only sparse write through the existing writer",
+                                 os.pwrite, writer, b"x", len(PROTECTION_ORIGINAL) + 1)
+        expect_protection_denial("Append-only truncate", os.ftruncate, writer, 0)
+        expect_protection_denial("Append-only unlink", os.unlink, APPEND_ONLY_NAME,
+                                 dir_fd=directory, errors=(errno.EPERM, errno.EACCES))
+        write_protection_file(existing_appender, APPEND_BEFORE)
+        verify_protection_file(reader, PROTECTION_ORIGINAL + APPEND_BEFORE, stat.UF_APPEND)
+        with open_protection_file(directory, APPEND_ONLY_NAME, append) as new_appender:
+            write_protection_file(new_appender, APPEND_AFTER)
+            os.fsync(new_appender)
+        verify_protection_file(reader, PROTECTION_ORIGINAL + APPEND_BEFORE + APPEND_AFTER,
+                               stat.UF_APPEND)
+
+
+def verify_file_protection(directory, read_only, metadata):
+    if not read_only:
+        verify_immutable_and_atomic_save(directory, metadata)
+        verify_append_only(directory, metadata)
+        return
+    with open_protection_file(directory, IMMUTABLE_NAME, os.O_RDONLY) as immutable:
+        verify_protection_file(immutable, PROTECTION_REPLACEMENT, stat.UF_IMMUTABLE)
+    with open_protection_file(directory, APPEND_ONLY_NAME, os.O_RDONLY) as append_only:
+        verify_protection_file(append_only, PROTECTION_ORIGINAL + APPEND_BEFORE + APPEND_AFTER,
+                               stat.UF_APPEND)
 
 
 def prepare_payload(directory, payload, metadata):
@@ -912,6 +1043,7 @@ class Fixture:
             verify_finder_info_rename(fd, read_only, self.metadata)
             verify_resource_fork_rename(fd, read_only, self.metadata)
             verify_combined_metadata_rename(fd, read_only, self.metadata)
+            verify_file_protection(fd, read_only, self.metadata)
             if read_only:
                 create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
                 try:
@@ -977,7 +1109,8 @@ def main():
                 print(f"Helper PID {fixture.service.pid} remains running. Unmount the test volume "
                       "before stopping it or removing the fixture.", file=sys.stderr)
         return 1
-    print("Signed FSKit mount, payload and link metadata, Unicode names and read-only reimport passed.")
+    print("Signed FSKit mount, file protection, payload and link metadata, Unicode names "
+          "and read-only reimport passed.")
     return 0
 
 

@@ -24,6 +24,24 @@ python3 -B tests/fskit/test_client_crash.py
 
 Pass `--volume-root` to `test_mac_archive.py` to also archive and restore a complete mounted filesystem. This optional case attaches a new read-only APFS image and detaches it after verification.
 
+Archive creation synchronizes the staged archive before publication. Restore
+synchronizes files, symlinks and directories with their restored metadata in
+place. The process needs enough access to open those items for synchronization.
+Both operations synchronize the staging and destination directories after
+adding the final name. They request a full device flush before and after
+publication and report when the filesystem only supports ordinary
+synchronization. If an error follows publication, the destination may already
+exist. Inspect that path and the retained stage before retrying.
+
+On macOS 27.2.1, Apple Archive can apply the immutable flag to an inode before
+creating its remaining hard links. If extraction fails at an additional link,
+the command reports the Apple Archive error and preserves the partial extraction
+in private staging with the flag set.
+
+`tests/fskit/test_installer_cli.sh` injects synchronization failures in its
+private archive fixtures. It checks refusal before publication, error reporting
+after publication and retry after an interrupted synchronization call.
+
 The callback crash test stops its own client or service after two append chunks reach the engine, checks the entire recovered tree, then scrubs and repeats the read-only verification. The endurance client aligns three independent reader threads with each replacement write and verifies each reader's bytes, FinderInfo and resource fork. Previous protocol clients require a matching service.
 
 ## Build 2442 startup checks

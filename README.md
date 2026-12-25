@@ -411,6 +411,21 @@ Larger forks and ambiguous layouts can prevent changes or deletion. Keep
 the original file if a copy program reports any error. The endpoint for
 named streams (`..namedfork/rsrc`) depends on the macOS mount.
 
+### Compare a copied macOS directory tree
+
+```sh
+zfs-fskit compare "/path/to/original" "/Volumes/POOL/original"
+```
+
+Compare the two roots after copying, with both trees stable. The read-only
+command reports differences and inaccessible or unsupported fields by relative
+path. It checks data, the resource fork, FinderInfo and visible extended
+attributes, links, ownership, permissions, flags, and creation and modification
+times. It returns 0 for a match, 1 for differences or incomplete verification,
+and 2 for invalid usage. Source ACLs are reported as unsupported when the target
+is an OpenZFS FSKit mount. Use the archive workflow when native permissions
+need to survive a copy. [Comparison details](cmd/os/macos/ZFSFSKit/installer/README.md#compare-a-copied-directory)
+
 ### Restore a macOS directory tree with its permissions
 
 Build 2443 can store a directory from a native macOS source as an Apple Archive on a mounted pool. Select a new archive outside the source tree. Use a new destination directory on an ACL-capable filesystem for restore. The CLI returns success after comparing the archive manifest with the restored tree.

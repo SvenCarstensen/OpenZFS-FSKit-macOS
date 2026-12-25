@@ -115,6 +115,9 @@ prepare_timestamps_and_flags(FSItemSetAttributesRequest *attrs,
 		const uint32_t sourceFlags = UF_COMPRESSED | UF_TRACKED;
 		if (flags & ~(ZFS_FSKIT_WRITABLE_FLAGS | sourceFlags))
 			return (ENOTSUP);
+		/* Legacy FSKit cannot guarantee synchronous write rejection. */
+		if (!ZFS_FSKIT_HANDLERS && (writable & ZFS_FSKIT_USER_PROTECTION))
+			return (ENOTSUP);
 		/* Compression and document tracking are local to the source. */
 		if (flags == 0 || writable != 0) {
 			change->fields |= ZFS_FSKIT_META_FLAGS;
@@ -600,7 +603,7 @@ struct lookup_attributes {
 	caps.supports2TBFiles = YES;
 	caps.supports64BitObjectIDs = YES;
 	caps.supportsHiddenFiles = _isURLVolume;
-	caps.doesNotSupportImmutableFiles = !_isURLVolume;
+	caps.doesNotSupportImmutableFiles = !_isURLVolume || !ZFS_FSKIT_HANDLERS;
 	/* A bare object number cannot reauthorize an item after reclaim. */
 	caps.supportsPersistentObjectIDs = NO;
 	caps.caseFormat = FSVolumeCaseFormatSensitive;
@@ -920,15 +923,47 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 
 #pragma mark - Open and I/O
 
+- (int)openErrorForItem:(FSItem *)item modes:(FSVolumeOpenModes)modes
+{
+	uint64_t object;
+	@synchronized (self) {
+		BOOL writing = (modes & FSVolumeOpenModesWrite) != 0;
+		int rc = writing ? [self mutationError] : 0;
+		ZFSItem *live = [self liveItem:item];
+		if (rc != 0)
+			return (rc);
+		if (live == nil)
+			return (ESTALE);
+		if (!writing)
+			return (0);
+		object = live.object;
+		dispatch_group_enter(_activeIO);
+	}
+	zfs_item_attrs_t raw = {0};
+	int rc;
+	@try {
+		@synchronized (_ioLocks[object % 64]) {
+			rc = [self statObject:object into:&raw];
+		}
+	} @finally {
+		dispatch_group_leave(_activeIO);
+	}
+	if (rc != 0)
+		return (rc);
+	if (raw.obj_id != object)
+		return (EIO);
+	uint32_t deniedFlags = UF_IMMUTABLE | SF_IMMUTABLE;
+	/* Existing append-only files are writable only with synchronous I/O. */
+	if (!ZFS_FSKIT_HANDLERS)
+		deniedFlags |= UF_APPEND | SF_APPEND;
+	return (raw.flags & deniedFlags ? EPERM : 0);
+}
+
+#if !ZFS_FSKIT_HANDLERS || defined(ZFS_FSKIT_NO_EXTENSION_MAIN)
 - (void)openItem:(FSItem *)item withModes:(FSVolumeOpenModes)modes
     replyHandler:(void (^)(NSError *))reply
 {
-	@synchronized (self) {
-		int rc = (modes & FSVolumeOpenModesWrite) ? [self mutationError] : 0;
-		if (rc == 0 && [self liveItem:item] == nil)
-			rc = ESTALE;
-		reply(posix_error(rc));
-	}
+	reply(posix_error([self openErrorForItem:item modes:modes]));
 }
 
 - (void)closeItem:(FSItem *)item keepingModes:(FSVolumeOpenModes)modes
@@ -938,6 +973,7 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 		reply(posix_error([self liveItem:item] == nil ? ESTALE : 0));
 	}
 }
+#endif
 
 /* A second, advisory metadata request cannot undo a confirmed write or
  * namespace change. On failure report only the ID from the pinned item.
@@ -1956,16 +1992,34 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
 	}];
 }
 
-- (void)openItem:(FSItem *)item withModes:(FSVolumeOpenModes)modes
-         context:(FSContext *)context replyHandler:(void (^)(NSError *))reply
+- (void)openItem:(FSItem *)item modes:(FSVolumeOpenModes)modes
+       cacheMode:(FSDataCacheMode)cacheMode context:(FSContext *)context
+    replyHandler:(void (^)(FSOpenItemResult *, NSError *))reply
 {
-	[self openItem:item withModes:modes replyHandler:reply];
+	int rc = [self openErrorForItem:item modes:modes];
+	/* A cached write can report success before reaching the bridge. Grant
+	 * no cache even to readers, since FSKit can reuse or upgrade an item's
+	 * open state and protection can change while descriptors are live. */
+	FSOpenItemResult *result = rc ? nil : [[FSOpenItemResult alloc]
+	    initWithGrantedCoherency:FSKernelCacheCoherencyTypeNoCache];
+	reply(result, result ? nil : posix_error(rc ?: EIO));
 }
 
-- (void)closeItem:(FSItem *)item keepingModes:(FSVolumeOpenModes)modes
-          context:(FSContext *)context replyHandler:(void (^)(NSError *))reply
+- (void)upgradeItem:(FSItem *)item cacheMode:(FSDataCacheMode)cacheMode
+            context:(FSContext *)context
+       replyHandler:(void (^)(FSUpgradeItemResult *, NSError *))reply
 {
-	[self closeItem:item keepingModes:modes replyHandler:reply];
+	int rc = [self openErrorForItem:item modes:0];
+	FSUpgradeItemResult *result = rc ? nil : [[FSUpgradeItemResult alloc]
+	    initWithGrantedCoherency:FSKernelCacheCoherencyTypeNoCache];
+	reply(result, result ? nil : posix_error(rc ?: EIO));
+}
+
+- (void)closeItem:(FSItem *)item context:(FSContext *)context
+     replyHandler:(void (^)(void))reply
+{
+	/* Item lifetime is managed by reclaim. No cache remains to flush. */
+	reply();
 }
 
 - (void)setVolumeName:(FSFileName *)name context:(FSContext *)context

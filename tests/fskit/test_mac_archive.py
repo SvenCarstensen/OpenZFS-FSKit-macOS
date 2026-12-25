@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: CDDL-1.0
 """Exercise the archive CLI on disposable native directories."""
+import argparse
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -96,10 +97,86 @@ def test_volume_root(cli, root):
             subprocess.run(["/usr/bin/hdiutil", "detach", mount], check=True, stdout=subprocess.DEVNULL)
 
 
+def test_temporary_paths(cli):
+    with tempfile.TemporaryDirectory(dir="/private/tmp", prefix="fskit-archive-") as work:
+        physical = Path(work)
+        alias = Path("/tmp") / physical.name
+        os.chown(physical, -1, os.getgid())
+        source = physical / "Original"
+        source.mkdir()
+        (source / "file").write_bytes(b"synthetic temporary path fixture\n")
+        (source / "link").symlink_to("file")
+        bundle = alias / "Archive.aar"
+        restored = physical / "Restore"
+        subprocess.run([cli, "archive", "create", source, bundle], check=True, timeout=60)
+        subprocess.run([cli, "archive", "restore", bundle, restored], check=True, timeout=60)
+        original = restored / source.name
+        assert (original / "link").readlink() == Path("file")
+        assert (original / "file").read_bytes() == (source / "file").read_bytes()
+        print("Verified archive paths through both /private/tmp and /tmp")
+
+
+def test_sync_failures(cli, fault_library, native, root, source, bundle):
+    def run(operation, original, target, *, fail=False, fault=None, interrupt=False):
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("DYLD_", "FSKIT_TEST_ARCHIVE_SYNC_"))}
+        if fault is not None:
+            env.update(DYLD_INSERT_LIBRARIES=str(fault_library),
+                       FSKIT_TEST_ARCHIVE_SYNC_ROOT=str(target.parent.resolve()),
+                       FSKIT_TEST_ARCHIVE_SYNC_NAME=fault)
+        if interrupt:
+            env["FSKIT_TEST_ARCHIVE_SYNC_INTERRUPT"] = "1"
+        result = subprocess.run([cli, "archive", operation, original, target],
+                                env=env, capture_output=True, text=True, timeout=60)
+        assert (result.returncode != 0) == fail, (operation, target, result.stderr)
+        if fault is not None:
+            code = "EINTR" if interrupt else "EIO"
+            assert result.stderr.count(f"Injected fsync {code} at ") == 1, result.stderr
+        return result.stderr
+
+    for operation, original, entry in (("create", source, "archive"),
+                                       ("restore", bundle, "special")):
+        before = root / f"{operation}-before"
+        before.mkdir()
+        target = before / "result"
+        error = run(operation, original, target, fail=True, fault=entry)
+        assert "Could not synchronize" in error and "Staging directory:" in error, error
+        assert not os.path.lexists(target), target
+        stage, = before.iterdir()
+        assert_private(native, stage, 0o700, stat.S_ISDIR)
+        assert (stage / ("archive" if operation == "create" else "restore")).exists()
+        run(operation, original, target)
+        assert target.exists(), target
+
+        after = root / f"{operation}-after"
+        after.mkdir()
+        target = after / "result"
+        error = run(operation, original, target, fail=True, fault=after.name)
+        assert f"Published at {target}" in error and "Durability could not be confirmed" in error, error
+        assert len(list(after.glob(".zfs-fskit-archive-*"))) == 1
+        if operation == "create":
+            assert_private(native, target, 0o600, stat.S_ISREG)
+            run("restore", target, after / "verification")
+            verify_tree(native, source, after / "verification" / source.name)
+        else:
+            verify_tree(native, source, target / source.name)
+        error = run(operation, original, target, fail=True)
+        assert "Destination already exists" in error, error
+
+    run("create", source, root / "interrupted.aar", fault="archive", interrupt=True)
+    print("Synchronization failures preserve staging before publication and report published paths after it")
+    print("Interrupted synchronization is retried")
+
+
 def main():
-    if sys.argv[2:] not in ([], ["--volume-root"]) or len(sys.argv) < 2 or sys.flags.optimize or os.getuid() == 0:
-        raise RuntimeError("Usage: test_mac_archive.py /path/to/zfs-fskit [--volume-root] (as ordinary user)")
-    cli = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cli", type=Path)
+    parser.add_argument("--volume-root", action="store_true")
+    parser.add_argument("--sync-faults", type=Path, help="test-only fsync interposition library")
+    args = parser.parse_args()
+    if sys.flags.optimize or os.getuid() == 0:
+        parser.error("Run as an ordinary user with assertions enabled")
+    cli = args.cli.resolve(strict=True)
     assert cli.name == "zfs-fskit" and cli.is_file()
     native = NativeMetadata()
     os.umask(0o077)
@@ -108,6 +185,9 @@ def main():
         root = Path(work)
         cleanup.callback(unlock_fixtures, root)
         subprocess.run(["/bin/chmod", "-N", root], check=True)
+        # macOS children inherit the directory's group. Use a group that
+        # allows the ordinary test user to retain the set-group-ID bit.
+        os.chown(root, -1, os.getgid())
         source = root / "Original"
         output = root / "InheritedParent"
         output.mkdir(mode=0o700)
@@ -156,12 +236,16 @@ def main():
         executable.chmod(0o6640)
         assert stat.S_IMODE(executable.stat().st_mode) == 0o6640
         os.chflags(document, stat.UF_HIDDEN | stat.UF_NODUMP)
+        locked = source / "locked"
+        locked.write_bytes(b"immutable file fixture\n")
+        os.chflags(locked, stat.UF_IMMUTABLE)
 
         def run(*args, fail=False):
-            proc = subprocess.run([cli, "archive", *args], capture_output=True, timeout=60)
-            assert (proc.returncode != 0) == fail, (
-                args, proc.returncode, proc.stdout.decode(errors="replace"),
-                proc.stderr.decode(errors="replace"))
+            proc = subprocess.run([cli, "archive", *args], capture_output=True, text=True,
+                                  errors="replace", timeout=60, env={**os.environ, "LC_ALL": "C"})
+            if fail is not None:
+                assert (proc.returncode != 0) == fail, (args, proc.returncode, proc.stdout, proc.stderr)
+            return proc
 
         chmod_ace(source, 0, "everyone deny delete")
         os.chflags(source, stat.UF_IMMUTABLE)
@@ -211,11 +295,39 @@ def main():
         assert_private(native, stage, 0o700, stat.S_ISDIR)
         assert_private(native, stage / "restore", 0o700, stat.S_ISDIR)
 
+        immutable_source = root / "ImmutableHardlink"
+        immutable_source.mkdir()
+        locked = immutable_source / "locked"
+        locked.write_bytes(b"immutable hard-link fixture\n")
+        os.link(locked, immutable_source / "alias")
+        os.chflags(locked, stat.UF_IMMUTABLE)
+        immutable_archive = output / "ImmutableHardlink.aar"
+        immutable_target = output / "ImmutableHardlinkRestore"
+        run("create", immutable_source, immutable_archive)
+        before = set(output.iterdir())
+        result = run("restore", immutable_archive, immutable_target, fail=None)
+        if result.returncode == 0:
+            restored = immutable_target / immutable_source.name
+            verify_tree(native, immutable_source, restored)
+            assert (restored / "locked").stat().st_ino == (restored / "alias").stat().st_ino
+        else:
+            assert "failed to create hard link" in result.stderr, result.stderr
+            assert "Apple Archive extract failed" in result.stderr, result.stderr
+            assert not os.path.lexists(immutable_target)
+            retained_stage, = set(output.iterdir()) - before
+            assert_private(native, retained_stage, 0o700, stat.S_ISDIR)
+            partial = retained_stage / "restore" / immutable_source.name
+            assert any(item.lstat().st_flags & stat.UF_IMMUTABLE for item in partial.iterdir())
+            print("Apple Archive declined the additional immutable hard link before publication")
+
         print("Native tree contents, permissions and ACLs matched for files, directories and symlinks")
         print("Archive, wrapper and retained staging directory were private under an ACL-inheriting parent")
         print("Truncated archive refused before publication")
-        if sys.argv[2:]:
+        test_temporary_paths(cli)
+        if args.volume_root:
             test_volume_root(cli, root)
+        if args.sync_faults:
+            test_sync_failures(cli, args.sync_faults.resolve(strict=True), native, root, source, bundle)
 
 
 if __name__ == "__main__":

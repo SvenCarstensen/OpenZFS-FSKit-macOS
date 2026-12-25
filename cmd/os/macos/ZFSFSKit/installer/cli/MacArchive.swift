@@ -48,12 +48,11 @@ enum MacArchive {
         }
     }
 
-    private static func workDirectory(in parent: URL) throws -> URL {
+    private static func workDirectory(in parent: URL, parentFD: Int32) throws -> (URL, Int32) {
         let url = parent.appendingPathComponent(".zfs-fskit-archive-" + UUID().uuidString)
         try makePrivateDirectory(url, in: parent)
-        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = openat(parentFD, url.lastPathComponent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-        defer { close(fd) }
         do {
             if let unexpected = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
                 acl_free(UnsafeMutableRawPointer(unexpected))
@@ -65,11 +64,76 @@ enum MacArchive {
             guard fstat(fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o777 == 0o700 else {
                 throw ArchiveError("A private staging directory is required.")
             }
-            return url
+            return (url, fd)
         } catch {
-            _ = rmdir(url.path)
+            close(fd)
+            _ = unlinkat(parentFD, url.lastPathComponent, AT_REMOVEDIR)
             throw error
         }
+    }
+
+    private static func ioError(_ action: String, _ url: URL, _ code: Int32) -> ArchiveError {
+        ArchiveError("\(action) at \(url.path): \(String(cString: strerror(code))).")
+    }
+
+    private static func physicalURL(_ url: URL, isDirectory: Bool) throws -> URL {
+        let resolved = try url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw ioError("Invalid path", url, EINVAL) }
+            guard let resolved = realpath(path, nil) else {
+                throw ioError("Could not resolve path", url, errno)
+            }
+            return resolved
+        }
+        defer { free(resolved) }
+        // Foundation's standardization can turn /private/tmp back into /tmp.
+        // Keep the physical path for O_NOFOLLOW_ANY opens by the link manifest.
+        return URL(fileURLWithFileSystemRepresentation: resolved, isDirectory: isDirectory,
+                   relativeTo: nil)
+    }
+
+    private static func sync(_ fd: Int32, _ url: URL) throws {
+        var status: Int32
+        repeat { status = fsync(fd) } while status == -1 && errno == EINTR
+        guard status == 0 else { throw ioError("Could not synchronize", url, errno) }
+    }
+
+    private static func flushDevice(_ fd: Int32, _ url: URL) throws -> Bool {
+        var status: Int32
+        repeat { status = fcntl(fd, F_FULLFSYNC) } while status == -1 && errno == EINTR
+        if status == 0 { return true }
+        let code = errno
+        // A filesystem can implement fsync without the device flush command.
+        if code == ENOTSUP || code == ENOTTY || code == EINVAL { return false }
+        throw ioError("Could not flush the device", url, code)
+    }
+
+    private static func syncRestoreTree(_ url: URL) throws {
+        var expected = stat()
+        guard lstat(url.path, &expected) == 0 else { throw ioError("Could not inspect", url, errno) }
+        let type = expected.st_mode & S_IFMT
+        let flags: Int32
+        switch type {
+        case S_IFDIR: flags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY
+        case S_IFREG: flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+        case S_IFLNK: flags = O_RDONLY | O_SYMLINK
+        default: throw ArchiveError("Cannot synchronize an unsupported item at \(url.path).")
+        }
+        let fd = open(url.path, flags | O_CLOEXEC)
+        guard fd >= 0 else { throw ioError("Could not open for synchronization", url, errno) }
+        defer { close(fd) }
+        var current = stat()
+        guard fstat(fd, &current) == 0 else { throw ioError("Could not inspect", url, errno) }
+        guard current.st_dev == expected.st_dev, current.st_ino == expected.st_ino,
+              current.st_mode & S_IFMT == type else {
+            throw ArchiveError("Staged item changed before synchronization at \(url.path).")
+        }
+        if type == S_IFDIR {
+            for entry in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                try syncRestoreTree(entry)
+            }
+        }
+        // Flush each inode after metadata restoration, then its parent entry.
+        try sync(fd, url)
     }
 
     private static func checkDestinationOutside(_ parent: URL, source: stat) throws {
@@ -152,51 +216,97 @@ enum MacArchive {
         let source = URL(fileURLWithPath: args[1]).standardizedFileURL
         let target = URL(fileURLWithPath: args[2]).standardizedFileURL
         guard !target.lastPathComponent.isEmpty, target.path != "/" else { throw POSIXError(.EINVAL) }
-        let parent = target.deletingLastPathComponent().resolvingSymlinksInPath()
+        let parent = try physicalURL(target.deletingLastPathComponent(), isDirectory: true)
         let final = parent.appendingPathComponent(target.lastPathComponent)
         var st = stat()
         guard lstat(source.path, &st) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         guard st.st_mode & S_IFMT == (isCreation ? S_IFDIR : S_IFREG) else {
             throw ArchiveError("Select a source directory for create or a regular archive file for restore.")
         }
-        let canonical = source.resolvingSymlinksInPath()
+        let canonical = try physicalURL(source, isDirectory: isCreation)
         if isCreation { try checkDestinationOutside(parent, source: st) }
         let previousMask = umask(0o077)
         defer { umask(previousMask) }
-        guard lstat(final.path, &st) != 0, errno == ENOENT else { throw POSIXError(.EEXIST) }
-        let stage = try workDirectory(in: parent)
+        let parentFD = open(parent.path, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard parentFD >= 0 else { throw ioError("Could not open destination parent", parent, errno) }
+        defer { close(parentFD) }
+        guard fstatat(parentFD, final.lastPathComponent, &st, AT_SYMLINK_NOFOLLOW) != 0 else {
+            throw ioError("Destination already exists", final, EEXIST)
+        }
+        guard errno == ENOENT else { throw ioError("Could not inspect destination", final, errno) }
+        let (stage, stageFD) = try workDirectory(in: parent, parentFD: parentFD)
+        defer { close(stageFD) }
         let manifest = stage.appendingPathComponent("manifest")
         // Publish the enclosing restore directory. The tree root itself can have
         // a delete-denying ACL or an immutable flag that forbids a rename.
         let result = stage.appendingPathComponent(isCreation ? "archive" : "restore")
+        var archiveFD: Int32?
+        defer { if let archiveFD { close(archiveFD) } }
+        var published = false
+        let fullFlushBeforePublish: Bool
+        let fullFlushAfterPublish: Bool
+        var stagingLinkError: ArchiveError?
         do {
             if isCreation {
                 try create(from: canonical, archive: result, manifest: manifest, stage: stage)
-                let fd = open(result.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
-                guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
-                defer { close(fd) }
+                let fd = openat(stageFD, result.lastPathComponent, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+                guard fd >= 0 else { throw ioError("Could not open staged archive", result, errno) }
+                archiveFD = fd
                 guard fchmod(fd, 0o600) == 0, fstat(fd, &st) == 0,
                       st.st_mode & 0o7777 == 0o600, st.st_uid == geteuid() else {
                     throw ArchiveError("The archive must have owner-only read/write access.")
                 }
-                guard fsync(fd) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+                try sync(fd, result)
             } else {
                 try restore(from: canonical, into: result, manifest: manifest, stage: stage)
+                try syncRestoreTree(result)
             }
-            if renameatx_np(AT_FDCWD, result.path, AT_FDCWD, final.path, UInt32(RENAME_EXCL)) != 0 {
+            try sync(stageFD, stage)
+            fullFlushBeforePublish = try flushDevice(stageFD, stage)
+            let resultName = result.lastPathComponent
+            let finalName = final.lastPathComponent
+            if renameatx_np(stageFD, resultName, parentFD, finalName, UInt32(RENAME_EXCL)) != 0 {
                 let code = errno
                 // Use a hard link to publish a regular file exclusively on
                 // filesystems without exclusive rename.
-                guard isCreation && code == ENOTSUP else { throw POSIXError(.init(rawValue: code) ?? .EIO) }
-                guard link(result.path, final.path) == 0, unlink(result.path) == 0 else {
-                    throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                guard let archiveFD, code == ENOTSUP else {
+                    throw ioError("Could not publish", final, code)
                 }
+                guard linkat(stageFD, resultName, parentFD, finalName, 0) == 0 else {
+                    throw ioError("Could not publish", final, errno)
+                }
+                published = true
+                if unlinkat(stageFD, resultName, 0) != 0 {
+                    stagingLinkError = ioError("Could not remove staging link", result, errno)
+                }
+                try sync(archiveFD, final)
             }
+            published = true
+            // A cross-directory rename modifies both directories.
+            try sync(stageFD, stage)
+            try sync(parentFD, parent)
+            fullFlushAfterPublish = try flushDevice(parentFD, parent)
         } catch {
             // Preserve a partial tree and any restored protection flags for inspection.
+            if published {
+                throw ArchiveError("\(error.localizedDescription) Published at \(final.path). Durability could not be confirmed. Staging directory: \(stage.path)")
+            }
             throw ArchiveError("\(error.localizedDescription) Staging directory: \(stage.path)")
         }
-        try FileManager.default.removeItem(at: manifest)
-        guard rmdir(stage.path) == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        if !fullFlushBeforePublish || !fullFlushAfterPublish {
+            let message = "Published and synchronized at \(final.path). The destination does not support a full device flush.\n"
+            FileHandle.standardError.write(Data(message.utf8))
+        }
+        do {
+            if let stagingLinkError { throw stagingLinkError }
+            guard unlinkat(stageFD, manifest.lastPathComponent, 0) == 0 else {
+                throw ioError("Could not remove staging manifest", manifest, errno)
+            }
+            guard unlinkat(parentFD, stage.lastPathComponent, AT_REMOVEDIR) == 0 else {
+                throw ioError("Could not remove staging directory", stage, errno)
+            }
+        } catch {
+            throw ArchiveError("\(error.localizedDescription) Published and synchronized at \(final.path). Staging directory: \(stage.path)")
+        }
     }
 }

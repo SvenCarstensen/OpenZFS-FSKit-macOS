@@ -175,7 +175,7 @@ def stage(work, args, ids, profiles):
     cli.mkdir()
     swift(cli / "zfs-fskit", SOURCES / "Foreground.swift", SOURCES / "Compression.swift",
           SOURCES / "cli/TerraCLI.swift", SOURCES / "cli/MacArchive.swift",
-          SOURCES / "cli/MacLinkPermissions.swift")
+          SOURCES / "cli/MacLinkPermissions.swift", SOURCES / "cli/MacMetadataCompare.swift")
     tool = args.build_dir / "zfs-fskit-files"
     if not pkg.has_compiled_group(tool, args.app_group):
         raise Error("Rebuild zfs-fskit-files with the matching FSKIT_APP_GROUP")

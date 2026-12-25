@@ -219,7 +219,8 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/README.md tests/fskit/DATA_INTEGRITY.md \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
 	tests/fskit/test_mac_metadata.py tests/fskit/test_mac_restore.py \
-	tests/fskit/test_mac_archive.py tests/fskit/test_mac_permissions.py \
+	tests/fskit/test_mac_archive.py tests/fskit/archive_sync_fault.c tests/fskit/test_mac_permissions.py \
+	tests/fskit/test_mac_metadata_compare.py \
 	tests/fskit/client_crash.mk tests/fskit/client_crash.m \
 	tests/fskit/client_crash_service.c tests/fskit/test_client_crash.py \
 	tests/fskit/test_package.sh tests/fskit/test_package_profiles.py \
@@ -231,6 +232,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/UIStrings.swift %D%/installer/PoolIllustration.swift \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
 	%D%/installer/cli/MacArchive.swift %D%/installer/cli/MacLinkPermissions.swift \
+	%D%/installer/cli/MacMetadataCompare.swift \
 	%D%/installer/menu/Menu.swift %D%/installer/menu/Actions.swift \
 	%D%/installer/menu/PoolState.swift %D%/installer/menu/Sessions.swift \
 	%D%/installer/menu/PoolDetails.swift %D%/installer/menu/CreatePool.swift \

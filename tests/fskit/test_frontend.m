@@ -206,7 +206,7 @@ zfs_fskit_remote_getattr(zfs_fskit_remote_t *remote, uint64_t object,
 		return (error);
 	}
 	struct fixture_parallel_writes *writes = remote->parallel_writes;
-	if (writes != NULL) {
+	if (writes != NULL && writes->getattr_entered != NULL) {
 		assert(object == root_object);
 		dispatch_semaphore_signal(writes->getattr_entered);
 		wait_for_event(writes->getattr_release, "getattr release");
@@ -825,9 +825,28 @@ test_url(FSTaskOptions *options)
 			assert(err == nil && [attrs isValid:FSItemAttributeSupportsLimitedXAttrs]);
 			assert(!attrs.supportsLimitedXAttrs);
 		}];
+#if ZFS_FSKIT_HANDLERS
+		FSContext *context = (FSContext *)[FixtureOperationContext new];
+		[zvol openItem:root modes:FSVolumeOpenModesRead
+		    cacheMode:FSDataCacheModeReadWithCache context:context
+		    replyHandler:^(FSOpenItemResult *result, NSError *err) {
+			assert(result != nil && err == nil);
+		}];
+		[zvol upgradeItem:root cacheMode:FSDataCacheModeReadWriteWithCache
+		    context:context replyHandler:^(FSUpgradeItemResult *result, NSError *err) {
+			assert(result != nil && err == nil);
+		}];
+		[zvol openItem:root modes:FSVolumeOpenModesWrite
+		    cacheMode:FSDataCacheModeReadWriteWithCache context:context
+		    replyHandler:^(FSOpenItemResult *result, NSError *err) {
+			assert(result == nil);
+			expect_error(err, EROFS);
+		}];
+#else
 		[zvol openItem:root withModes:FSVolumeOpenModesWrite replyHandler:^(NSError *err) {
 			expect_error(err, EROFS);
 		}];
+#endif
 	}];
 	[fs unloadResource:resource options:options replyHandler:^(NSError *error) {
 		assert(error == nil);
@@ -1486,7 +1505,7 @@ test_set_metadata(FSTaskOptions *options, FSItemType type)
 	set.birthTime = (struct timespec){ .tv_sec = 40 };
 	[volume setAttributes:set onItem:child replyHandler:^(FSItemAttributes *attrs, NSError *error) {
 		assert(attrs == nil);
-		expect_error(error, EPERM);
+		expect_error(error, ZFS_FSKIT_HANDLERS ? EPERM : ENOTSUP);
 	}];
 	assert(set.consumedAttributes == 0 && remote->metadata_count == 2);
 	assert(remote->btime.tv_sec == birth.tv_sec && remote->flags == (UF_NODUMP | UF_HIDDEN));
@@ -1686,7 +1705,8 @@ test_rename_over_reclaim(FSTaskOptions *options)
 	    poolGUID:fixture_guid remote:remote readOnly:NO];
 	FSVolumeSupportedCapabilities *caps = volume.supportedVolumeCapabilities;
 	assert(caps.supports64BitObjectIDs && !caps.supportsPersistentObjectIDs);
-	assert(caps.supportsHiddenFiles && !caps.doesNotSupportImmutableFiles &&
+	assert(caps.supportsHiddenFiles &&
+	    caps.doesNotSupportImmutableFiles == !ZFS_FSKIT_HANDLERS &&
 	    !caps.doesNotSupportSettingFilePermissions && !caps.supportsDocumentID);
 	FSItem *root = activate(volume, options);
 	FSFileName *temporaryName = [FSFileName nameWithString:@"copy-temporary"];

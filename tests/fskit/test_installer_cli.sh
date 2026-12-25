@@ -38,10 +38,17 @@ source="$repo/cmd/os/macos/ZFSFSKit/installer/cli/TerraCLI.swift"
 foreground="$repo/cmd/os/macos/ZFSFSKit/installer/Foreground.swift"
 compression="$repo/cmd/os/macos/ZFSFSKit/installer/Compression.swift"
 swiftc=(/usr/bin/xcrun swiftc -swift-version 6 -target arm64-apple-macos27.0 -warnings-as-errors)
-sources=("$source" "$(dirname "$source")/MacArchive.swift" "$(dirname "$source")/MacLinkPermissions.swift" "$foreground" "$compression")
+cli_sources=$(dirname "$source")
+sources=(
+    "$source" "$cli_sources/MacArchive.swift" "$cli_sources/MacLinkPermissions.swift"
+    "$cli_sources/MacMetadataCompare.swift" "$foreground" "$compression"
+)
 "${swiftc[@]}" "${sources[@]}" -o "$fixture/production"
 "${swiftc[@]}" -DTESTING "${sources[@]}" -o "$cli"
-(cd "$repo" && python3 -B tests/fskit/test_mac_archive.py "$cli")
+/usr/bin/xcrun clang -Wall -Wextra -Werror -dynamiclib "$repo/tests/fskit/archive_sync_fault.c" \
+    -o "$fixture/archive_sync_fault.dylib"
+(cd "$repo" && python3 -B tests/fskit/test_mac_archive.py "$cli" --sync-faults "$fixture/archive_sync_fault.dylib")
+(cd "$repo" && python3 -B tests/fskit/test_mac_metadata_compare.py "$cli")
 
 cat > "$fixture/ForegroundProbe.swift" <<'SWIFT'
 import Darwin

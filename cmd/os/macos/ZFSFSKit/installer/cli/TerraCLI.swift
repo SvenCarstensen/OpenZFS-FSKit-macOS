@@ -596,6 +596,13 @@ private struct Mount: Decodable {
     }
 }
 
+private func mountFromStatFS(_ info: statfs) -> Mount {
+    Mount(source: stringFromCField(info.f_mntfromname), type: stringFromCField(info.f_fstypename),
+          path: stringFromCField(info.f_mntonname), flags: info.f_flags, extendedFlags: info.f_flags_ext,
+          blockSize: info.f_bsize, blocks: info.f_blocks, freeBlocks: info.f_bfree,
+          availableBlocks: info.f_bavail)
+}
+
 private struct BrokerStatus {
     let guid: UInt64
     let layout: PoolLayout
@@ -830,12 +837,7 @@ private struct Runtime {
         guard count > 0, let entries else {
             throw CLIError("Die aktiven Einhängungen konnten nicht abgefragt werden.")
         }
-        mounts = UnsafeBufferPointer(start: entries, count: Int(count)).map { entry in
-            Mount(source: stringFromCField(entry.f_mntfromname), type: stringFromCField(entry.f_fstypename),
-                  path: stringFromCField(entry.f_mntonname), flags: entry.f_flags, extendedFlags: entry.f_flags_ext,
-                  blockSize: entry.f_bsize, blocks: entry.f_blocks, freeBlocks: entry.f_bfree,
-                  availableBlocks: entry.f_bavail)
-        }
+        mounts = UnsafeBufferPointer(start: entries, count: Int(count)).map(mountFromStatFS)
 #endif
         var pools: [String: [Mount]] = [:]
         for entry in mounts {
@@ -1455,6 +1457,7 @@ ZFSFSKit-Kommandozeile für ZFS-Pools auf GPT-Partitionen
   zfs-fskit mount-instructions POOL
   zfs-fskit archive create QUELLORDNER NEUES_ARCHIV
   zfs-fskit archive restore VERTRAUENSWÜRDIGES_ARCHIV NEUER_ORDNER
+  zfs-fskit compare QUELLORDNER ZIELORDNER   Baum und macOS-Metadaten vergleichen
   zfs-fskit inspect POOL     Lokale Registrierung als JSON ausgeben
   zpool status [POOL]        Pool prüfen oder aktive FSKit-Einhängung anzeigen
   zpool list [POOL]          Pool-GUID und geprüfte Gesundheit anzeigen
@@ -1543,6 +1546,9 @@ private func runCLI() throws -> Int32 {
     if executable == "zfs-fskit", args.first == "archive" {
         try MacArchive.run(Array(args.dropFirst()))
         return 0
+    }
+    if executable == "zfs-fskit", args.first == "compare" {
+        return MacMetadataCompare.run(Array(args.dropFirst())) { mountFromStatFS($0).pool != nil }
     }
     let commands = Commands(runtime: try Runtime())
     switch executable {

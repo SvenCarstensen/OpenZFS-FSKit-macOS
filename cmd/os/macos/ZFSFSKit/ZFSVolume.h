@@ -16,7 +16,7 @@ typedef struct zfs_fskit_remote zfs_fskit_remote_t;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000 && __MAC_OS_X_VERSION_MIN_REQUIRED >= 270000
 #define ZFS_FSKIT_HANDLERS 1
 @interface ZFSVolume : FSVolume <FSVolumeHandler, FSVolumeReadWriteHandler,
-    FSVolumeOpenCloseHandler, FSVolumeRenameHandler, FSVolumeXattrHandler>
+    FSVolumeDataCacheHandler, FSVolumeRenameHandler, FSVolumeXattrHandler>
 #else
 #define ZFS_FSKIT_HANDLERS 0
 @interface ZFSVolume : FSVolume <FSVolumeOperations, FSVolumeReadWriteOperations,
