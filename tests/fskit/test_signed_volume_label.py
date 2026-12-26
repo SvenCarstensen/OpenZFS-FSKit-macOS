@@ -4,9 +4,11 @@
 
 import argparse
 import ctypes
+import errno
 import os
 from pathlib import Path
 import re
+import secrets
 import struct
 import subprocess
 import sys
@@ -19,6 +21,7 @@ ATTR_VOL_NAME = 0x00002000
 ATTR_VOL_INFO = 0x80000000
 FSOPT_NOFOLLOW = 0x00000001
 O_NOFOLLOW_ANY = 0x20000000
+PAYLOAD_NAME = b"signed-volume-label-payload.bin"
 
 
 class VolumeLabelFixture(Fixture):
@@ -26,6 +29,7 @@ class VolumeLabelFixture(Fixture):
         super().__init__(base, host, helper, mounts)
         self.url = f"{mounts.scheme}://localhost/{self.pool}"
         self.label = "FSKit Lab 東京 " + self.pool.removeprefix("fskit_smoke_")
+        self.mount_target = None
         self.metadata.libc.setattrlistat.argtypes = [
             ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(AttrList), ctypes.c_void_p,
             ctypes.c_size_t, ctypes.c_uint32,
@@ -60,6 +64,7 @@ class VolumeLabelFixture(Fixture):
         try:
             self.mounts.check_descriptor(fd, mount, self.pool)
             request = AttrList(bitmap_count=ATTR_BIT_MAP_COUNT, volume=ATTR_VOL_INFO | ATTR_VOL_NAME)
+            create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_ANY
             if not read_only:
                 require(self.volume_name(fd, request) == self.pool, "Unexpected initial volume name.")
                 name = self.label.encode("utf-8") + b"\0"
@@ -69,8 +74,27 @@ class VolumeLabelFixture(Fixture):
                     fd, b".", ctypes.byref(request), data, len(data), FSOPT_NOFOLLOW,
                 ), "Rename volume")
                 self.mounts.check_descriptor(fd, mount, self.pool)
+                self.mount_target = mount.target
+                with os.fdopen(os.open(PAYLOAD_NAME, create_flags, 0o600, dir_fd=fd), "wb") as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
             require(self.volume_name(fd, request) == self.label,
                     "macOS did not report the new volume display name.")
+            if read_only:
+                require(mount.target == self.mount_target, "The mount path changed after reimport.")
+                payload_fd = os.open(PAYLOAD_NAME, os.O_RDONLY | O_NOFOLLOW_ANY, dir_fd=fd)
+                with os.fdopen(payload_fd, "rb") as stream:
+                    require(stream.read(len(payload) + 1) == payload,
+                            "The writable payload changed after read-only reimport.")
+                try:
+                    probe = os.open(b"signed-volume-label-readonly-probe.bin", create_flags, 0o600, dir_fd=fd)
+                except OSError as error:
+                    if error.errno != errno.EROFS:
+                        raise TestError(f"Expected EROFS on the read-only mount. {error.strerror}.") from error
+                else:
+                    os.close(probe)
+                    raise TestError("The read-only mount accepted an exclusive create.")
         finally:
             os.close(fd)
 
@@ -95,8 +119,9 @@ def main():
         try:
             fixture.create()
             guid = fixture.pool_guid()
-            fixture.session(read_only=False, payload=None)
-            fixture.session(read_only=True, payload=None)
+            payload = secrets.token_bytes(4097)
+            fixture.session(read_only=False, payload=payload)
+            fixture.session(read_only=True, payload=payload)
             fixture.require_absent()
             require(fixture.pool_guid() == guid, "The stored ZFS pool GUID changed.")
         finally:
@@ -110,7 +135,7 @@ def main():
                 print(f"Helper PID {fixture.service.pid} remains running. Unmount the test volume "
                       "before stopping it or removing the fixture.", file=sys.stderr)
         return 1
-    print("Signed FSKit volume label persisted across export and read-only reimport.")
+    print("Signed FSKit volume label, mount path and payload persisted across read-only reimport.")
     return 0
 
 

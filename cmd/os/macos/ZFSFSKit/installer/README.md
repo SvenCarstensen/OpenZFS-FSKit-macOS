@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2446) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2447) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -80,8 +80,11 @@ the identity and safety checks before opening the devices. The installer does
 not format or repartition media. See [supported layouts](../../../../../README.md#external-drives).
 
 Choose **Change Finder display name…** in the menu to change the label of a
-writable volume for this user. The menu keeps its current mount path in use. After export, a separate offer lets you also change the
-pool name on its drives. **Rename pool…** in the menu opens a native dialog.
+writable volume for this user. The mount path stays in use. On the next import,
+macOS uses the pool name to create the mount point and Finder shows the saved
+label, including when you mount the volume read-only. After export, a separate
+offer lets you also change the pool name on its drives. **Rename pool…** in the
+menu opens a native dialog.
 macOS can ask for device access through its own authorization dialog. If
 automatic startup was configured, the menu offers to set it up for the new
 name. After an interrupted rename, **Complete rename…** verifies the name on

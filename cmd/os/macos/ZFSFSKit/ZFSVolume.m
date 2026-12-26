@@ -272,9 +272,9 @@ struct lookup_attributes {
 {
 	FSVolumeIdentifier *vid = [[FSVolumeIdentifier alloc]
 	    initWithUUID:ZFSPoolUUID(poolGUID)];
-	NSString *label = remote ? ZFSVolumeDisplayName(poolName, poolGUID) : nil;
+	/* FSClient uses the loaded name to create the automatic mount point. */
 	self = [super initWithVolumeID:vid
-	    volumeName:[FSFileName nameWithString:label ?: poolName]];
+	    volumeName:[FSFileName nameWithString:poolName]];
 	if (self) {
 		_activeIO = dispatch_group_create();
 		_deferredAppends = [[NSMutableSet alloc] init];
@@ -630,6 +630,13 @@ struct lookup_attributes {
 	@synchronized (self) {
 		dispatch_group_wait(_activeIO, DISPATCH_TIME_FOREVER);
 		_readOnly |= ZFSReadOnlyMountRequested(options);
+		/* The mount point is ready. FSKit uses the name after this
+		 * callback for the mounted volume's ATTR_VOL_NAME. */
+		if (!_finished && _isURLVolume) {
+			NSString *label = ZFSVolumeDisplayName(_poolName, _poolGUID);
+			if (label != nil)
+				self.name = [FSFileName nameWithString:label];
+		}
 		reply(posix_error(_finished ? ENODEV : 0));
 	}
 }
