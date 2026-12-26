@@ -21,6 +21,47 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2450
+
+A signed, separate FSKit extension ran on arm64 macOS 27.2.1 using fresh
+four-member RAIDZ1 pools backed by regular files. In two cases the test
+stopped its own pool service immediately after POSIX `fsync` returned.
+A read-only reimport recovered the exact 8 MiB + 383 bytes and file mode
+in each case. The first case synchronized an open file. The second
+synchronized a temporary file, replaced an existing file by rename and
+synchronized the parent directory. Only the replacement name remained.
+The four backing images kept the same hashes during recovery.
+[Signed POSIX regression](test_signed_posix_sync.py)
+
+A signed CLI started an online scrub on a mounted pool, read the live scan
+and per-drive counters, and reported completion with zero scan errors.
+A separate read-only import recovered the test write and the completed scan.
+Requests with a different pool GUID and requests to start a scrub on a
+read-only mount were rejected. [Signed online scrub test](test_signed_live_scrub.py)
+
+The graphical archive commands stored a protected, hard-linked file with
+an ordered ACL, FinderInfo and a resource fork larger than 1 MiB. A separate
+read-only checkpoint yielded the same SHA-256 digest for the archive. The
+restored tree on ownership-enabled APFS matched the original. Source and
+restore target must report real ownership. A volume mounted with
+`noowners` can still store the archive file. [Signed archive regression](test_signed_archive.py)
+
+The pool worker refuses to export a suspended pool. If it detects suspension
+during the final export writes and the export cannot return, the worker exits
+with an error and releases its claims on exit. A slow export keeps running
+and the menu reports that confirmation is pending. The menu records a pending
+export for the pool GUID before launching a writable service and clears the
+record after a confirmed export. If the record remains, automatic startup
+waits for an explicit connection. That connection checks the registered
+pool read-only before enabling writes.
+
+The [disk fixture](test_disk_pool.c) injects a returned flush failure on
+simulated raw devices and a separate `fsync` failure on an ordinary file
+vdev. Both operations fail synchronization and export. A fresh read-only
+import verifies the previously synchronized data. The [service fixture](test_rpc_write_stream.c)
+checks that a slow export can finish and that a stalled, suspended export
+exits with an error.
+
 ## Development build 2445
 
 In each of three runs of the signed build on macOS 27.2.1, six concurrent
@@ -375,8 +416,10 @@ The private protocol changed. The update does not rewrite existing files.
   privileged permission bits are outside this operation. A request to resize
   and set these metadata fields together fails before either change. Native
   resource fork support and arbitrary extended attributes remain incomplete.
-- A completed write may still be buffered. The service crash and volatile
-  cache tests cover selected points before and after a sync acknowledgment.
+- A completed application write can still reside in the macOS buffer cache.
+  The signed POSIX tests above cover an explicit file or directory sync. They
+  do not measure error delivery through every application or memory mapping.
+  The service crash and volatile cache tests exercise specific sync boundaries.
   They keep the host running. Actual power loss, controller firmware,
   disconnects and partial sector writes need separate hardware testing.
   A blocked device can delay a transaction or export.

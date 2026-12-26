@@ -46,6 +46,9 @@ static enum { INTERRUPTED, REGULAR, MIXED } mode;
 static const char *const images[FSKIT_TEST_DISKS] = {
 	"vdev-0.img", "vdev-1.img", "vdev-2.img", "vdev-3.img"
 };
+static const char *const file_images[FSKIT_TEST_DISKS] = {
+	"file-0.img", "file-1.img", "file-2.img", "file-3.img"
+};
 static const char replacement_image[] = "vdev-4.img";
 static const size_t rebuild_order[] = { FSKIT_TEST_DISKS, 2, 0, 3 };
 static const off_t image_size = 128 * 1024 * 1024;
@@ -197,6 +200,110 @@ verify_readonly(void)
 	    EROFS);
 	CHECK(zfs_fskit_create(pool, root, "reject", S_IFREG | 0600,
 	    getuid(), getgid(), &obj), EROFS);
+}
+
+static int
+suspend_export(const char *directory, bool file_backed)
+{
+	int dirfd = open_test_directory(directory);
+	const char *paths[FSKIT_TEST_DISKS];
+	char absolute[FSKIT_TEST_DISKS][MAXPATHLEN];
+	int fds[FSKIT_TEST_DISKS];
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++) {
+		const char *image = file_backed ? file_images[i] : images[i];
+		fds[i] = openat(dirfd, image, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+		REQUIRE(fds[i] >= 0);
+		if (file_backed) {
+			REQUIRE(fcntl(fds[i], F_GETPATH, absolute[i]) == 0);
+			paths[i] = absolute[i];
+		} else {
+			register_simulated_disk(i, fds[i]);
+			paths[i] = fskit_test_disk_path(i);
+		}
+	}
+	REQUIRE(close(dirfd) == 0);
+	CHECK(fskit_pool_init(), 0);
+	if (file_backed) {
+		CHECK(fskit_pool_import(pool, paths), 0);
+		CHECK(fskit_test_file_fail_flush(fds[0]), 0);
+	} else {
+		CHECK(fskit_pool_open_disks(pool, paths, fds, 0, 0), 0);
+		fskit_test_disk_fail_flush(0);
+	}
+	verify_payload();
+	uint64_t root, obj;
+	CHECK(zfs_fskit_root_obj(pool, &root), 0);
+	CHECK(zfs_fskit_create(pool, root, "unsynced", S_IFREG | 0600,
+	    getuid(), getgid(), &obj), 0);
+	int error = zfs_fskit_sync(pool);
+	REQUIRE(error == ESHUTDOWN || error == EIO);
+	CHECK(fskit_pool_export(pool), ESHUTDOWN);
+	/* An unexported worker terminates without unloading the suspended SPA. */
+	_exit(EXIT_SUCCESS);
+}
+
+static void
+start_suspended_export(char *executable, char *directory, bool file_backed)
+{
+	char raw_option[] = "--suspend-export";
+	char file_option[] = "--suspend-file-export";
+	char *option = file_backed ? file_option : raw_option;
+	char *args[] = { executable, option, directory, (char *)pool, NULL };
+	pid_t child, waited;
+	int status;
+	CHECK(posix_spawnp(&child, executable, NULL, NULL, args, environ), 0);
+	do {
+		waited = waitpid(child, &status, 0);
+	} while (waited == -1 && errno == EINTR);
+	REQUIRE(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void
+check_suspended_export(char *executable, char *directory,
+    const char *const paths[FSKIT_TEST_DISKS], uint64_t guid)
+{
+	start_suspended_export(executable, directory, false);
+	int dirfd = open_test_directory(directory);
+	int fds[FSKIT_TEST_DISKS];
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++) {
+		fds[i] = openat(dirfd, images[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		REQUIRE(fds[i] >= 0);
+	}
+	REQUIRE(close(dirfd) == 0);
+	uint64_t writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_open_disks_readonly_checked(pool, paths, fds, guid), 0);
+	verify_readonly();
+	CHECK(fskit_pool_export(pool), 0);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++)
+		REQUIRE(close(fds[i]) == 0);
+	puts("Suspended export refused. A read-only recovery preserved the synced payload.");
+}
+
+static void
+check_file_flush_failure(char *executable, char *directory, int dirfd)
+{
+	char absolute[FSKIT_TEST_DISKS][MAXPATHLEN];
+	const char *paths[FSKIT_TEST_DISKS];
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++) {
+		int fd = openat(dirfd, file_images[i], O_CREAT | O_EXCL | O_RDWR |
+		    O_NOFOLLOW | O_CLOEXEC, 0600);
+		REQUIRE(fd >= 0);
+		REQUIRE(ftruncate(fd, image_size) == 0);
+		REQUIRE(fcntl(fd, F_GETPATH, absolute[i]) == 0);
+		REQUIRE(close(fd) == 0);
+		paths[i] = absolute[i];
+	}
+	CHECK(fskit_pool_create(pool, paths), 0);
+	write_payload();
+	CHECK(fskit_pool_export(pool), 0);
+	start_suspended_export(executable, directory, true);
+	CHECK(fskit_pool_import_readonly(pool, paths), 0);
+	verify_readonly();
+	CHECK(fskit_pool_export(pool), 0);
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++)
+		REQUIRE(unlinkat(dirfd, file_images[i], 0) == 0);
+	puts("File leaf fsync EIO failed sync and export. The synced payload survived.");
 }
 
 static void
@@ -641,6 +748,12 @@ main(int argc, char **argv)
 		pool = argv[3];
 		return (interrupt_rebuild(argv[2], argv[4]));
 	}
+	if (argc == 4 && (strcmp(argv[1], "--suspend-export") == 0 ||
+	    strcmp(argv[1], "--suspend-file-export") == 0)) {
+		pool = argv[3];
+		alarm(15);
+		return (suspend_export(argv[2], strcmp(argv[1], "--suspend-file-export") == 0));
+	}
 	if (argc == 3 && strcmp(argv[2], "regular") == 0) {
 		mode = REGULAR;
 	} else if (argc == 3 && strcmp(argv[2], "mixed") == 0) {
@@ -683,6 +796,10 @@ main(int argc, char **argv)
 	CHECK(fskit_pool_wait(pool, ZPOOL_WAIT_SCRUB), 0);
 	CHECK(fskit_pool_replace(pool, paths[0], paths[1]), ENOTSUP);
 	CHECK(fskit_pool_export(pool), 0);
+	if (mode == REGULAR) {
+		check_suspended_export(argv[0], argv[1], paths, guid);
+		check_file_flush_failure(argv[0], argv[1], dirfd);
+	}
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 1, 0), EEXIST);
 
 	fskit_test_disk_renumber();

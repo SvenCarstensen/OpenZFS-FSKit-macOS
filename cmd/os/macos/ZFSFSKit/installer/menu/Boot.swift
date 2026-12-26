@@ -321,13 +321,27 @@ struct BootPlan: Sendable {
 
     // Only an explicit user action can re-arm the login worker in the same boot.
     func reconnect() throws {
-        do {
+        let recover = try {
             let fd = try openPoolLock()
             defer { close(fd) }
             guard try Self.lockIfAvailable(fd), installed, try Mounted.all().isEmpty else {
                 throw PoolFailure("OpenZFS – configuration")
             }
-            if unlink(marker.path) != 0 && errno != ENOENT { throw PoolFailure("OpenZFS – session") }
+            let activity = try? Catalog.read(Catalog.statusFile(record.pool), as: Activity.self)
+            let requiresCheck = try Catalog.exportPending(record) ||
+                (activity?.guid == record.guid && activity?.exportUnconfirmed == true)
+            if !requiresCheck && unlink(marker.path) != 0 && errno != ENOENT {
+                throw PoolFailure("OpenZFS – session")
+            }
+            return requiresCheck
+        }()
+        if recover {
+            // The one-time worker uses a checked read-only import before
+            // enabling writes. It retains the marker until clean export.
+            if case .failed(let reason) = try ManualMount.start(record).waitForStartup() {
+                throw PoolFailure(reason)
+            }
+            return
         }
         if managed {
             try AccessPlan.refreshStartupAgents(starting: true, expecting: record)
@@ -381,7 +395,7 @@ struct BootPlan: Sendable {
         if row?.mount != nil { return .mounted }
         if pending != nil { return .blocked }
         guard let row else { return .retry }
-        guard row.record == record, !row.mismatch else { return .blocked }
+        guard row.record == record, !row.mismatch, row.activity?.exportUnconfirmed != true else { return .blocked }
         return eligible(row, record: record, pending: pending) ? .ready : .retry
     }
 
@@ -513,6 +527,10 @@ struct BootPlan: Sendable {
                 if try lockIfAvailable(fd) {
                     defer { _ = flock(fd, LOCK_UN) }
                     if try importReserved(at: plan.marker, session: boot) { continue }
+                    if try Catalog.exportPending(record) {
+                        log.error("Automatic mount blocked by an unconfirmed export")
+                        return
+                    }
                     let scan = try? Catalog.scan(startupFor: record)
                     scannedWhileWaiting = true
                     let row = scan?.rows.first(where: { $0.pool == name })
@@ -521,6 +539,10 @@ struct BootPlan: Sendable {
                     case .mounted:
                         return
                     case .blocked:
+                        if row?.activity?.exportUnconfirmed == true {
+                            log.error("Automatic mount blocked by an unconfirmed export")
+                            return
+                        }
                         waitingForModule = false
                         probe = nil
                         break attempts
@@ -544,7 +566,7 @@ struct BootPlan: Sendable {
                             log.notice("An approved drive became unavailable during the read-only status check")
                             ready = current.ready
                         } catch {
-                            try? session.note("mount", "failed")
+                            session.noteFailure(error)
                             throw error
                         }
                     }

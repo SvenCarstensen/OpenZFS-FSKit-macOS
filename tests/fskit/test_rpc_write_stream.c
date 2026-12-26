@@ -26,11 +26,19 @@ int fskit_service_main(int, char **);
 #define zfs_fskit_getattr mock_getattr
 #define zfs_fskit_reclaim mock_reclaim
 #define zfs_fskit_sync mock_sync
+#define zfs_fskit_sync_committed mock_sync_committed
 #define	zfs_fskit_root_compression mock_root_compression
 #define	fskit_pool_status mock_pool_status
+#define	fskit_pool_export mock_pool_export
+#define	fskit_pool_export_suspended mock_pool_export_suspended
 #include "../../cmd/os/macos/zfsd/fskit_service.c"
+#include <spawn.h>
+#include <sys/wait.h>
+#undef fskit_pool_export_suspended
+#undef fskit_pool_export
 #undef fskit_pool_status
 #undef zfs_fskit_root_compression
+#undef zfs_fskit_sync_committed
 #undef zfs_fskit_sync
 #undef zfs_fskit_reclaim
 #undef zfs_fskit_getattr
@@ -48,6 +56,48 @@ static int getattr_error = ESTALE;
 static int reclaim_error;
 static int root_compression_error;
 static nvlist_t *pool_config;
+extern char **environ;
+
+int
+mock_pool_export(const char *pool)
+{
+	if (strcmp(pool, "stalled-suspended") == 0) {
+		for (;;)
+			pause();
+	}
+	if (strcmp(pool, "slow") == 0) {
+		usleep(100000);
+		return (0);
+	}
+	return (strcmp(pool, "healthy") == 0 ? 0 : ESHUTDOWN);
+}
+
+boolean_t
+mock_pool_export_suspended(const char *pool)
+{
+	return (strcmp(pool, "stalled-suspended") == 0);
+}
+
+static void
+test_export_watchdog(char *executable)
+{
+	CHECK(export_pool("healthy", NSEC_PER_SEC) == 0 && !export_unconfirmed);
+	CHECK(export_pool("slow", 10 * NSEC_PER_MSEC) == 0 && !export_unconfirmed);
+	CHECK(export_pool("suspended", NSEC_PER_SEC) == ESHUTDOWN &&
+	    export_unconfirmed);
+	export_unconfirmed = false;
+
+	char option[] = "--export-timeout";
+	char *args[] = { executable, option, NULL };
+	pid_t child, waited;
+	int status;
+	CHECK(posix_spawnp(&child, executable, NULL, NULL, args, environ) == 0);
+	do {
+		waited = waitpid(child, &status, 0);
+	} while (waited == -1 && errno == EINTR);
+	CHECK(waited == child && WIFEXITED(status) &&
+	    WEXITSTATUS(status) == EXIT_FAILURE);
+}
 
 int
 mock_getattr(const char *pool, uint64_t obj, zfs_item_attrs_t *attrs)
@@ -156,10 +206,23 @@ static struct {
 	pthread_mutex_t lock;
 	pthread_cond_t changed;
 	enum test_mode mode;
-	size_t calls;
-	bool allow_first, allow_last;
+	size_t calls, commit_waits;
+	bool allow_first, allow_last, allow_sync;
 } backend = { .lock = PTHREAD_MUTEX_INITIALIZER,
     .changed = PTHREAD_COND_INITIALIZER };
+
+int
+mock_sync_committed(const char *pool)
+{
+	CHECK(!strcmp(pool, "mock"));
+	pthread_mutex_lock(&backend.lock);
+	backend.commit_waits++;
+	pthread_cond_broadcast(&backend.changed);
+	while (!backend.allow_sync)
+		pthread_cond_wait(&backend.changed, &backend.lock);
+	pthread_mutex_unlock(&backend.lock);
+	return (ESHUTDOWN);
+}
 
 int
 mock_write(const char *pool, uint64_t object, off_t offset, size_t length,
@@ -277,13 +340,14 @@ test_metadata_framing(void)
 }
 
 static void
-test_write_stream(enum test_mode mode)
+test_write_stream(enum test_mode mode, bool sync_mutations)
 {
 	const size_t length = 2 * FSR_MAX_WRITE + TAIL;
 	const size_t slot_size = WRITE_STREAM_BUFFERS * FSR_MAX_WRITE;
 	struct service_fixture fixture = {
 		.window = { .lock = PTHREAD_MUTEX_INITIALIZER,
-		    .changed = PTHREAD_COND_INITIALIZER },
+		    .changed = PTHREAD_COND_INITIALIZER,
+		    .sync_mutations = sync_mutations },
 		.handle = { .id = OBJECT },
 		.requests = mode == ABORT ? 1 : 2
 	};
@@ -296,8 +360,8 @@ test_write_stream(enum test_mode mode)
 	    offsetof(struct handle, node));
 	avl_add(&fixture.handles, &fixture.handle);
 	backend.mode = mode;
-	backend.calls = 0;
-	backend.allow_first = backend.allow_last = false;
+	backend.calls = backend.commit_waits = 0;
+	backend.allow_first = backend.allow_last = backend.allow_sync = false;
 
 	int sockets[2], on = 1;
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
@@ -371,13 +435,24 @@ test_write_stream(enum test_mode mode)
 		size_t count = mode == COMPLETE ? length : PARTIAL;
 		if (mode == ERROR)
 			count += FSR_MAX_WRITE;
-		check_reply(peer, mode == ERROR ? EIO : 0, count);
-		check_reply(peer, 0, 1);
+		if (sync_mutations) {
+			pthread_mutex_lock(&backend.lock);
+			while (backend.commit_waits == 0)
+				pthread_cond_wait(&backend.changed, &backend.lock);
+			withhold_reply(peer);
+			backend.allow_sync = true;
+			pthread_cond_broadcast(&backend.changed);
+			pthread_mutex_unlock(&backend.lock);
+		}
+		int sync_error = sync_mutations ? ESHUTDOWN : 0;
+		check_reply(peer, mode == ERROR ? EIO : sync_error, count);
+		check_reply(peer, sync_error, 1);
 	}
 
 	CHECK(pthread_join(thread, NULL) == 0);
 	CHECK(fixture.error == (mode == ABORT ? ECONNRESET : 0));
 	CHECK(backend.calls == stream_calls[mode] + (mode != ABORT));
+	CHECK(backend.commit_waits == (sync_mutations && mode != ABORT ? 2 : 0));
 	if (mode == ABORT) {
 		char byte;
 		ssize_t n = recv(peer, &byte, 1, MSG_DONTWAIT);
@@ -466,33 +541,44 @@ test_handshake_worker(void)
 	fsr_request_t q = { .version = FSR_VERSION, .op = FSR_PROBE,
 	    .value = 1, .name = "mock" };
 	fsr_reply_t p;
-	bool provenance = true;
+	struct io_window window = { .provenance = true, .sync_mutations = true };
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
 	fail_worker = 1;
 	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
-	CHECK(handshake(pair[1], "mock", 1, false, &provenance) < 0);
+	CHECK(handshake(pair[1], "mock", 1, false, &window, NULL) < 0);
 	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && !p.error);
-	CHECK(fail_worker && provenance && !p.value[2]);
+	CHECK(fail_worker && window.provenance && window.sync_mutations && !p.value[2]);
 	q.op = FSR_OPEN;
 	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
-	CHECK(handshake(pair[1], "mock", 1, false, &provenance) < 0);
+	CHECK(handshake(pair[1], "mock", 1, false, &window, NULL) < 0);
 	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && p.error == EAGAIN);
-	CHECK(!fail_worker && provenance && !p.value[2]);
+	CHECK(!fail_worker && window.provenance && window.sync_mutations && !p.value[2]);
 	close(pair[0]);
 	close(pair[1]);
 
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
 	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
-	CHECK(handshake(pair[1], "mock", 1, false, &provenance) == pair[1]);
+	CHECK(handshake(pair[1], "mock", 1, false, &window, NULL) == pair[1]);
 	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && !p.error);
-	CHECK(!provenance && !p.value[2]);
+	CHECK(!window.provenance && !window.sync_mutations && !p.value[2] && !p.value[3]);
+	q.flags = FSR_OPEN_SYNC_MUTATIONS;
+	CHECK(fsr_send(pair[0], &q, sizeof (q)) == 0);
+	CHECK(handshake(pair[1], "mock", 1, false, &window, NULL) == pair[1]);
+	CHECK(fsr_recv(pair[0], &p, sizeof (p)) == 0 && !p.error);
+	CHECK(!window.provenance && window.sync_mutations && p.value[3] == q.flags);
 	close(pair[0]);
 	close(pair[1]);
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "--export-timeout") == 0) {
+		alarm(5);
+		(void) export_pool("stalled-suspended", 100 * NSEC_PER_MSEC);
+		return (2);
+	}
+	test_export_watchdog(argv[0]);
 	test_handshake_worker();
 	test_pool_health();
 	test_reclaim_handle(ENOENT, false);
@@ -508,10 +594,11 @@ main(void)
 	reclaim_error = 0;
 	alarm(15);
 	test_metadata_framing();
-	test_write_stream(COMPLETE);
-	test_write_stream(SHORT);
-	test_write_stream(ERROR);
-	test_write_stream(ABORT);
+	test_write_stream(COMPLETE, false);
+	test_write_stream(COMPLETE, true);
+	test_write_stream(SHORT, true);
+	test_write_stream(ERROR, true);
+	test_write_stream(ABORT, true);
 	alarm(0);
 	return (EXIT_SUCCESS);
 }

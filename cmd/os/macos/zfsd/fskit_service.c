@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: CDDL-1.0
 /*
  * Foreground, unprivileged service for a single mirror or RAIDZ pool.
- * Management is deliberately offline. The mount socket cannot import,
- * rename, replace, export, run arbitrary ioctls or choose host-side paths.
+ * A same-user control request can inspect the live pool or start a scrub.
+ * The mount socket cannot import, rename, replace, export, run arbitrary
+ * ioctls or choose host-side paths.
  */
 #define FSKIT_NO_POSIX_WRAPPER
 #include <sys/zfs_context.h>
@@ -29,6 +30,46 @@
 static volatile sig_atomic_t stopping;
 static bool read_only;
 static const int *disk_fds;
+static bool export_unconfirmed;
+
+#define	POOL_EXPORT_CHECK_NS	NSEC_PER_SEC
+
+static int
+export_pool(const char *pool, int64_t check_interval)
+{
+	dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+	dispatch_group_t watchdog = dispatch_group_create();
+	dispatch_group_async(watchdog,
+	    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		while (dispatch_semaphore_wait(finished,
+		    dispatch_time(DISPATCH_TIME_NOW, check_interval)) != 0) {
+			if (!fskit_pool_export_suspended(pool))
+				continue;
+			/* Let an early export refusal complete normally. A pool
+			 * suspended during final TXG work has no in-process resume. */
+			if (dispatch_semaphore_wait(finished,
+			    dispatch_time(DISPATCH_TIME_NOW, check_interval)) == 0)
+				break;
+			const char message[] =
+			    "Pool suspended during export. Clean export unconfirmed.\n";
+			(void) write(STDERR_FILENO, message, sizeof (message) - 1);
+			_exit(EXIT_FAILURE);
+		}
+	});
+
+	int error = fskit_pool_export(pool);
+	dispatch_semaphore_signal(finished);
+	dispatch_group_wait(watchdog, DISPATCH_TIME_FOREVER);
+	dispatch_release(watchdog);
+	dispatch_release(finished);
+	if (error != 0) {
+		export_unconfirmed = true;
+		fprintf(stderr, "Pool export failed: %s (%d). Clean export "
+		    "unconfirmed.\n", error == ESHUTDOWN ? "pool suspended" :
+		    strerror(error), error);
+	}
+	return (error);
+}
 
 static void
 terminate_service(int signo)
@@ -445,7 +486,7 @@ struct io_job {
 };
 
 struct io_window {
-	bool provenance;
+	bool provenance, sync_mutations;
 	pthread_mutex_t lock;
 	pthread_cond_t changed;
 	uint64_t submitted, replied;
@@ -566,6 +607,36 @@ run_write_stream(struct io_job *job, fsr_reply_t *p)
 }
 
 static void
+sync_mount_reply(const char *pool, fsr_reply_t *p)
+{
+	/* A partial mutation can leave committed work even when its own error
+	 * takes precedence. Preserve the reply's confirmed byte count. */
+	int error = zfs_fskit_sync_committed(pool);
+	if (!p->error)
+		p->error = error;
+}
+
+static bool
+modifies_metadata(uint32_t op)
+{
+	switch (op) {
+	case FSR_CREATE:
+	case FSR_SYMLINK:
+	case FSR_TRUNCATE:
+	case FSR_TRUNCATE_GETATTR:
+	case FSR_SET_METADATA:
+	case FSR_LINK:
+	case FSR_UNLINK:
+	case FSR_RENAME:
+	case FSR_SETXATTR:
+	case FSR_REMOVEXATTR:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+static void
 io_run(void *arg)
 {
 	struct io_job *job = arg;
@@ -577,6 +648,12 @@ io_run(void *arg)
 	else
 		p.error = dispatch_request(job->pool, job->handles, &job->request,
 		    &p, job->data);
+	/* FSKit pushes cached file contents through these writes during
+	 * vnode fsync, without a separate item-level storage barrier. Wait
+	 * once per complete request, including a multi-chunk stream. */
+	if (complete && w->sync_mutations && p.value[0] != 0 &&
+	    (job->request.op == FSR_WRITE || job->request.op == FSR_WRITE_STREAM))
+		sync_mount_reply(job->pool, &p);
 	pthread_mutex_lock(&w->lock);
 	while (w->replied != job->ticket)
 		pthread_cond_wait(&w->changed, &w->lock);
@@ -691,8 +768,13 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	else {
 		if (!read_only && (metadata || q.op == FSR_SYMLINK))
 			p.error = check_metadata_peer(fd, data);
-		if (!p.error)
+		if (!p.error) {
 			p.error = dispatch_request(pool, handles, &q, &p, data);
+			/* Directory fsync may not call the module at all. Finish
+			 * writes to names and metadata on the mutation itself. */
+			if (w->sync_mutations && modifies_metadata(q.op))
+				sync_mount_reply(pool, &p);
+		}
 	}
 	bool payload = !p.error && (q.op == FSR_READLINK ||
 	    q.op == FSR_READDIR_BATCH);
@@ -700,24 +782,57 @@ process(int fd, const char *pool, avl_tree_t *handles, struct io_window *w)
 	    payload ? p.value[0] : 0));
 }
 
+/* One short-lived administrative connection shares the imported pool.
+ * A scrub starts asynchronously in OpenZFS. Neither operation takes over
+ * the filesystem connection or imports or opens a device. */
+struct live_control {
+	const char *const *paths;
+	dispatch_group_t group;
+	dispatch_semaphore_t reads, scrub;
+};
+
+struct live_member {
+	uint64_t slot, guid, state, read_errors, write_errors, checksum_errors;
+};
+
+struct live_report {
+	uint64_t healthy, count, function, state, paused, examined, total, errors;
+	struct live_member members[FSKIT_DISKS];
+};
+
+static int start_control(int, const char *, uint64_t, bool,
+    struct live_control *);
+
 static int
 handshake(int fd, const char *pool, uint64_t guid, bool busy,
-    bool *provenance)
+    struct io_window *window, struct live_control *control)
 {
 	fsr_request_t q;
 	fsr_reply_t p = { .version = FSR_VERSION };
 	if (fsr_check_peer(fd) || fsr_recv(fd, &q, sizeof (q)))
 		return (-1);
-	if (q.version != FSR_VERSION || q.length ||
-	    (q.op != FSR_PROBE && q.op != FSR_OPEN))
+	bool live = q.op == FSR_LIVE_STATUS || q.op == FSR_START_SCRUB;
+	uint32_t allowed = q.op == FSR_OPEN ? FSR_OPEN_SYNC_MUTATIONS : 0;
+	if (q.version != FSR_VERSION || q.length || (q.flags & ~allowed) ||
+	    (!live && q.op != FSR_PROBE && q.op != FSR_OPEN))
 		p.error = EPROTO;
 	else if (strncmp(q.name, pool, sizeof (q.name)))
 		p.error = ENOENT;
-	else if (q.op == FSR_OPEN && q.value != guid)
+	else if ((live || q.op == FSR_OPEN) && q.value != guid)
 		p.error = ESTALE;
 	else if (stopping || (q.op == FSR_OPEN && busy))
 		p.error = EBUSY;
-	else {
+	else if (live) {
+		if (!control || !busy)
+			p.error = ENOTCONN;
+		else if (q.op == FSR_START_SCRUB && read_only)
+			p.error = EROFS;
+		else
+			p.error = start_control(fd, pool, guid,
+			    q.op == FSR_START_SCRUB, control);
+		if (!p.error)
+			return (-1); /* worker owns its duplicate */
+	} else {
 		p.value[0] = guid;
 		p.value[1] = read_only;
 		/* A worker startup failure must not silently change the mount's
@@ -728,12 +843,14 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy,
 				p.error = EAGAIN;
 			else
 				p.value[2] = verified;
+			p.value[3] = q.flags;
 		}
 	}
 	if (fsr_send(fd, &p, sizeof (p)) || p.error || q.op != FSR_OPEN)
 		return (-1);
 	/* Probes and rejected connections must not affect the active peer. */
-	*provenance = p.value[2] != 0;
+	window->provenance = p.value[2] != 0;
+	window->sync_mutations = !read_only && (q.flags & FSR_OPEN_SYNC_MUTATIONS);
 	return (fd);
 }
 
@@ -820,6 +937,102 @@ check_pool_health(nvlist_t *config, uint64_t guid, bool *healthy)
 	return (err);
 }
 
+static int
+read_live_report(const char *pool, uint64_t guid, const char *const *paths,
+    struct live_report *report)
+{
+	nvlist_t *config = NULL, *root, **top, **leaves;
+	uint_t n, count;
+	bool healthy;
+	int err = fskit_pool_status(pool, &config);
+	if (!err)
+		err = check_pool_health(config, guid, &healthy);
+	if (err)
+		goto out;
+	report->healthy = healthy;
+	err = EIO;
+	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_VDEV_TREE, &root) ||
+	    nvlist_lookup_nvlist_array(root, ZPOOL_CONFIG_CHILDREN, &top, &n) ||
+	    n != 1 || nvlist_lookup_nvlist_array(top[0], ZPOOL_CONFIG_CHILDREN,
+	    &leaves, &count) || !count || count > FSKIT_DISKS)
+		goto out;
+	unsigned used = 0;
+	for (uint_t i = 0; i < count; i++) {
+		struct live_member *m = &report->members[i];
+		const vdev_stat_t *vs = get_vdev_stats(leaves[i]);
+		const char *path;
+		if (!vs || nvlist_lookup_string(leaves[i], ZPOOL_CONFIG_PATH,
+		    &path) || nvlist_lookup_uint64(leaves[i], ZPOOL_CONFIG_GUID,
+		    &m->guid) || !m->guid)
+			goto out;
+		for (uint_t slot = 0; slot < count; slot++) {
+			if (paths[slot] && !strcmp(paths[slot], path)) {
+				m->slot = slot + 1;
+				break;
+			}
+		}
+		/* A degraded readonly import can use a placeholder. Never
+		 * attribute errors to another slot based on traversal order. */
+		if (m->slot && (used & (1u << m->slot)))
+			goto out;
+		used |= 1u << m->slot;
+		m->state = vs->vs_state;
+		m->read_errors = vs->vs_read_errors;
+		m->write_errors = vs->vs_write_errors;
+		m->checksum_errors = vs->vs_checksum_errors;
+	}
+	report->count = count;
+	uint64_t *values;
+	if (nvlist_exists(root, ZPOOL_CONFIG_SCAN_STATS)) {
+		if (nvlist_lookup_uint64_array(root, ZPOOL_CONFIG_SCAN_STATS,
+		    &values, &n) || n < sizeof (pool_scan_stat_t) / sizeof (*values))
+			goto out;
+		const pool_scan_stat_t *scan = (const pool_scan_stat_t *)values;
+		report->function = scan->pss_func;
+		report->state = scan->pss_state;
+		report->paused = !!scan->pss_pass_scrub_pause;
+		report->examined = scan->pss_examined;
+		report->total = scan->pss_to_examine;
+		report->errors = scan->pss_errors;
+	}
+	err = 0;
+out:
+	nvlist_free(config);
+	return (err);
+}
+
+static int
+start_control(int fd, const char *pool, uint64_t guid, bool scrub,
+    struct live_control *control)
+{
+	dispatch_semaphore_t available = scrub ? control->scrub : control->reads;
+	if (dispatch_semaphore_wait(available, DISPATCH_TIME_NOW))
+		return (EBUSY);
+	int client = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	if (client < 0) {
+		int err = errno;
+		dispatch_semaphore_signal(available);
+		return (err);
+	}
+	dispatch_group_async(control->group,
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		fsr_reply_t reply = { .version = FSR_VERSION, .value = { guid } };
+		struct live_report report = {0};
+		if (scrub)
+			reply.error = fskit_pool_scrub(pool);
+		else
+			reply.error = read_live_report(pool, guid, control->paths,
+			    &report);
+		if (!scrub && !reply.error)
+			reply.value[1] = sizeof (report);
+		(void) fsr_send_frame(client, &reply, sizeof (reply), &report,
+		    reply.value[1]);
+		close(client);
+		dispatch_semaphore_signal(available);
+	});
+	return (0);
+}
+
 static void
 report_disk_health(const char *pool, uint64_t guid)
 {
@@ -875,7 +1088,7 @@ report_disk_health(const char *pool, uint64_t guid)
 }
 
 static int
-serve(const char *pool, uint64_t guid)
+serve(const char *pool, uint64_t guid, const char *const *paths)
 {
 	struct sockaddr_un un;
 	int err = fsr_address(&un);
@@ -895,6 +1108,8 @@ serve(const char *pool, uint64_t guid)
 		close(server);
 		return (EIO);
 	}
+	struct live_control control = { paths, dispatch_group_create(),
+	    dispatch_semaphore_create(2), dispatch_semaphore_create(1) };
 	struct io_window window = { .lock = PTHREAD_MUTEX_INITIALIZER,
 	    .changed = PTHREAD_COND_INITIALIZER };
 	const size_t slot_size = WRITE_STREAM_BUFFERS * FSR_MAX_WRITE;
@@ -950,7 +1165,7 @@ serve(const char *pool, uint64_t guid)
 				break;
 			}
 			if (handshake(fd, pool, guid, fds[1].fd >= 0,
-			    &window.provenance) < 0) {
+			    &window, &control) < 0) {
 				close(fd);
 			} else {
 				avl_create(&handles, compare_handles,
@@ -961,6 +1176,19 @@ serve(const char *pool, uint64_t guid)
 		}
 	}
 out:
+	/* Keep claims until every control operation has left OpenZFS.
+	 * A long healthy scan start may still be waiting for its TXG. */
+	while (dispatch_group_wait(control.group,
+	    dispatch_time(DISPATCH_TIME_NOW, NANOSEC))) {
+		if (fskit_pool_export_suspended(pool)) {
+			fprintf(stderr, "%s: suspended during live operation; "
+			    "clean export unconfirmed\n", pool);
+			_exit(EXIT_FAILURE);
+		}
+	}
+	dispatch_release(control.reads);
+	dispatch_release(control.scrub);
+	dispatch_release(control.group);
 	io_drain(&window);
 	pthread_mutex_destroy(&window.lock);
 	pthread_cond_destroy(&window.changed);
@@ -1119,7 +1347,7 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 		return (err);
 	err = fskit_pool_guid(pool, &guid);
 	if (!err && !strcmp(op, "serve")) {
-		err = serve(pool, guid);
+		err = serve(pool, guid, paths);
 	} else if (!err && !strcmp(op, "status")) {
 		nvlist_t *config = NULL, *root;
 		err = fskit_pool_status(pool, &config);
@@ -1165,7 +1393,7 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 		if (!err)
 			err = fskit_pool_wait(pool, ZPOOL_WAIT_RESILVER);
 	}
-	int export_err = fskit_pool_export(pool);
+	int export_err = export_pool(pool, POOL_EXPORT_CHECK_NS);
 	if (!err && !export_err && report_created_guid)
 		printf("OpenZFS-Created-GUID %llu\n", (unsigned long long)guid);
 	return (err ? err : export_err);
@@ -1324,10 +1552,14 @@ disk_request(int argc, char **argv)
 		}
 		fskit_pool_fini();
 	}
-	for (int i = 0; i < FSKIT_DISKS; i++)
-		if (fds[i] >= 0)
-			close(fds[i]);
-	fskit_disk_release();
+	/* Keep claims and descriptors together until process exit if the
+	 * pool could still own device I/O after an unsuccessful export. */
+	if (!export_unconfirmed) {
+		for (int i = 0; i < FSKIT_DISKS; i++)
+			if (fds[i] >= 0)
+				close(fds[i]);
+		fskit_disk_release();
+	}
 	if (!err && plan)
 		printf("Rebuild plan verified for %s (slot %u)\n", argv[3],
 		    replacement.target + 1);
@@ -1341,6 +1573,78 @@ disk_request(int argc, char **argv)
 	return (err);
 }
 
+static const char *
+live_scan_state(const struct live_report *r)
+{
+	if (r->function != POOL_SCAN_SCRUB && r->function != POOL_SCAN_RESILVER)
+		return ("none");
+	switch (r->state) {
+	case DSS_FINISHED: return ("finished");
+	case DSS_CANCELED: return ("canceled");
+	case DSS_SCANNING: return (r->paused ? "paused" : "running");
+	default: return ("unknown");
+	}
+}
+
+static int
+live_client(const char *pool, const char *expected, bool scrub)
+{
+	uint64_t guid;
+	int err = fskit_disk_parse_pool_guid(pool, expected, &guid);
+	struct sockaddr_un un;
+	if (!err)
+		err = fsr_address(&un);
+	if (err)
+		return (err);
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0)
+		return (errno);
+	fsr_request_t q = { .version = FSR_VERSION, .value = guid,
+	    .op = scrub ? FSR_START_SCRUB : FSR_LIVE_STATUS };
+	fsr_reply_t reply;
+	struct live_report report;
+	if (strlcpy(q.name, pool, sizeof (q.name)) >= sizeof (q.name))
+		err = ENAMETOOLONG;
+	if (!err && connect(fd, (struct sockaddr *)&un, sizeof (un)))
+		err = errno;
+	if (!err)
+		err = fsr_check_peer(fd);
+	if (!err)
+		err = fsr_send(fd, &q, sizeof (q));
+	if (!err)
+		err = fsr_recv(fd, &reply, sizeof (reply));
+	if (!err && reply.version != FSR_VERSION)
+		err = EPROTO;
+	if (!err)
+		err = reply.error;
+	if (!err && (reply.value[0] != guid ||
+	    reply.value[1] != (scrub ? 0 : sizeof (report))))
+		err = EPROTO;
+	if (!err && !scrub)
+		err = fsr_recv(fd, &report, sizeof (report));
+	close(fd);
+	if (err || scrub)
+		return (err);
+	if (report.count == 0 || report.count > FSKIT_DISKS || report.healthy > 1)
+		return (EPROTO);
+	printf("{\"guid\":\"%llu\",\"healthy\":%s,\"scan\":\"%s\","
+	    "\"state\":\"%s\",\"examined\":%llu,\"total\":%llu,\"errors\":%llu,"
+	    "\"members\":[", guid, report.healthy ? "true" : "false",
+	    report.function == POOL_SCAN_SCRUB ? "scrub" :
+	    report.function == POOL_SCAN_RESILVER ? "resilver" : "none",
+	    live_scan_state(&report), report.examined, report.total, report.errors);
+	for (uint_t i = 0; i < report.count; i++) {
+		const struct live_member *m = &report.members[i];
+		printf("%s{\"slot\":%llu,\"guid\":\"%llu\",\"state\":\"%s\","
+		    "\"read\":%llu,\"write\":%llu,\"checksum\":%llu}", i ? "," : "",
+		    m->slot, m->guid, m->state == VDEV_STATE_HEALTHY ? "ONLINE" :
+		    m->state == VDEV_STATE_DEGRADED ? "DEGRADED" : "UNAVAIL",
+		    m->read_errors, m->write_errors, m->checksum_errors);
+	}
+	puts("]}");
+	return (ferror(stdout) ? EIO : 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1350,6 +1654,12 @@ main(int argc, char **argv)
 		return (1);
 	}
 	const char *op = argc > 1 ? argv[1] : "";
+	if (argc == 4 && (!strcmp(op, "live-status") || !strcmp(op, "live-scrub"))) {
+		int rc = live_client(argv[2], argv[3], !strcmp(op, "live-scrub"));
+		if (rc)
+			fprintf(stderr, "%s: %s (%d)\n", op, strerror(rc), rc);
+		return (rc ? 1 : 0);
+	}
 	if (!strcmp(op, "--disk-fds") || !strcmp(op, "--virtual-fds") ||
 	    !strcmp(op, "--gui-create-fds")) {
 		int rc = disk_request(argc, argv);

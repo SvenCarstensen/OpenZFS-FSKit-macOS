@@ -219,6 +219,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/README.md tests/fskit/DATA_INTEGRITY.md \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
 	tests/fskit/test_signed_archive.py tests/fskit/test_signed_volume_label.py \
+	tests/fskit/test_signed_posix_sync.py tests/fskit/test_signed_live_scrub.py \
 	tests/fskit/test_mac_metadata.py tests/fskit/test_mac_restore.py \
 	tests/fskit/test_mac_archive.py tests/fskit/archive_sync_fault.c tests/fskit/test_mac_permissions.py \
 	tests/fskit/test_mac_metadata_compare.py \
@@ -237,6 +238,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/cli/MacArchiveACL/module.modulemap \
 	%D%/installer/cli/MacArchiveACL/MacArchiveACL.h \
 	%D%/installer/menu/Menu.swift %D%/installer/menu/Actions.swift \
+	%D%/installer/menu/ArchiveAction.swift \
 	%D%/installer/menu/PoolState.swift %D%/installer/menu/Sessions.swift \
 	%D%/installer/menu/PoolDetails.swift %D%/installer/menu/CreatePool.swift \
 	%D%/installer/menu/Boot.swift \

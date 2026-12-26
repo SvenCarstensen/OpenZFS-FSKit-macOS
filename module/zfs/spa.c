@@ -7294,7 +7294,14 @@ spa_export_common(const char *pool, int new_state, nvlist_t **oldconfig,
 	 * so we have to force it to sync before checking spa_refcnt.
 	 */
 	if (spa->spa_sync_on) {
+#if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
+		error = txg_wait_synced_flags(spa->spa_dsl_pool, 0,
+		    TXG_WAIT_SUSPEND);
+		if (error != 0)
+			goto fail;
+#else
 		txg_wait_synced(spa->spa_dsl_pool, 0);
+#endif
 		spa_evicting_os_wait(spa);
 	}
 

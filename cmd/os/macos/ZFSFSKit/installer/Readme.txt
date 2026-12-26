@@ -67,8 +67,9 @@ automatic startup.
 Maintenance and drive replacement
 
 A red dot on the menu bar icon means a pool needs attention. Check “Details and drives…”
-in the pool menu. Before maintenance, eject the volume and wait for export. The menu
-can check status, run a scrub, and create snapshots of the root dataset.
+in the pool menu for per-drive errors and scrub progress. You can start a scrub while
+the volume is mounted read-write. Before replacing a drive or taking an offline snapshot,
+eject the volume and wait for export to finish.
 
 Have a current, independent backup. If the failed drive is in an enclosure, power
 off the enclosure before swapping. Replace only the failed drive and leave the old drive

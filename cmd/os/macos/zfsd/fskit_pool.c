@@ -1504,6 +1504,14 @@ fskit_pool_export(const char *pool)
 
 	if (recovery_pending && pool != NULL && strcmp(pool, pool_name) == 0)
 		error = 0;
+	if (error == 0 && !pool_read_only) {
+		spa_namespace_enter(FTAG);
+		spa_t *spa = spa_lookup(pool);
+		/* A suspended pool cannot make export's final TXGs durable. */
+		if (spa != NULL && spa_suspended(spa))
+			error = ESHUTDOWN;
+		spa_namespace_exit(FTAG);
+	}
 	if (error == 0) {
 		/*
 		 * Without a sync thread spa_export skips the wait for
@@ -1520,12 +1528,32 @@ fskit_pool_export(const char *pool)
 			recovery_pending = B_FALSE;
 			pool_read_only = B_FALSE;
 			forget_all_files();
-		} else if (!recovery_pending && !pool_read_only) {
+		} else if ((error == EBUSY || error == EXDEV) &&
+		    !recovery_pending && !pool_read_only) {
+			/* These refusals leave the pool open and its state intact. */
 			(void) enable_writes(pool);
 		}
 	}
 	pthread_mutex_unlock(&pool_lock);
 	return (error);
+}
+
+boolean_t
+fskit_pool_export_suspended(const char *pool)
+{
+	/* An export can own the namespace. Never wait for its lock or for
+	 * spa_lookup() to stop waiting for the export; only confirm suspension. */
+	if (!spa_namespace_tryenter(FTAG))
+		return (B_FALSE);
+	boolean_t suspended = B_FALSE;
+	for (spa_t *spa = spa_next(NULL); spa != NULL; spa = spa_next(spa)) {
+		if (strcmp(spa_name(spa), pool) == 0) {
+			suspended = spa_suspended(spa);
+			break;
+		}
+	}
+	spa_namespace_exit(FTAG);
+	return (suspended);
 }
 
 int

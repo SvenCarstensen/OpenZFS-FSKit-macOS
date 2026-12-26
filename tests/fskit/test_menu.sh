@@ -26,7 +26,8 @@ xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
     -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
-    "$installer/menu/Actions.swift" "$installer/menu/CreatePool.swift" \
+	    "$installer/menu/Actions.swift" "$installer/menu/CreatePool.swift" \
+    "$installer/menu/ArchiveAction.swift" \
     "$installer/menu/Boot.swift" "$installer/menu/BootInstall.swift" \
     tests/fskit/test_menu.swift -o "$fixture/test-menu"
 "$fixture/test-menu"
@@ -85,6 +86,8 @@ with tempfile.TemporaryDirectory(prefix="openzfs-menu-reservation.", dir=build) 
             if winner.poll() is None:
                 winner.kill()
     subprocess.run([executable, "--test-gui-activity"], check=True, timeout=15, **options)
+    subprocess.run(command("export-mark"), check=True, timeout=15, **options)
+    subprocess.run(command("export-verify"), check=True, timeout=15, **options)
 print("FSKit menu early-to-login preflight handoff test passed.")
 print("FSKit menu concurrent import reservation test passed.")
 print("FSKit menu registered GUI activity test passed.")

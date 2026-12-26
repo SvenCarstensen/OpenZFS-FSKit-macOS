@@ -410,6 +410,8 @@ int zfs_fskit_listxattr(const char *_Nonnull pool, uint64_t obj,
     void *_Nullable names, size_t *_Nonnull size);
 
 int zfs_fskit_sync(const char *_Nonnull pool);
+/* Wait for the latest transaction committed through this writable bridge. */
+int zfs_fskit_sync_committed(const char *_Nonnull pool);
 
 #ifdef __cplusplus
 }

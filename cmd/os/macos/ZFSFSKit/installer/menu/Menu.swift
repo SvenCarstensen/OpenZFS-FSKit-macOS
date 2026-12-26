@@ -74,6 +74,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var selectedPool: String?
     private var sidebarVolume: (mount: Mounted, label: String?)?
     private var bootSetup = false
+    private var archiveInProgress: ArchiveAction?
     private var restoreStartup: (target: String, guid: String, since: Date)?
     private var cancelTitle: String { word("Abbrechen","Cancel","Annuler","Cancelar") }
     private var nextTitle: String { word("Weiter","Continue","Continuer","Continuar") }
@@ -312,6 +313,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         add(menu,word("Pool übernehmen…","Register existing pool…","Enregistrer un pool…","Registrar pool existente…"),
             "square.and.arrow.down") { [weak self] in try await self?.registerPool() }
+        populateArchiveMenu()
         add(menu,word("Aktualisieren","Refresh","Actualiser","Actualizar"),"arrow.clockwise") { [weak self] in self?.refresh() }
         menu.addItem(.separator())
         add(menu,word("OpenZFS öffnen…","Open OpenZFS…","Ouvrir OpenZFS…","Abrir OpenZFS…"),"macwindow") { [weak self] in
@@ -320,6 +322,39 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu,word("Menü beenden","Quit menu","Quitter le menu","Salir del menú"),"power") {
             NSApp.terminate(nil)
         }
+    }
+
+    private func populateArchiveMenu() {
+        let archives = NSMenu()
+        archives.autoenablesItems = false
+        let entry = add(menu, archiveInProgress?.progressTitle ?? ArchiveAction.menuTitle, "archivebox")
+        entry.submenu = archives
+        entry.isEnabled = true
+        add(archives, ArchiveAction.create.title + "…", "archivebox") { [weak self] in
+            try await self?.runArchive(.create)
+        }
+        add(archives, ArchiveAction.restore.title + "…", "arrow.uturn.backward") { [weak self] in
+            try await self?.runArchive(.restore)
+        }
+        archives.addItem(.separator())
+        add(archives, ArchiveAction.metadataTitle + "…", "info.circle") { [weak self] in
+            self?.show(ArchiveAction.metadataTitle, ArchiveAction.metadataDetail)
+        }
+    }
+
+    private func runArchive(_ action: ArchiveAction) async throws {
+        let mounts = catalog?.rows.compactMap(\.mount).filter { action == .restore || !$0.readOnly } ?? []
+        let pool = mounts.count == 1 ? URL(fileURLWithPath: mounts[0].path, isDirectory: true) : nil
+        guard let paths = action.selectPaths(pool: pool) else { return }
+        archiveInProgress = action
+        defer { archiveInProgress = nil }
+        let result = try await Task.detached(priority: .userInitiated) {
+            let tools = Tools.installed
+            try tools.verify()
+            return try ArchiveAction.receipt(tools.runGUICLI(action.arguments(source: paths.source,
+                                                                             destination: paths.destination)))
+        }.value
+        show(action.successTitle, [paths.destination.path, result.notice].compactMap { $0 }.joined(separator: "\n\n"))
     }
 
     private func openHost() async throws {
@@ -837,9 +872,23 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in try await self?.renamePool(record) }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
-            "checkmark.shield",enabled:all) { [weak self] in try await self?.maintenance(["status",name], expecting: record) }
+            "checkmark.shield", enabled: all || (row.mount != nil && !row.mismatch)) { [weak self] in
+                if row.mount != nil {
+                    self?.updateDetails(name)
+                    self?.detailsWindow?.makeKeyAndOrderFront(nil)
+                } else { try await self?.maintenance(["status",name], expecting: record) }
+            }
         add(sub,word("Daten prüfen (Scrub)…","Scrub pool…","Vérifier les données (scrub)…","Verificar datos (scrub)…"),
-            "stethoscope",enabled:all) { [weak self] in try await self?.maintenance(["scrub",name], expecting: record) }
+            "stethoscope", enabled: all || (row.mount?.readOnly == false && !row.mismatch && pending == nil)) { [weak self] in
+                if let volume = row.mount {
+                    try await Task.detached(priority: .userInitiated) {
+                        try Tools.installed.startLiveScrub(record, volume: volume)
+                    }.value
+                    self?.refresh()
+                    self?.updateDetails(name)
+                    self?.detailsWindow?.makeKeyAndOrderFront(nil)
+                } else { try await self?.maintenance(["scrub",name], expecting: record) }
+            }
         add(sub,word("Snapshot anlegen…","Create snapshot…","Créer un instantané…","Crear instantánea…"),
             "camera",enabled:all) { [weak self] in
             if let label = self?.input("Snapshot · \(name)", "Snapshot", initial:"snapshot-\(Int(Date().timeIntervalSince1970))") {

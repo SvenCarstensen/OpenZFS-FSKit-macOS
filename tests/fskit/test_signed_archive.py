@@ -30,6 +30,7 @@ FINDER_INFO = b"TEXTttxt" + bytes(24)
 RESOURCE_FORK = bytes(range(251)) * 5615
 TOOL_TIMEOUT = 120
 O_NOFOLLOW_ANY = 0x20000000
+MNT_IGNORE_OWNERSHIP = 0x00200000
 
 
 def require(condition, detail):
@@ -137,7 +138,7 @@ class SignedArchiveFixture(Fixture):
         self.url = f"{scheme}://localhost/{self.pool}"
         self.archive_cli = archive_cli
         self.files_helper = files_helper
-        self.source = self.work / "original"
+        self.native_work = None
         self.checkpoint = [self.work / f"checkpoint-{slot}.img" for slot in range(1, 5)]
         self.archive_digest = None
         self.reader = None
@@ -148,7 +149,19 @@ class SignedArchiveFixture(Fixture):
         """Use the freshly created file pool for the archive publication test."""
 
     def prepare_source(self):
-        os.chown(self.work, -1, os.getgid())
+        native_temp = Path(subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+                                                   text=True).strip()).resolve(strict=True)
+        self.native_work = Path(tempfile.mkdtemp(prefix="fskit-signed-archive-", dir=native_temp))
+        fd = os.open(self.native_work, os.O_RDONLY | os.O_DIRECTORY | O_NOFOLLOW_ANY)
+        try:
+            info = StatFS()
+            self.metadata.check(self.mounts.libc.fstatfs(fd, ctypes.byref(info)), "Inspect native scratch volume")
+            require(info.fstype == b"apfs" and not info.flags & MNT_IGNORE_OWNERSHIP,
+                    "The native source and restore fixture requires APFS with ownership enabled.")
+        finally:
+            os.close(fd)
+        os.chown(self.native_work, -1, os.getgid())
+        self.source = self.native_work / "original"
         self.source.mkdir(mode=0o700)
         self.data = os.urandom(383593)
         path = self.source / DATA_NAME
@@ -206,13 +219,15 @@ class SignedArchiveFixture(Fixture):
         self.verify_direct_copy(root / "direct")
         self.mounts.recheck_mount(mount, self.pool)
         archive = root / ARCHIVE
-        result = self.cli("archive", "create", self.source, archive)
+        result = self.cli("--gui", "archive", "create", self.source, archive)
         try:
             if result.returncode == 0:
                 self.capture_checkpoint()
         finally:
             (self.work / "archive-create.log").write_text(result_detail(result))
         require_ok(result, "Archive creation on the signed mount")
+        require(result.stdout.splitlines()[-1:] == [b"OpenZFS-Archive-DeviceFlush"],
+                "The mounted pool did not return a confirmed publication to the graphical caller.")
 
         info = archive.lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
@@ -302,10 +317,12 @@ class SignedArchiveFixture(Fixture):
         self.require_absent()
 
     def verify_restore(self, archive):
-        target = self.work / "restored"
-        result = self.cli("archive", "restore", archive, target)
+        target = self.native_work / "restored"
+        result = self.cli("--gui", "archive", "restore", archive, target)
         (self.work / "archive-restore.log").write_text(result_detail(result))
         require_ok(result, "Restoring from the read-only checkpoint")
+        require(result.stdout.splitlines()[-1:] in ([b"OpenZFS-Archive-DeviceFlush"], [b"OpenZFS-Archive-FileSync"]),
+                "The restore did not return a confirmation to the graphical caller.")
         restored = target / self.source.name
         payload = restored / DATA_NAME
         self.record_protected_payload(restored)
@@ -340,6 +357,7 @@ class SignedArchiveFixture(Fixture):
             finally:
                 os.close(fd)
         shutil.rmtree(self.work)
+        shutil.rmtree(self.native_work)
 
 
 def main():
@@ -361,16 +379,19 @@ def main():
         files_helper = signed_executable(args.files_helper, "zfs-fskit-files")
         base = args.work_dir.expanduser().resolve()
         fixture = SignedArchiveFixture(base, host, helper, scheme, archive_cli, files_helper)
-        fixture.create()
         fixture.prepare_source()
+        fixture.create()
         fixture.session(read_only=False, payload=None)
         fixture.recover_checkpoint()
         fixture.remove_successful_fixture()
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired, TestError,
             KeyboardInterrupt) as error:
         print(f"Signed archive regression failed. {str(error) or 'Interrupted.'}", file=sys.stderr)
-        if fixture is not None and fixture.work.exists():
-            print(f"Fixture kept at {fixture.work} for {fixture.url}.", file=sys.stderr)
+        if fixture is not None:
+            if fixture.work.exists():
+                print(f"Fixture kept at {fixture.work} for {fixture.url}.", file=sys.stderr)
+            if fixture.native_work is not None and fixture.native_work.exists():
+                print(f"Native APFS fixture kept at {fixture.native_work}.", file=sys.stderr)
             if fixture.service is not None and fixture.service.poll() is None:
                 print(f"Writer PID {fixture.service.pid} remains running. Unmount its test volume "
                       "before stopping it or removing the fixture.", file=sys.stderr)

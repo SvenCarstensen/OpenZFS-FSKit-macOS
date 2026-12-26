@@ -76,3 +76,43 @@ struct Activity: Codable, Sendable {
         return compression
     }
 }
+
+/// Live counters from the process holding the pool, bound to the registration.
+struct LivePoolStatus: Decodable, Sendable {
+    struct Member: Decodable, Sendable {
+        let slot: Int   // 1-based position in the registered device list, or zero when unknown
+        let guid: String
+        let state: String
+        let read, write, checksum: UInt64
+    }
+
+    let guid: String
+    let healthy: Bool
+    let scan, state: String
+    let examined, total, errors: UInt64
+    let members: [Member]
+
+    static func checked(_ data: Data, guid: String, count: Int) throws -> Self {
+        let report = try JSONDecoder().decode(Self.self, from: data)
+        let slots = report.members.map(\.slot).filter { $0 != 0 }
+        guard report.guid == guid, (2...4).contains(count), report.members.count == count,
+              Set(slots).count == slots.count, Set(report.members.map(\.guid)).count == count,
+              ["scrub", "resilver", "none"].contains(report.scan),
+              ["finished", "running", "paused", "canceled", "unknown", "none"].contains(report.state),
+              report.members.allSatisfy({ (0...count).contains($0.slot) && (UInt64($0.guid) ?? 0) > 0 &&
+                  ["ONLINE", "DEGRADED", "UNAVAIL"].contains($0.state) }) else {
+            throw POSIXError(.EPROTO)
+        }
+        return report
+    }
+
+    func text(pool: String, partitions: [String]) -> String {
+        var lines = ["\(pool) guid=\(guid) \(healthy ? "ONLINE" : "ALERT")"]
+        for member in members {
+            let device = partitions.indices.contains(member.slot - 1) ? partitions[member.slot - 1] : member.guid
+            lines.append("\(device)  \(member.state)  read=\(member.read) write=\(member.write) checksum=\(member.checksum)")
+        }
+        lines.append("scan \(scan) \(state) examined=\(examined) total=\(total) errors=\(errors)")
+        return lines.joined(separator: "\n")
+    }
+}

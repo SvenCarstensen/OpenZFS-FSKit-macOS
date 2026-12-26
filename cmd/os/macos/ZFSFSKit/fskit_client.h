@@ -14,6 +14,8 @@ int zfs_fskit_remote_probe(const char *, uint64_t *);
 /* Probe access without holding the service's single volume connection. */
 int zfs_fskit_remote_probe_access(const char *, uint64_t *, bool *);
 int zfs_fskit_remote_open(const char *, uint64_t, zfs_fskit_remote_t *_Nullable *_Nonnull);
+int zfs_fskit_remote_open_mount(const char *, uint64_t,
+    zfs_fskit_remote_t *_Nullable *_Nonnull);
 bool zfs_fskit_remote_provenance(const zfs_fskit_remote_t *);
 bool zfs_fskit_remote_readonly(const zfs_fskit_remote_t *);
 bool zfs_fskit_remote_failed(const zfs_fskit_remote_t *);

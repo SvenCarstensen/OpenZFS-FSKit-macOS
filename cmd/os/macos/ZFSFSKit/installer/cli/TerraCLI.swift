@@ -1652,6 +1652,12 @@ private struct Commands {
         try requireUnclaimed(record.members, except: record.pool)
     }
 
+    private func liveStatus(_ record: PoolRecord) throws -> LivePoolStatus {
+        let data = try runtime.run(tools.url(for: "pool").path,
+                                   arguments: ["live-status", record.pool, record.guid])
+        return try LivePoolStatus.checked(data, guid: record.guid, count: record.members.count)
+    }
+
     func report(_ operation: String, pool: String?) throws -> Int32 {
         let selection: (fd: Descriptor, record: PoolRecord)?
         if let expectedRecord {
@@ -1690,11 +1696,23 @@ private struct Commands {
                         nil
                     }
                     let compression = CompressionReport(stats: stats)
+                    let registration = selection?.record ?? (try? store.read(name))
+                    let live: LivePoolStatus?
+                    if operation != "zfs list", mounts.count == 1, let registration {
+                        live = try? liveStatus(registration)
+                    } else { live = nil }
                     switch operation {
                     case "zpool status":
-                        print("\(name) ist über FSKit eingehängt unter \(locations). Pool-Gesundheit wurde nicht geprüft.")
+                        if let live, let registration {
+                            print(live.text(pool: name, partitions: registration.members))
+                            print(locations)
+                        } else {
+                            print("\(name) ist über FSKit eingehängt unter \(locations). Pool-Gesundheit wurde nicht geprüft.")
+                        }
                         print(compression.statusLine)
-                    case "zpool list": print("\(name)\t-\tNICHT GEPRÜFT (FSKit)\t\(compression.columns)")
+                    case "zpool list":
+                        let health = live.map { $0.healthy ? "ONLINE" : "ALERT" } ?? "NICHT GEPRÜFT (FSKit)"
+                        print("\(name)\t\(live?.guid ?? "-")\t\(health)\t\(compression.columns)")
                     default:
                         for mount in mounts {
                             let used = mount.usage.map { String($0.used) } ?? "-"
@@ -1721,6 +1739,19 @@ private struct Commands {
     }
 
     func mutate(_ operation: String, name: String, extra: [String] = []) throws {
+        if operation == "scrub", let mounts = try runtime.mountedPools()[name] {
+            guard mounts.count == 1, !mounts[0].readOnly else {
+                throw CLIError("\(name) ist mehrdeutig oder schreibgeschützt eingehängt.")
+            }
+            let record = try store.read(name)
+            try requireExpectedRecord(record)
+            // The serving process rechecks the GUID and requires an active
+            // writable session. A disconnected mount never falls back to import.
+            _ = try runtime.run(tools.url(for: "pool").path,
+                                arguments: ["live-scrub", name, record.guid])
+            print("Online-Scrub für \(name) angefordert. Fortschritt mit zpool status \(name).")
+            return
+        }
         try requireUnmounted(name)
         let poolFD = try store.lockReplacement(name, shared: false)
         defer { withExtendedLifetime(poolFD) {} }
@@ -1772,7 +1803,7 @@ ZFSFSKit-Kommandozeile für ZFS-Pools auf GPT-Partitionen
   zfs-fskit serve-registered POOL [EXPECTED_GUID] [--read-only [--missing UUID]]
   zpool status [POOL]        Pool prüfen oder aktive FSKit-Einhängung anzeigen
   zpool list [POOL]          Pool-GUID und geprüfte Gesundheit anzeigen
-  zpool scrub POOL           Offline-Scrub ausführen und auf Abschluss warten
+  zpool scrub POOL           Online-Scrub starten oder einen ausgeworfenen Pool vollständig prüfen
   zpool create POOL \(layoutArguments) --confirm-create
   zpool rename ALT NEU [--confirm-rename EXPECTED_GUID | --finalize EXPECTED_GUID]
   zpool rename ALT NEU [--gui-confirm-rename EXPECTED_GUID | --gui-finalize EXPECTED_GUID]
@@ -1874,8 +1905,9 @@ private func runCLI() throws -> Int32 {
         expectedRecord = checked
         args.removeFirst(2)
     }
-    if !gui, executable == "zfs-fskit", args.first == "archive" {
-        try MacArchive.run(Array(args.dropFirst())) { mountFromStatFS($0).isOpenZFS }
+    if executable == "zfs-fskit", args.first == "archive" {
+        let fullFlush = try MacArchive.run(Array(args.dropFirst())) { mountFromStatFS($0).isOpenZFS }
+        if gui { print(fullFlush ? "OpenZFS-Archive-DeviceFlush" : "OpenZFS-Archive-FileSync") }
         return 0
     }
     if !gui, executable == "zfs-fskit", args.first == "compare" {

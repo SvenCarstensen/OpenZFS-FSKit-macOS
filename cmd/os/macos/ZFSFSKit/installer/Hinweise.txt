@@ -67,8 +67,10 @@ sein Autostart deaktiviert sein.
 Wartung und Laufwerkstausch
 
 Ein roter Punkt am Menüleistensymbol weist auf einen Prüfbedarf hin. Sieh im Poolmenü
-unter „Details und Laufwerke…“ nach. Wirf das Volume vor der Wartung aus und warte auf
-den Export. Das Menü bietet Statusprüfung, Scrub und Snapshots des Wurzel-Datasets.
+unter „Details und Laufwerke…“ nach. Dort siehst du die Fehlerzähler der einzelnen
+Laufwerke und den Fortschritt eines Scrubs. Du kannst einen Scrub starten, während das
+Volume beschreibbar eingehängt ist. Wirf es vor einem Laufwerkstausch oder einem
+Offline-Snapshot aus und warte, bis der Export abgeschlossen ist.
 
 Für den Austausch brauchst du ein aktuelles, unabhängiges Backup. Befindet sich das
 ausgefallene Laufwerk in einem Gehäuse, schalte das Gehäuse vor dem Wechsel aus.

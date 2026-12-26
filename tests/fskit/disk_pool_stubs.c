@@ -36,6 +36,9 @@ static atomic_uint numbering;
 static atomic_uint_fast64_t write_requests;
 static atomic_uint_fast64_t read_requests[FSKIT_TEST_DISK_FIXTURES];
 static atomic_size_t write_at_flush_slot = FSKIT_TEST_DISK_FIXTURES;
+static atomic_size_t fail_flush_slot = FSKIT_TEST_DISK_FIXTURES;
+static atomic_bool fail_file_flush;
+static struct stat fail_file_identity;
 static const void *write_at_flush_data;
 static size_t write_at_flush_length;
 static off_t write_at_flush_offset;
@@ -99,6 +102,23 @@ fskit_test_disk_dirty_at_flush(size_t slot)
 {
 	static const unsigned char sector[FSKIT_TEST_SECTOR_BYTES] = { 1 };
 	fskit_test_disk_write_at_flush(slot, sector, sizeof (sector), 0);
+}
+
+void
+fskit_test_disk_fail_flush(size_t slot)
+{
+	atomic_store(&fail_flush_slot, slot);
+}
+
+int
+fskit_test_file_fail_flush(int fd)
+{
+	if (fstat(fd, &fail_file_identity) != 0)
+		return (errno);
+	if (!S_ISREG(fail_file_identity.st_mode))
+		return (EINVAL);
+	atomic_store(&fail_file_flush, true);
+	return (0);
 }
 
 void
@@ -205,6 +225,10 @@ mock_ioctl(int fd, unsigned long request, ...)
 		return (-1);
 	}
 	if (request == DKIOCSYNCHRONIZECACHE) {
+		if (slot == atomic_load(&fail_flush_slot)) {
+			errno = EIO;
+			return (-1);
+		}
 		if (atomic_compare_exchange_strong(&write_at_flush_slot, &slot,
 		    FSKIT_TEST_DISK_FIXTURES)) {
 			if (pwrite(fd, write_at_flush_data, write_at_flush_length,
@@ -225,6 +249,19 @@ mock_ioctl(int fd, unsigned long request, ...)
 		*va_arg(ap, uint64_t *) = st.st_size / FSKIT_TEST_SECTOR_BYTES;
 	va_end(ap);
 	return (0);
+}
+
+static int
+mock_fsync(int fd)
+{
+	struct stat st;
+	if (atomic_load(&fail_file_flush) && fstat(fd, &st) == 0 &&
+	    st.st_dev == fail_file_identity.st_dev &&
+	    st.st_ino == fail_file_identity.st_ino) {
+		errno = EIO;
+		return (-1);
+	}
+	return (fsync(fd));
 }
 
 static bool
@@ -286,5 +323,6 @@ INTERPOSE(mock_stat, stat);
 INTERPOSE(mock_lstat, lstat);
 INTERPOSE(mock_open, open);
 INTERPOSE(mock_ioctl, ioctl);
+INTERPOSE(mock_fsync, fsync);
 INTERPOSE(mock_pread, pread);
 INTERPOSE(mock_pwrite, pwrite);

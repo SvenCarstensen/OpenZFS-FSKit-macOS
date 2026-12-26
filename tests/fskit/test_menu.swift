@@ -1067,6 +1067,14 @@ private func testBootEligibility(_ record: PoolRecord) throws {
                 "a stale running note does not hold the startup gate")
     try require(BootPlan.eligible(row(activity: activity("failed", pid: getpid())), record: record, pending: nil),
                 "a prior failure note permits a new boot to evaluate the pool")
+    for state in ["running", "waiting", "failed", "done"] {
+        let export = Activity(guid: guid, operation: "export", pid: 0, timestamp: .distantPast, state: state)
+        let candidate = row(activity: export)
+        let expected: BootPlan.MountCheck = state == "done" ? .ready : .blocked
+        try require(BootPlan.mountCheck(candidate, record: record, pending: nil) == expected &&
+                    candidate.warning == (state != "done"),
+                    "an unconfirmed export blocks automatic startup and requires attention")
+    }
     try require(!BootPlan.eligible(row(), record: record, pending: pending),
                 "an unfinished replacement blocks startup")
     try require(BootPlan.mountCheck(row(), record: record, pending: pending) == .blocked,
@@ -1480,6 +1488,26 @@ private func testGUIProcess() throws {
     }
 }
 
+private func testArchiveAction() throws {
+    let original = URL(fileURLWithPath: "/tmp/OpenZFS lab/Original $' folder", isDirectory: true)
+    let stored = URL(fileURLWithPath: "/tmp/OpenZFS lab/Pool copy.aar")
+    let restored = URL(fileURLWithPath: "/tmp/OpenZFS lab/Restored folder", isDirectory: true)
+    try require(ArchiveAction.create.arguments(source: original, destination: stored) ==
+                ["--gui", "archive", "create", original.path, stored.path],
+                "the menu forwards the original and new archive as literal path arguments")
+    try require(ArchiveAction.restore.arguments(source: stored, destination: restored) ==
+                ["--gui", "archive", "restore", stored.path, restored.path],
+                "the menu passes the selected archive and new restore directory to the real CLI")
+    try require(try ArchiveAction.receipt(Data("OpenZFS-Archive-DeviceFlush\n".utf8)).notice == nil,
+                "a confirmed device flush needs no further notice")
+    try require(try ArchiveAction.receipt(Data("archive output\nOpenZFS-Archive-FileSync\n".utf8)).notice != nil,
+                "a filesystem-only sync has a localized completion notice")
+    do {
+        _ = try ArchiveAction.receipt(Data())
+        throw TestFailure(message: "accepted archive completion without a receipt")
+    } catch is PoolFailure {}
+}
+
 private func testCreateRecoveryReceipt() throws {
     let drives = Array(creationDrives.prefix(2))
     let proposal = PoolProposal(name: "recover-create", layout: .mirror, drives: drives)
@@ -1573,6 +1601,15 @@ private func testBootImportReservation(_ mode: String) throws {
     }
     try require(acquired, "acquire the synthetic pool lock")
     switch mode {
+    case "export-mark":
+        try require(try !Catalog.exportPending(plan.record), "a new pool has no pending export")
+        try Catalog.markExportPending(plan.record)
+    case "export-verify":
+        try require(try Catalog.exportPending(plan.record), "an unconfirmed export survives worker exit")
+        let sameName = PoolRecord(pool: pool, members: members, sizes: plan.record.sizes, guid: "91")
+        try require(try !Catalog.exportPending(sameName), "an export marker belongs to its pool GUID")
+        try Catalog.clearExportPending(plan.record)
+        try require(try !Catalog.exportPending(plan.record), "clearing the export marker reopens startup")
     case "preflight":
         let finished = DispatchSemaphore(value: 0)
         let module = BootPlan.ModuleProbe(check: {
@@ -1880,6 +1917,7 @@ struct MenuTests {
         try testAccessProvisioning()
         try testRequests(record)
         try testGUIProcess()
+        try testArchiveAction()
         try testGUIProgress()
         try testCreateRecoveryReceipt()
         print("FSKit menu state and request tests passed.")

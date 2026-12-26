@@ -14,6 +14,7 @@ from urllib.parse import quote
 import uuid
 
 from test_mac_metadata import NativeMetadata, chmod_ace, FINDER_INFO, RESOURCE_FORK
+from test_mac_permissions import alternate_group
 
 
 def unlock_fixtures(root):
@@ -180,7 +181,7 @@ def test_volume_root(cli, root):
     subprocess.run(["/usr/bin/hdiutil", "create", "-srcfolder", source, "-fs", "APFS",
                     "-volname", label, "-format", "UDZO", image], check=True, stdout=subprocess.DEVNULL)
     response = subprocess.check_output(["/usr/sbin/diskutil", "image", "attach", "--nobrowse",
-                                        "--readOnly", "--plist", image])
+                                        "--readOnly", "--mountOptions", "owners", "--plist", image])
     mounts = [Path(row["mount-point"]) for row in plistlib.loads(response)["system-entities"]
               if row.get("mount-point")]
     try:
@@ -216,10 +217,10 @@ def test_temporary_paths(cli):
 
 
 def test_sync_failures(cli, fault_library, native, root, source, bundle):
-    def environment(directory, fault=None, interrupt=False, pool=None):
+    def environment(directory, fault=None, interrupt=False, pool=None, noowners=False):
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("DYLD_", "FSKIT_TEST_ARCHIVE_SYNC_"))}
-        if fault is not None or pool is not None:
+        if fault is not None or pool is not None or noowners:
             env.update(DYLD_INSERT_LIBRARIES=str(fault_library),
                        FSKIT_TEST_ARCHIVE_SYNC_ROOT=str(directory.resolve()))
         if fault is not None:
@@ -231,6 +232,8 @@ def test_sync_failures(cli, fault_library, native, root, source, bundle):
                        FSKIT_TEST_ARCHIVE_SYNC_MOUNT_SOURCE=mount_source)
         if interrupt:
             env["FSKIT_TEST_ARCHIVE_SYNC_INTERRUPT"] = "1"
+        if noowners:
+            env["FSKIT_TEST_ARCHIVE_SYNC_NOOWNERS"] = "1"
         return env
 
     def run(operation, original, target, *, fail=False, fault=None, interrupt=False, pool=None):
@@ -301,9 +304,72 @@ def test_sync_failures(cli, fault_library, native, root, source, bundle):
         assert result.returncode == 1, (result.stdout, result.stderr)
         assert "OpenZFS FSKit mount cannot store or expose native ACLs" in result.stdout, result.stdout
 
+    ownership = root / "ownership-preflight"
+    ownership.mkdir()
+    for operation, original, simulated, message in (
+            ("create", source, source, "source volume ignores ownership"),
+            ("restore", bundle, ownership, "restore destination volume ignores ownership")):
+        target = ownership / "forbidden"
+        result = subprocess.run([cli, "--gui", "archive", operation, original, target],
+                                env=environment(simulated, noowners=True),
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode != 0 and message in result.stderr, result.stderr
+        assert not list(ownership.iterdir()), "Ownership preflight left a staged archive or restore"
+
+    pool = ("good", "fskit", pool_url)
+    result = subprocess.run([cli, "--gui", "archive", "create", source, ownership / "forbidden.aar"],
+                            env=environment(source, pool=pool), capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0 and "cannot expose native macOS ACLs" in result.stderr, result.stderr
+    assert not list(ownership.iterdir()), "ACL preflight left a staged archive"
+
+    result = subprocess.run([cli, "--gui", "archive", "restore", bundle, ownership / "forbidden"],
+                            env=environment(ownership, pool=pool), capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0 and "does not support native macOS ACLs" in result.stderr, result.stderr
+    assert not list(ownership.iterdir()), "ACL preflight left a staged restore"
+
+    stored = ownership / "On the pool.aar"
+    result = subprocess.run([cli, "--gui", "archive", "create", source, stored],
+                            env=environment(ownership, pool=pool, noowners=True),
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0 and result.stdout.splitlines()[-1] == "OpenZFS-Archive-DeviceFlush", result
+    assert result.stderr.count("Injected pool receipt ") == 2, result.stderr
+    assert_private(native, stored, 0o600, stat.S_ISREG)
+
+    restored = root / "Restored with spaces"
+    result = subprocess.run([cli, "--gui", "archive", "restore", stored, restored],
+                            env=environment(stored, noowners=True), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0 and result.stdout.splitlines()[-1] in (
+        "OpenZFS-Archive-DeviceFlush", "OpenZFS-Archive-FileSync"), result
+    verify_tree(native, source, restored / source.name)
+
     print("Synchronization failures preserve staging before publication and report published paths after it")
     print("Interrupted synchronization is retried")
     print("Mounts with long pool names require fresh receipts and report unsupported ACLs")
+    print("GUI archive commands enforce source and restore ownership while permitting archive storage on FSKit")
+
+
+def test_ignored_ownership(cli, noowners_dir, native, native_root, source, bundle):
+    with tempfile.TemporaryDirectory(dir=noowners_dir.resolve(strict=True), prefix="fskit-noowners-") as work:
+        noowners = Path(work)
+        original = noowners / "Unverifiable original"
+        original.mkdir()
+        (original / "sample").write_bytes(b"synthetic ownership fixture")
+
+        for operation, input_path, output_path, purpose in (
+                ("create", original, native_root / "Refused.aar", "source"),
+                ("restore", bundle, noowners / "Refused", "restore destination")):
+            entries = set(output_path.parent.iterdir())
+            result = subprocess.run([cli, "--gui", "archive", operation, input_path, output_path],
+                                    capture_output=True, text=True, timeout=60)
+            assert result.returncode != 0 and f"{purpose} volume ignores ownership" in result.stderr, result
+            assert set(output_path.parent.iterdir()) == entries, "Ownership preflight left a staged result"
+
+        stored = noowners / "Archive storage.aar"
+        restored = native_root / "Recovered from noowners storage"
+        subprocess.run([cli, "--gui", "archive", "create", source, stored], check=True, timeout=60)
+        subprocess.run([cli, "--gui", "archive", "restore", stored, restored], check=True, timeout=60)
+        verify_tree(native, source, restored / source.name)
+    print("The real noowners mount was rejected for ownership capture and restore, and accepted for archive storage")
 
 
 def main():
@@ -311,6 +377,7 @@ def main():
     parser.add_argument("cli", type=Path)
     parser.add_argument("--volume-root", action="store_true")
     parser.add_argument("--sync-faults", type=Path, help="test-only fsync interposition library")
+    parser.add_argument("--noowners-dir", type=Path, help="private scratch directory on an existing noowners mount")
     args = parser.parse_args()
     if sys.flags.optimize or os.getuid() == 0:
         parser.error("Run as an ordinary user with assertions enabled")
@@ -318,7 +385,9 @@ def main():
     assert cli.name == "zfs-fskit" and cli.is_file()
     native = NativeMetadata()
     os.umask(0o077)
-    with tempfile.TemporaryDirectory(dir=Path.cwd() / ".local-build",
+    native_temp = Path(subprocess.check_output(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+                                               text=True).strip()).resolve(strict=True)
+    with tempfile.TemporaryDirectory(dir=native_temp,
                                      prefix="native-tree-") as work, ExitStack() as cleanup:
         root = Path(work)
         cleanup.callback(unlock_fixtures, root)
@@ -360,6 +429,10 @@ def main():
         document = groupdir / "Développement"
         document.write_bytes(bytes(range(251))*34)
         document.chmod(0o751)
+        if alternate_group(document, os.getgid()):
+            print("Testing an archived GID different from the destination directory's GID")
+        else:
+            print("Alternate GID fixture unavailable to this user")
         chmod_ace(document, 0, "everyone deny delete")
         native.set_xattr(document, FINDER_INFO, b"TEXTttxt"+bytes(24))
         # Cover the archive path for a fork larger than the file RPC limit.
@@ -443,6 +516,8 @@ def main():
             test_volume_root(cli, root)
         if args.sync_faults:
             test_sync_failures(cli, args.sync_faults.resolve(strict=True), native, root, source, bundle)
+        if args.noowners_dir:
+            test_ignored_ownership(cli, args.noowners_dir, native, root, source, bundle)
 
 
 if __name__ == "__main__":

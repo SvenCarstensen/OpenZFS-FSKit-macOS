@@ -49,10 +49,15 @@ archive_test_fstatfs(int fd, struct statfs *info)
 	int result = fstatfs(fd, info);
 	const char *type = getenv("FSKIT_TEST_ARCHIVE_SYNC_MOUNT_TYPE");
 	const char *source = getenv("FSKIT_TEST_ARCHIVE_SYNC_MOUNT_SOURCE");
+	const char *noowners = getenv("FSKIT_TEST_ARCHIVE_SYNC_NOOWNERS");
 	char path[PATH_MAX];
-	if (result == 0 && type != NULL && source != NULL) {
+	if (result == 0 && (noowners != NULL || (type != NULL && source != NULL))) {
 		const char *relative = archive_test_path(fd, path);
-		if (relative != NULL && !*relative) {
+		if (relative == NULL || *relative)
+			return (result);
+		if (noowners != NULL)
+			info->f_flags |= MNT_IGNORE_OWNERSHIP;
+		if (type != NULL && source != NULL) {
 			strlcpy(info->f_fstypename, type,
 			    sizeof (info->f_fstypename));
 			strlcpy(info->f_mntfromname, source,

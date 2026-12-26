@@ -105,10 +105,20 @@ vdev_file_is_pinned_disk(vdev_t *vd)
 {
 	if (vd->vdev_ops != &vdev_disk_ops)
 		return (B_FALSE);
-
 	vdev_file_t *vf = vd->vdev_tsd;
 	return (vf != NULL && vf->vf_file != NULL &&
 	    vf->vf_file->f_disk_block_size != 0);
+}
+
+boolean_t
+vdev_file_is_pinned(vdev_t *vd)
+{
+	if (vd->vdev_ops != &vdev_disk_ops && vd->vdev_ops != &vdev_file_ops)
+		return (B_FALSE);
+
+	vdev_file_t *vf = vd->vdev_tsd;
+	return (vf != NULL && vf->vf_file != NULL &&
+	    vf->vf_file->f_pinned);
 }
 #endif
 
@@ -278,7 +288,7 @@ vdev_file_io_fsync(void *arg)
 
 #if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
 	/* ENOTSUP would disable later flushes and clear this error. */
-	if (zio->io_error == ENOTSUP && vdev_file_is_pinned_disk(zio->io_vd))
+	if (zio->io_error == ENOTSUP && vdev_file_is_pinned(zio->io_vd))
 		zio->io_error = SET_ERROR(EIO);
 #endif
 	zio_interrupt(zio);
@@ -316,7 +326,7 @@ vdev_file_io_start(zio_t *zio)
 		}
 
 #if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
-		if (zfs_nocacheflush && !vdev_file_is_pinned_disk(vd)) {
+		if (zfs_nocacheflush && !vdev_file_is_pinned(vd)) {
 #else
 		if (zfs_nocacheflush) {
 #endif

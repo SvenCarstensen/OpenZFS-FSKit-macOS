@@ -10,6 +10,30 @@ The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
 
+## Build 2450 POSIX durability and mounted scrub tests
+
+Run the test against an enabled, separately signed `zfslab` app and an
+idle Lab App Group.
+
+```sh
+python3 -B tests/fskit/test_signed_posix_sync.py "$HOME/Applications/OpenZFS FSKit Labor.app"
+python3 -B tests/fskit/test_signed_live_scrub.py "$HOME/Applications/OpenZFS FSKit Labor.app"
+```
+
+The scrub test checks live counters on all four members, rejects a different
+pool GUID and a read-only scrub request, and verifies a concurrent write after
+a read-only reimport.
+
+The test uses fresh regular file vdevs for each case. It compares an
+ordinary `cp`, then kills its own service immediately after POSIX
+`fsync` returns on an open regular file. In a separate pool it
+synchronizes a temporary file, renames it over the destination and kills
+its service immediately after `fsync` on the parent directory. Read-only
+reimport must return the exact bytes and mode and show the final name
+without the temporary name. It also checks that the read-only import
+leaves the vdev images unchanged. On failure it retains the fixture and
+logs. Use `--case file` or `--case rename` to run a single case.
+
 ## Build 2443 permission and recovery tests
 
 Use the lab binaries with private file VDEVs. The archive test takes the compiled wrapper executable named `zfs-fskit` and uses new native source and restore directories. These tests run without an installed extension.
@@ -553,7 +577,8 @@ python3 -B tests/fskit/test_signed_archive.py "$app" "$cli/zfs-fskit" "$cli/zfs-
 ```
 
 The test creates four new file vdevs under `.local-build` and verifies the
-identity of their writable mount. It checks that a direct copy reports
+identity of their writable mount. It stores the source and restore fixtures in
+the user's private APFS temporary directory with ownership enabled. It checks that a direct copy reports
 missing links, FinderInfo, the resource fork and an ACL on the affected
 paths. Immediately after archive creation reports success, the test
 suspends its own helper and makes copy-on-write checkpoints of the four
@@ -565,8 +590,9 @@ byte-identical and returns the published archive. After restoring to a
 native directory, it checks the data fork, two names for the immutable
 inode, the symlink, the ordered ACL denying attribute writes, FinderInfo
 and a resource fork larger than 1 MiB. The CLI comparison
-must also succeed. On success the test removes its fixture. On failure it
-reports the retained fixture and any helper still running. Use
+must also succeed. The archive commands use the graphical entry point and
+check its publication receipts. On success the test removes its fixtures. On
+failure it reports the retained fixtures and any helper still running. Use
 `--work-dir` to select another private APFS workspace.
 
 ## Coverage limits

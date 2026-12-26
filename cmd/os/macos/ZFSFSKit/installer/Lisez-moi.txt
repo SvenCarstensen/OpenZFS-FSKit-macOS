@@ -70,9 +70,10 @@ le pool exporté et le démarrage automatique désactivé.
 Maintenance et remplacement d’un disque
 
 Un point rouge sur l’icône signale qu’une vérification est nécessaire. Consultez
-« Détails et disques… » dans le menu du pool. Avant toute maintenance, éjectez le volume
-et attendez la fin de l’exportation. Le menu permet de vérifier l’état du pool, de lancer
-un scrub et de créer des instantanés du jeu de données racine.
+« Détails et disques… » dans le menu du pool pour voir les erreurs de chaque disque
+et la progression du scrub. Vous pouvez lancer un scrub lorsque le volume est monté
+en lecture et en écriture. Avant de remplacer un disque ou de créer un instantané
+hors ligne, éjectez le volume et attendez la fin de l’exportation.
 
 Prévoyez une sauvegarde indépendante à jour. Si le disque défaillant se trouve dans
 un boîtier, éteignez le boîtier avant l’échange. Remplacez uniquement le disque défaillant

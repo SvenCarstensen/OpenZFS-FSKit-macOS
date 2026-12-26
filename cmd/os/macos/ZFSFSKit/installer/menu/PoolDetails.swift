@@ -10,6 +10,18 @@ struct PoolDetails: View {
     let openFinder: () -> Void
     let close: () -> Void
 
+    private struct Reading {
+        let volume: Mounted
+        let guid: String
+        let when: Date
+        let report: LivePoolStatus
+    }
+    @State private var reading: Reading?
+    private var live: LivePoolStatus? {
+        guard let reading, reading.guid == record.guid, reading.volume == row.mount,
+              !outdated, (0...45).contains(Date().timeIntervalSince(reading.when)) else { return nil }
+        return reading.report
+    }
     @State private var showsTechnicalDetails = false
 
     private struct Status {
@@ -46,7 +58,7 @@ struct PoolDetails: View {
     }
     private var online: Bool {
         guard let activity = row.activity, activity.operation == "mount", activity.state == "ONLINE" else { return false }
-        return canOpenFinder && row.mount?.readOnly == false && row.missing.isEmpty &&
+        return live?.healthy == true && canOpenFinder && row.mount?.readOnly == false && row.missing.isEmpty &&
             record.members.allSatisfy { row.devices[$0] != nil }
     }
 
@@ -64,7 +76,7 @@ struct PoolDetails: View {
             return Status(title: word("Austausch offen", "Replacement pending", "Remplacement en attente", "Sustitución pendiente"),
                           icon: "arrow.triangle.2.circlepath", color: .orange)
         }
-        if row.warning { return Status(title: row.status, icon: "exclamationmark.triangle.fill", color: .orange) }
+        if row.warning || live?.healthy == false { return Status(title: word("Prüfung erforderlich", "Check required", "Vérification nécessaire", "Se necesita revisión"), icon: "exclamationmark.triangle.fill", color: .orange) }
         if row.mount?.readOnly == true { return Status(title: row.status, icon: "lock.fill", color: .orange) }
         if online {
             return Status(title: word("Online", "Online", "En ligne", "En línea"),
@@ -83,6 +95,7 @@ struct PoolDetails: View {
                     header
                     storage
                     PoolCompression(stats: outdated ? nil : row.compression)
+                    if row.mount != nil { scanStatus }
                     drives
                     technicalDetails
                 }
@@ -94,7 +107,45 @@ struct PoolDetails: View {
         }
         .frame(width: 570, height: 610)
         .background(Color(nsColor: .windowBackgroundColor))
+        .task(id: refreshed) {
+            guard let volume = row.mount, !row.mismatch else { reading = nil; return }
+            let selected = record
+            let result = await Task.detached(priority: .utility) {
+                let tools = Tools.installed
+                guard (try? tools.verify()) != nil else { return nil as LivePoolStatus? }
+                return try? tools.liveStatus(selected)
+            }.value
+            if !Task.isCancelled { reading = result.map { Reading(volume: volume, guid: selected.guid, when: Date(), report: $0) } }
+        }
         .onExitCommand(perform: close)
+    }
+
+    private var scanStatus: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionTitle(word("ZFS-Datenprüfung", "ZFS scan", "Vérification ZFS", "Verificación ZFS"))
+            if let live {
+                let title = live.scan == "resilver" ? word("Wiederaufbau", "Resilver", "Reconstruction", "Reconstrucción") : "Scrub"
+                switch live.state {
+                case "running", "paused":
+                    Text(title + (live.state == "paused" ? " · " + word("Pausiert", "Paused", "En pause", "En pausa") : ""))
+                    if live.total > 0 {
+                        ProgressView(value: min(Double(live.examined) / Double(live.total), 1))
+                    }
+                    Text("\(byteCount(Double(live.examined))) / \(byteCount(Double(live.total)))").monospacedDigit()
+                case "finished": Text(title + " · " + word("Abgeschlossen", "Completed", "Terminé", "Finalizado"))
+                case "canceled": Text(title + " · " + word("Abgebrochen", "Canceled", "Annulé", "Cancelado"))
+                case "none": Text(word("Keine Prüfung aufgezeichnet", "No scan recorded", "Aucune vérification enregistrée", "Ninguna verificación registrada"))
+                default: Text(word("Status unbekannt", "Unknown status", "État inconnu", "Estado desconocido"))
+                }
+                if live.scan != "none" {
+                    Text(word("Prüffehler", "Scan errors", "Erreurs de vérification", "Errores de verificación") + " · " + String(live.errors))
+                }
+            } else {
+                Text(word("Live-Daten nicht verfügbar", "Live data unavailable", "Données en direct indisponibles", "Datos en vivo no disponibles"))
+            }
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var header: some View {
@@ -250,7 +301,9 @@ struct PoolDetails: View {
     private func drive(_ slot: Int) -> some View {
         let id = record.members[slot]
         let device = row.devices[id]
-        let state: DriveState = if row.suspect.contains(id) { .check }
+        let member = live?.members.first(where: { $0.slot == slot + 1 })
+        let hasErrors = member.map { $0.state != "ONLINE" || $0.read != 0 || $0.write != 0 || $0.checksum != 0 } ?? false
+        let state: DriveState = if hasErrors || row.suspect.contains(id) { .check }
         else if row.missing.contains(id) { .missing }
         else if device != nil { .detected }
         else { .check }
@@ -265,8 +318,15 @@ struct PoolDetails: View {
                 .foregroundStyle(.secondary)
                 .frame(width: 19)
                 .accessibilityHidden(true)
-            Text(driveName(slot))
-                .fontWeight(.medium)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(driveName(slot)).fontWeight(.medium)
+                if let member {
+                    Text("R \(member.read) · W \(member.write) · CKSUM \(member.checksum)")
+                        .font(.caption.monospacedDigit())
+                        .help(word("Lese-, Schreib- und Prüfsummenfehler", "Read, write and checksum errors",
+                                   "Erreurs de lecture, d’écriture et de somme de contrôle", "Errores de lectura, escritura y suma de verificación"))
+                }
+            }
             Text(verbatim: device ?? "–")
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)

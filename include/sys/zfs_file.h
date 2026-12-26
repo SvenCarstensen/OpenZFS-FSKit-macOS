@@ -42,6 +42,7 @@ typedef struct zfs_file {
 	int f_dump_fd;
 #if defined(FSKIT) && defined(__APPLE__)
 	uint64_t f_disk_size;
+	boolean_t f_pinned; /* opened through the FSKit pool descriptor hook */
 	uint32_t f_disk_block_size;
 	int f_disk_open_mode;
 #endif

@@ -43,6 +43,7 @@ extern void vdev_file_fini(void);
 extern int vdev_file_os_io_start(zio_t *zio);
 #if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
 extern boolean_t vdev_file_is_pinned_disk(vdev_t *);
+extern boolean_t vdev_file_is_pinned(vdev_t *);
 #endif
 
 #ifdef	__cplusplus

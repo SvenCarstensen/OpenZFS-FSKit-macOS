@@ -89,6 +89,7 @@ int fskit_pool_recover_sized(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS], const char *new_path,
     uint64_t bytes);
 int fskit_pool_export(const char *pool);
+boolean_t fskit_pool_export_suspended(const char *pool);
 int fskit_pool_guid(const char *pool, uint64_t *guid);
 /* The caller frees the returned status with nvlist_free(). */
 int fskit_pool_status(const char *pool, nvlist_t **config);

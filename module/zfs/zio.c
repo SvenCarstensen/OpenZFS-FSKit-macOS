@@ -1740,7 +1740,7 @@ zio_flush(zio_t *pio, vdev_t *vd)
 
 	if (vd->vdev_children == 0) {
 #if defined(FSKIT) && defined(__APPLE__) && !defined(_KERNEL)
-		if (vdev_file_is_pinned_disk(vd) && vdev_writeable(vd))
+		if (vdev_file_is_pinned(vd) && vdev_writeable(vd))
 			flags &= ~ZIO_FLAG_DONT_PROPAGATE;
 #endif
 		zio_nowait(zio_create(pio, vd->vdev_spa, 0, NULL, NULL, 0, 0,

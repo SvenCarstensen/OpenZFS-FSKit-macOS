@@ -68,9 +68,10 @@ debe haberse exportado y el inicio automático debe estar desactivado.
 Mantenimiento y sustitución de una unidad
 
 El punto rojo del icono indica que hace falta una revisión. Consulta «Detalles y discos…»
-en el menú del pool. Antes del mantenimiento, expulsa el volumen y espera la exportación.
-El menú permite comprobar el estado, ejecutar un scrub y crear instantáneas del conjunto
-de datos raíz.
+en el menú del pool para ver los errores de cada unidad y el progreso del scrub.
+Puedes iniciar el scrub con el volumen montado en modo de lectura y escritura. Antes
+de sustituir una unidad o crear una instantánea sin conexión, expulsa el volumen
+y espera a que termine la exportación.
 
 Ten a mano una copia de seguridad independiente y actualizada. Si la unidad averiada
 está en una carcasa, apaga la carcasa antes del cambio. Sustituye solo la unidad

@@ -277,7 +277,7 @@ mount rules or the visibility of any drive.
   time. The Unix socket requires a private parent directory and peers with
   the same effective user ID. Any process of that user with access to the
   socket is trusted. The protocol exposes file operations on known handles.
-  Pool management and device selection are local CLI operations. A broken
+  A second connection from the owning account can read live error counts and scan progress or start a scrub on the imported pool. Device selection and membership changes require separate management operations. A broken
   connection invalidates its handles. Normal unmount can report a sync error
   until forced deactivation. Operations are never replayed on another pool.
 - [The ZPL bridge](cmd/os/macos/ZFSFSKit/zfs_fskit.c) implements create,
@@ -416,6 +416,13 @@ Other individual values and lists are bounded at 64 KiB.
 Larger forks and ambiguous layouts can prevent changes or deletion. Keep
 the original file if a copy program reports any error. The endpoint for
 named streams (`..namedfork/rsrc`) depends on the macOS mount.
+
+### Monitor a mounted pool
+
+Use `zfs-fskit zpool status POOL` to see per-member read, write and checksum
+errors and the scan's examined bytes, total and error count. Start an online
+scrub with `zfs-fskit zpool scrub POOL` on a writable mount. The menu exposes
+the same operation and updates **Details and drives** while the pool is in use.
 
 ### Compare a copied macOS directory tree
 

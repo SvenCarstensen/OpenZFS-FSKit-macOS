@@ -185,9 +185,11 @@ zfs_fskit_remote_close(zfs_fskit_remote_t *r)
 }
 
 static int
-begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_only)
+begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_only,
+    uint32_t flags)
 {
-	fsr_request_t q = { .op = out ? FSR_OPEN : FSR_PROBE, .value = *guid };
+	fsr_request_t q = { .op = out ? FSR_OPEN : FSR_PROBE, .value = *guid,
+	    .flags = flags };
 	fsr_reply_t p;
 	struct sockaddr_un un;
 	if (strlcpy(q.name, pool, sizeof (q.name)) >= sizeof (q.name))
@@ -222,7 +224,8 @@ begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_onl
 		err = fsr_check_peer(r->fd);
 	if (!err)
 		err = exchange(r, &q, &p, NULL, NULL);
-	if (!err && (p.value[1] > 1 || p.value[2] > 1 || (!out && p.value[2])))
+	if (!err && (p.value[1] > 1 || p.value[2] > 1 || (!out && p.value[2]) ||
+	    p.value[3] != flags))
 		err = EPROTO;
 	if (!err && (!p.value[0] || (out && *guid != p.value[0])))
 		err = ESTALE;
@@ -244,7 +247,7 @@ int
 zfs_fskit_remote_probe(const char *pool, uint64_t *guid)
 {
 	*guid = 0;
-	return (begin(pool, guid, NULL, NULL));
+	return (begin(pool, guid, NULL, NULL, 0));
 }
 
 int
@@ -252,14 +255,22 @@ zfs_fskit_remote_probe_access(const char *pool, uint64_t *guid, bool *read_only)
 {
 	*guid = 0;
 	*read_only = true;
-	return (begin(pool, guid, NULL, read_only));
+	return (begin(pool, guid, NULL, read_only, 0));
 }
 
 int
 zfs_fskit_remote_open(const char *pool, uint64_t guid, zfs_fskit_remote_t **out)
 {
 	*out = NULL;
-	return (begin(pool, &guid, out, NULL));
+	return (begin(pool, &guid, out, NULL, 0));
+}
+
+int
+zfs_fskit_remote_open_mount(const char *pool, uint64_t guid,
+    zfs_fskit_remote_t **out)
+{
+	*out = NULL;
+	return (begin(pool, &guid, out, NULL, FSR_OPEN_SYNC_MUTATIONS));
 }
 
 static int

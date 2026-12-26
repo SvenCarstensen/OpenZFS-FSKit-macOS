@@ -279,7 +279,7 @@ enum Request {
                 try session.connect(manualStartup: send)
                 try session.note("mount", "done")
             } catch {
-                try? session.note("mount", "failed")
+                session.noteFailure(error)
                 throw error
             }
         } catch {

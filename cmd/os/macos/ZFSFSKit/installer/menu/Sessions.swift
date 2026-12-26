@@ -19,6 +19,22 @@ struct Tools: Sendable {
     var cli: URL { host.appendingPathComponent("Contents/Helpers/FSKitCLI/zfs-fskit") }
     var broker: URL { host.appendingPathComponent("Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks") }
     var activator: URL { host.appendingPathComponent("Contents/MacOS/ZFSFSKitActivator") }
+    func liveStatus(_ record: PoolRecord) throws -> LivePoolStatus {
+        let helper = broker.deletingLastPathComponent().appendingPathComponent("zfs-fskit-pool")
+        let data = try Self.runGUIProcess(helper, ["live-status", record.pool, record.guid])
+        return try LivePoolStatus.checked(data, guid: record.guid, count: record.members.count)
+    }
+
+    func startLiveScrub(_ record: PoolRecord, volume: Mounted) throws {
+        _ = try verify()
+        guard try self.record(record.pool) == record, volume.pool == record.pool, !volume.readOnly,
+              try Mounted.all().filter({ $0.pool == record.pool }) == [volume] else {
+            throw PoolFailure(word("Volume hat sich geändert.", "Volume changed.",
+                                   "Le volume a changé.", "El volumen ha cambiado."))
+        }
+        let helper = broker.deletingLastPathComponent().appendingPathComponent("zfs-fskit-pool")
+        _ = try Self.runGUIProcess(helper, ["live-scrub", record.pool, record.guid])
+    }
     static var installed: Tools {
         let parent = Bundle.main.bundleURL.deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -317,6 +333,40 @@ struct Catalog: Sendable {
 
     static func statusFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".json") }
 
+    private static func exportFile(_ record: PoolRecord) -> URL {
+        activityDir.appendingPathComponent("export-" + record.guid + ".pending")
+    }
+
+    static func exportPending(_ record: PoolRecord) throws -> Bool {
+        let path = exportFile(record)
+        var metadata = stat()
+        if lstat(path.path, &metadata) != 0 {
+            if errno == ENOENT { return false }
+            throw PoolFailure(path.lastPathComponent)
+        }
+        guard try read(path, as: String.self) == record.guid else { throw PoolFailure(path.lastPathComponent) }
+        return true
+    }
+
+    static func markExportPending(_ record: PoolRecord) throws {
+        let path = exportFile(record)
+        try JSONEncoder().encode(record.guid).write(to: path, options: .atomic)
+        let directory = open(activityDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard directory >= 0 else { throw PoolFailure(path.lastPathComponent) }
+        defer { close(directory) }
+        let fd = openat(directory, path.lastPathComponent, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw PoolFailure(path.lastPathComponent) }
+        defer { close(fd) }
+        guard fsync(directory) == 0, fcntl(fd, F_FULLFSYNC) == 0 else {
+            throw PoolFailure(path.lastPathComponent)
+        }
+    }
+
+    static func clearExportPending(_ record: PoolRecord) throws {
+        let path = exportFile(record)
+        if unlink(path.path) != 0 && errno != ENOENT { throw PoolFailure(path.lastPathComponent) }
+    }
+
     static func createRecoveryFile(_ pool: String) -> URL {
         activityDir.appendingPathComponent(pool + ".create-recovery.json")
     }
@@ -374,7 +424,13 @@ struct Catalog: Sendable {
             let memberRecord = rename?.original ?? record ??
                 (invalidRename ? registration.flatMap { try? $0.checked($0.pool) } : nil)
             let members = memberRecord.map { drives.members(of: $0) }
-            let state = try? read(statusFile(rename?.original.pool ?? pool), as: Activity.self)
+            let recorded = try? read(statusFile(rename?.original.pool ?? pool), as: Activity.self)
+            var state = recorded?.guid == memberRecord?.guid ? recorded : nil
+            if let memberRecord, matches.isEmpty, state?.active != true,
+               (try? exportPending(memberRecord)) != false {
+                state = Activity(guid: memberRecord.guid, operation: "export", pid: 0,
+                                 timestamp: .distantPast, state: "failed")
+            }
             var mismatch = invalidRename || matches.count > 1 || members?.suspect.isEmpty == false
             if let memberRecord { used.formUnion(memberRecord.members) }
             if let record = memberRecord {
@@ -397,7 +453,7 @@ struct Catalog: Sendable {
                 }
             }
             return Row(pool: pool, record: rename == nil ? record : nil, mount: matches.first, missing: members?.missing ?? [],
-                       mismatch: mismatch, activity: state?.guid == memberRecord?.guid ? state : nil,
+                       mismatch: mismatch, activity: state,
                        unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path),
                        devices: members?.devices ?? [:], suspect: members?.suspect ?? [], pendingRename: rename)
         }
@@ -441,6 +497,24 @@ struct Session {
         let activity = Activity(guid: record.guid, operation: operation, pid: getpid(),
                                 timestamp: timestamp, state: state, compression: compression)
         try JSONEncoder().encode(activity).write(to: Catalog.statusFile(pool), options: .atomic)
+    }
+
+    struct UnconfirmedExport: LocalizedError {
+        let detail: String
+
+        var errorDescription: String? {
+            word("Sauberer Export nicht bestätigt.", "Clean export could not be confirmed.",
+                 "L’exportation propre n’a pas pu être confirmée.", "No se pudo confirmar la exportación correcta.")
+                + "\n" + detail
+        }
+    }
+
+    func noteFailure(_ error: Error) {
+        if error is UnconfirmedExport {
+            try? note("export", "failed")
+        } else {
+            try? note("mount", "failed")
+        }
     }
 
     private func checkAbsent() throws {
@@ -576,6 +650,9 @@ struct Session {
             try checkAbsent()
             try background.reserveImport()
         }
+        // The helper may import and modify the pool as soon as it starts.
+        // Keep this across crashes, even during mount negotiation.
+        try Catalog.markExportPending(record)
         bootLog?.notice("Launching pool service")
         do {
             try service.run()
@@ -738,6 +815,12 @@ struct Session {
             }
         }
         guard service.isRunning else {
+            if serving && service.terminationReason == .exit && service.terminationStatus == 0 {
+                try Catalog.clearExportPending(record)
+                try? note("export", "done")
+                if let problem { throw problem }
+                return
+            }
             let context = recent()
             if let bootLog {
                 let status = service.terminationStatus
@@ -750,11 +833,22 @@ struct Session {
                     bootLog.error("Pool service reported errno=\(code, privacy: .public)")
                 }
             }
+            if serving || context.contains("Clean export unconfirmed.") {
+                throw UnconfirmedExport(detail: context)
+            }
             throw PoolFailure("OpenZFS: " + context)
         }
         try? note("export", "running")
         if problem != nil { bootLog?.notice("Exporting pool after mount workflow failure") }
+        let exited = DispatchSemaphore(value: 0)
+        service.terminationHandler = { _ in exited.signal() }
         service.terminate()
+        // A slow healthy export must keep its claims and finish. Continue
+        // observing its result after publishing that confirmation is pending.
+        if service.isRunning && exited.wait(timeout: .now() + .seconds(45)) == .timedOut && service.isRunning {
+            try? note("export", "waiting")
+            bootLog?.notice("Still waiting for the pool service to finish export")
+        }
         service.waitUntilExit()
         guard service.terminationReason == .exit, service.terminationStatus == 0 else {
             let context = recent()
@@ -765,8 +859,10 @@ struct Session {
                     bootLog.error("Pool service reported errno=\(code, privacy: .public)")
                 }
             }
-            throw PoolFailure("Export: " + context)
+            throw UnconfirmedExport(detail: context)
         }
+        try Catalog.clearExportPending(record)
+        try? note("export", "done")
         bootLog?.notice("Pool export completed")
         if let problem { throw problem }
         // Never ask about a rename while requests are in flight. A local

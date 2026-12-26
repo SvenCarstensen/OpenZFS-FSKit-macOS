@@ -393,7 +393,30 @@ enum MacArchive {
         try FileManager.default.removeItem(at: links)
     }
 
-    static func run(_ args: [String], isMountedOpenZFS: (statfs) -> Bool) throws {
+    private static func requireOwnership(_ filesystem: statfs, at url: URL, purpose: String) throws {
+        guard filesystem.f_flags & UInt32(MNT_IGNORE_OWNERSHIP) == 0 else {
+            throw ArchiveError("The \(purpose) volume ignores ownership at \(url.path). Enable ownership to preserve owners and groups.")
+        }
+    }
+
+    private static func checkCaptureSource(_ source: URL, expected: stat, isMountedOpenZFS: (statfs) -> Bool) throws {
+        let fd = open(source.path, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw ioError("Could not open source directory", source, errno) }
+        defer { close(fd) }
+        var current = stat()
+        guard fstat(fd, &current) == 0 else { throw ioError("Could not inspect source directory", source, errno) }
+        guard current.st_dev == expected.st_dev, current.st_ino == expected.st_ino else {
+            throw ioError("Source directory changed", source, ESTALE)
+        }
+        var fs = statfs()
+        guard fstatfs(fd, &fs) == 0 else { throw ioError("Could not identify source filesystem", source, errno) }
+        try requireOwnership(fs, at: source, purpose: "source")
+        guard !isMountedOpenZFS(fs) else {
+            throw ArchiveError("The OpenZFS FSKit source at \(source.path) cannot expose native macOS ACLs. Choose the original on an ACL-capable volume.")
+        }
+    }
+
+    static func run(_ args: [String], isMountedOpenZFS: (statfs) -> Bool) throws -> Bool {
         guard args.count == 3, ["create", "restore"].contains(args[0]),
               !args[1].isEmpty, !args[2].isEmpty else {
             throw ArchiveError("Usage: zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE | restore TRUSTED_ARCHIVE NEW_DIR")
@@ -410,7 +433,10 @@ enum MacArchive {
             throw ArchiveError("Select a source directory for create or a regular archive file for restore.")
         }
         let canonical = try physicalURL(source, isDirectory: isCreation)
-        if isCreation { try checkDestinationOutside(parent, source: st) }
+        if isCreation {
+            try checkCaptureSource(canonical, expected: st, isMountedOpenZFS: isMountedOpenZFS)
+            try checkDestinationOutside(parent, source: st)
+        }
         let previousMask = umask(0o077)
         defer { umask(previousMask) }
         let parentFD = open(parent.path, O_SEARCH | O_NOFOLLOW_ANY | O_CLOEXEC)
@@ -420,13 +446,20 @@ enum MacArchive {
         guard fstatfs(parentFD, &fs) == 0 else {
             throw ioError("Could not identify destination filesystem", parent, errno)
         }
+        let poolDestination = isMountedOpenZFS(fs)
+        if !isCreation {
+            try requireOwnership(fs, at: parent, purpose: "restore destination")
+            guard !poolDestination, fpathconf(parentFD, _PC_EXTENDED_SECURITY_NP) != 0 else {
+                throw ArchiveError("The restore destination at \(parent.path) does not support native macOS ACLs. Choose an ACL-capable volume.")
+            }
+        }
         guard fstatat(parentFD, final.lastPathComponent, &st, AT_SYMLINK_NOFOLLOW) != 0 else {
             throw ioError("Destination already exists", final, EEXIST)
         }
         guard errno == ENOENT else { throw ioError("Could not inspect destination", final, errno) }
         let (stage, stageFD) = try workDirectory(in: parent, parentFD: parentFD)
         defer { close(stageFD) }
-        let poolFD = isMountedOpenZFS(fs) ? stageFD : nil
+        let poolFD = poolDestination ? stageFD : nil
         let manifest = stage.appendingPathComponent("manifest")
         // Publish the enclosing restore directory. The tree root itself can have
         // a delete-denying ACL or an immutable flag that forbids a rename.
@@ -499,5 +532,6 @@ enum MacArchive {
         } catch {
             throw ArchiveError("\(error.localizedDescription) Published and synchronized at \(final.path). Staging directory: \(stage.path)")
         }
+        return fullFlushBeforePublish && fullFlushAfterPublish
     }
 }

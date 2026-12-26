@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2449) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2450) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -133,8 +133,13 @@ Optional links live in `~/.local/bin`. Use explicit `zfs-fskit` forms when an ex
 ```
 
 The CLI also supports `zpool status`, `zpool list`, `zpool scrub`, `zfs list` and
-`zfs snapshot POOL@NAME`. Mounted status reports the mount. Scrub and snapshot run
-with the pool offline after checking the stored GUID in a separate read-only call.
+`zfs snapshot POOL@NAME`. For a mounted, registered pool, `zpool status POOL`
+asks the service that already owns the pool for its health, each member's
+read, write and checksum error counts, and the most recent scan. `zpool scrub POOL`
+starts an online scrub on a writable mount. Check progress or completion with
+`zpool status POOL`, or open **Details and drives** in the menu. The control request
+checks the registered GUID. A failed request on a mounted pool cannot start a second import.
+For an exported pool, scrub still waits for completion. Snapshot requires an exported pool.
 Use `mirror`, `raidz1`, `raidz2` or `raidz3` with the matching number of partitions.
 For rename, run the preview first. Use `--finalize` only to check a previously
 interrupted rename and complete the local registration. For destroy, use the
@@ -201,7 +206,19 @@ from the original and restore it on an ACL-capable volume.
 
 ### Restore macOS permissions
 
-Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture a native directory tree on the mounted pool. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
+Open **macOS archives** in the menu bar and choose **Archive a folder…** or
+**Restore an archive…**. Select the original directory or a trusted `.aar`
+archive and choose a new output path. The app uses the same verified archive
+workflow as the CLI. **Finder metadata and permissions…** lists the mounted
+volume’s ACL and resource-fork limits.
+
+Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture the original directory into a new archive. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
+
+The original directory and the filesystem receiving the restored tree must
+have ownership enabled. Use the original on an ACL-capable filesystem such
+as APFS, which also supports restoring native macOS ACLs. A mounted OpenZFS
+pool can store the `.aar` file. Capture from the original because FSKit cannot
+expose native macOS ACLs from a directory on the pool.
 
 Build 2444 synchronizes the staged data and the final directory entry. On a
 mounted OpenZFS destination it requires an acknowledgment from the active pool

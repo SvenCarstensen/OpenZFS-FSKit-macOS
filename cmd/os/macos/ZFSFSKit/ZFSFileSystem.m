@@ -189,7 +189,7 @@ probe_block(FSBlockDeviceResource *block, char pool[256], uint64_t *guid)
 	if (guid == 0)
 		return (EIO);
 	zfs_fskit_remote_t *remote = NULL;
-	rc = zfs_fskit_remote_open(pool.UTF8String, guid, &remote);
+	rc = zfs_fskit_remote_open_mount(pool.UTF8String, guid, &remote);
 	if (rc != 0)
 		return (rc);
 	if (remote == NULL)

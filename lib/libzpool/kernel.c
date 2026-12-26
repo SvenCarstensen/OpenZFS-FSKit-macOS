@@ -662,6 +662,7 @@ zfs_file_open(const char *path, int flags, int mode, zfs_file_t **fpp)
 	zfs_file_t *fp;
 	struct stat64 st;
 #if defined(FSKIT) && defined(__APPLE__)
+	boolean_t pinned = B_FALSE;
 	uint32_t block_size = 0;
 	uint64_t disk_size = 0;
 	int requested_mode = flags & O_ACCMODE;
@@ -682,6 +683,7 @@ zfs_file_open(const char *path, int flags, int mode, zfs_file_t **fpp)
 		if (err != 0)
 			return (err);
 #ifdef __APPLE__
+		pinned = B_TRUE;
 		if (disk) {
 			err = zfs_file_disk_check_mode(fd, requested_mode);
 			if (err == 0)
@@ -757,6 +759,7 @@ opened:
 	fp->f_fd = fd;
 	fp->f_dump_fd = dump_fd;
 #if defined(FSKIT) && defined(__APPLE__)
+	fp->f_pinned = pinned;
 	fp->f_disk_size = disk_size;
 	fp->f_disk_block_size = block_size;
 	fp->f_disk_open_mode = requested_mode;

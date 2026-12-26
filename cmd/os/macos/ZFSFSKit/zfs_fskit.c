@@ -74,7 +74,8 @@ static pthread_rwlock_t bridge_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* Data I/O, getattr and xattr reads share a lease. Take the stripe first
  * so a reader sees coherent size, timestamps and contents. Namespace,
- * other metadata, sync and teardown take the exclusive bridge lease. */
+ * other metadata, explicit volume sync and teardown take the exclusive
+ * bridge lease. */
 static pthread_mutex_t data_locks[64];
 static pthread_once_t data_once = PTHREAD_ONCE_INIT;
 
@@ -703,6 +704,7 @@ typedef struct writable_dataset {
 	sa_attr_type_t *table;
 	uint64_t root_obj;
 	uint64_t unlinked_obj;
+	volatile uint64_t committed_txg;
 	test_vdev_t *vdevs;
 	size_t vdev_count;
 	uint64_t top_guid;
@@ -1850,6 +1852,14 @@ commit_mutation(writable_dataset_t *ds, dmu_tx_t *tx, int error)
 {
 	uint64_t txg = dmu_tx_get_txg(tx);
 	dmu_tx_commit(tx);
+	/* Independent data operations can finish in a different TXG order. */
+	uint64_t previous = atomic_load_64(&ds->committed_txg);
+	while (previous < txg) {
+		uint64_t observed = atomic_cas_64(&ds->committed_txg, previous, txg);
+		if (observed == previous)
+			break;
+		previous = observed;
+	}
 	if (error == 0 && ds->os->os_sync == ZFS_SYNC_ALWAYS) {
 		error = txg_wait_synced_flags(dmu_objset_pool(ds->os), txg,
 		    TXG_WAIT_SUSPEND);
@@ -4181,6 +4191,26 @@ int
 zfs_fskit_removexattr(const char *pool, uint64_t obj, const char *name)
 {
 	return (xattr_change(pool, obj, name, NULL, 0, 0, true));
+}
+
+int
+zfs_fskit_sync_committed(const char *pool)
+{
+	if (pool == NULL || pool[0] == '\0')
+		return (EINVAL);
+	pthread_rwlock_rdlock(&bridge_lock);
+	writable_dataset_t *ds = find_writable_dataset(pool);
+	int error = ds == NULL ? EROFS : 0;
+	if (ds != NULL) {
+		uint64_t txg = atomic_load_64(&ds->committed_txg);
+		/* The operations are already committed under this registration.
+		 * Wait for their TXG, leaving concurrent data I/O able to run. */
+		if (txg != 0)
+			error = txg_wait_synced_flags(dmu_objset_pool(ds->os), txg,
+			    TXG_WAIT_SUSPEND);
+	}
+	pthread_rwlock_unlock(&bridge_lock);
+	return (error);
 }
 
 int

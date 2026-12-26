@@ -353,6 +353,12 @@ for helper in "$cli_tools/zfs-fskit-files" "$pool_tools/zfs-fskit-pool" "$app/Co
     "$menu_tools/OpenZFSMenu"; do
     cat > "$helper" <<'STUB'
 #!/bin/bash
+case "${1-}" in
+    live-status|live-scrub)
+        [[ ${TERRACLI_TEST_LIVE:-} && ${3-} == "$TERRACLI_TEST_GUID" ]] || exit 1
+        if [[ $1 == live-status ]]; then printf '%s\n' "$TERRACLI_TEST_LIVE"; fi
+        exit 0 ;;
+esac
 printf '[%s]\n' "$0"
 if [[ $# -gt 0 ]]; then printf '<%s>\n' "$@"; fi
 STUB
@@ -656,7 +662,25 @@ rm "$menu"
 mv "$fixture/real-menu" "$menu"
 
 rejected 1 zpool scrub testpool
-match 'ist über FSKit eingehängt' "$err"
+export TERRACLI_TEST_LIVE
+TERRACLI_TEST_LIVE=$(python3 - <<'LIVE'
+import json, os
+print(json.dumps(dict(guid=os.environ["TERRACLI_TEST_GUID"],healthy=False,scan="scrub",
+    state="running",examined=123,total=456,errors=0,
+    members=[dict(slot=i,guid=str(i+100),state="ONLINE",read=0,write=0,checksum=int(i==3))
+             for i in range(1,5)])))
+LIVE
+)
+zpool status testpool > "$out"
+match "$uuid3  ONLINE  read=0 write=0 checksum=1" "$out"
+match 'scan scrub running examined=123 total=456 errors=0' "$out"
+zpool list testpool > "$out"
+match $'\tALERT\t' "$out"
+zpool scrub testpool > "$out"
+match 'Online-Scrub für testpool angefordert' "$out"
+TERRACLI_TEST_MOUNTS="$readonly_mounts" rejected 1 zpool scrub testpool
+TERRACLI_TEST_MOUNTS="$duplicate_mounts" rejected 1 zpool scrub testpool
+unset TERRACLI_TEST_LIVE
 rejected 1 zfs snapshot testpool@blocked
 rejected 1 zfs-fskit register otherpool "${members[@]}"
 [[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Active mounts must not call broker'

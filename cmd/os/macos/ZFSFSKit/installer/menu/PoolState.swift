@@ -607,7 +607,12 @@ struct Mounted: Equatable, Sendable {
 
 extension Activity {
     var active: Bool {
-        state == "running" && pid > 1 && kill(pid, 0) == 0
+        (state == "running" || (operation == "export" && state == "waiting")) &&
+            pid > 1 && kill(pid, 0) == 0
+    }
+
+    var exportUnconfirmed: Bool {
+        operation == "export" && ["failed", "running", "waiting"].contains(state)
     }
 
     static func parseHealth(_ log: String, record: PoolRecord) -> String? {
@@ -678,7 +683,7 @@ struct Row: Sendable {
         if mismatch || (record == nil && !unregistered) { return true }
         if !missing.isEmpty && (missing.count < memberCount || mount != nil) { return true }
         guard let activity else { return false }
-        if activity.state == "running" { return !activity.active }
+        if activity.state == "running" || activity.exportUnconfirmed { return !activity.active }
         if activity.state == "ALERT" || activity.state == "failed" { return true }
         return mount != nil && (activity.state == "UNKNOWN" ||
                 (activity.operation == "mount" && activity.state == "ONLINE" &&
@@ -696,7 +701,11 @@ struct Row: Sendable {
             switch activity?.operation {
             case "replace": return word("Laufwerk wird wiederaufgebaut", "Rebuilding drive", "Reconstruction du disque", "Reconstruyendo unidad")
             case "scrub": return word("Datenprüfung läuft", "Scrub in progress", "Vérification en cours", "Verificando datos")
-            case "export": return word("Export läuft", "Exporting", "Exportation en cours", "Exportando")
+            case "export":
+                if activity?.state == "waiting" {
+                    return word("Export noch offen", "Waiting for export", "Exportation en attente", "Exportación pendiente")
+                }
+                return word("Export läuft", "Exporting", "Exportation en cours", "Exportando")
             case "rename", "finish-rename":
                 return word("Umbenennung läuft", "Renaming", "Renommage en cours", "Cambiando el nombre")
             default: return word("Vorgang läuft", "In progress", "En cours", "En curso")
@@ -704,6 +713,9 @@ struct Row: Sendable {
         }
         if !missing.isEmpty && (missing.count < memberCount || mount != nil) {
             return word("\(missing.count) von \(memberCount) fehlen", "\(missing.count) of \(memberCount) missing", "\(missing.count) sur \(memberCount) absents", "Faltan \(missing.count) de \(memberCount)")
+        }
+        if activity?.exportUnconfirmed == true {
+            return word("Export nicht bestätigt", "Export unconfirmed", "Exportation non confirmée", "Exportación sin confirmar")
         }
         if warning { return word("Prüfung erforderlich", "Check required", "Vérification nécessaire", "Se necesita revisión") }
         if let mount {
