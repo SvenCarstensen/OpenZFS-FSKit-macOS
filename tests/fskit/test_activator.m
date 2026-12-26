@@ -37,6 +37,7 @@ static bool finder_list_changed;
 static bool finder_snapshot_fails;
 static bool finder_insert_fails;
 static bool finder_insert_duplicates;
+static NSString *finder_prior_label;
 static bool finder_remove_fails;
 static void (^finder_after_insert)(NSDictionary *item);
 
@@ -171,7 +172,8 @@ mock_list_insert(LSSharedFileListRef list, LSSharedFileListItemRef after, CFStri
 		    [previous.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame) ||
 		    ![previous.path isEqualToString:target.path])
 			continue;
-		assert([entry[@"name"] isEqualToString:(__bridge NSString *)name]);
+		assert([entry[@"name"] isEqualToString:(__bridge NSString *)name] ||
+		    [entry[@"name"] isEqualToString:finder_prior_label]);
 		assert(entry[@"hidden"] == nil || [entry[@"hidden"] isEqual:@NO]);
 		assert(target != previous);
 		assert(after == (i == 0 ? kLSSharedFileListItemBeforeFirst :
@@ -210,6 +212,9 @@ mock_list_remove(LSSharedFileListRef list, LSSharedFileListItemRef item)
 }
 #pragma clang diagnostic pop
 
+#import "VolumeLabel.h"
+static NSString *fixture_volume_name = @"Pool";
+#define zfs_mounted_volume_name(path, fsid) fixture_volume_name
 #define ZFS_FSKIT_ACTIVATOR_TESTING
 #define getmntinfo_r_np(entries, flags) mock_getmntinfo(entries, flags)
 #define statfs(path, entry) mock_statfs(path, entry)
@@ -240,6 +245,7 @@ mock_list_remove(LSSharedFileListRef list, LSSharedFileListItemRef item)
 #undef unmount
 #undef statfs
 #undef getmntinfo_r_np
+#undef zfs_mounted_volume_name
 
 @interface TestHost : ZFSHost
 @property NSUInteger stopRequests;
@@ -857,6 +863,59 @@ check_finder_duplicate_refresh(void)
 	finder_insert_duplicates = false;
 }
 
+/* After a pool rename the bookmark resolves to the new mount, but retains
+ * the old display name. Only a previously verified item can be retitled. */
+static void
+check_renamed_finder_location(void)
+{
+	NSURL *url = [NSURL fileURLWithPath:@(fixture_path) isDirectory:YES];
+	NSString *key = [@"FSKitFinderTest." stringByAppendingString:NSUUID.UUID.UUIDString];
+	NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+	NSDictionary *before = @{@"id":@901, @"name":@"Unrelated"};
+	NSDictionary *old = @{@"id":@902, @"name":@"OldPool", @"url":url};
+	NSDictionary *after = @{@"id":@903, @"name":@"Another"};
+	NSArray *original = @[before, old, after];
+	struct statfs mounted = fixture_mount;
+	mount_present = true;
+	finder_entries = original;
+	finder_insert_duplicates = true;
+	finder_prior_label = @"OldPool";
+	@try {
+		/* Failure to read the live volume name cannot change the sidebar. */
+		fixture_volume_name = nil;
+		assert(!add_finder_volume_with_history(url, @"Pool", &mounted, key));
+		assert(finder_entries == original);
+		fixture_volume_name = @"Pool";
+		/* No history, another item ID, and a user-hidden bookmark must survive. */
+		assert(!add_finder_volume_with_history(url, @"Pool", &mounted, key));
+		[defaults setObject:@{@"label":@"OldPool", @"itemID":@904} forKey:key];
+		assert(!add_finder_volume_with_history(url, @"Pool", &mounted, key));
+		assert(finder_entries == original);
+		[defaults setObject:@{@"label":@"OldPool", @"itemID":@902} forKey:key];
+		finder_entries = @[before, @{@"id":@902, @"name":@"OldPool", @"url":url, @"hidden":@YES}, after];
+		assert(!add_finder_volume_with_history(url, @"Pool", &mounted, key));
+		assert(finder_entries.count == 3);
+
+		finder_entries = original;
+		finder_remove_fails = true;
+		assert(!add_finder_volume_with_history(url, @"Pool", &mounted, key));
+		assert(finder_entries.count == 4 && [[defaults dictionaryForKey:key][@"itemID"] unsignedIntValue] == 902);
+		finder_remove_fails = false;
+		/* Finish without inserting a third entry. */
+		unsigned inserted = finder_insert_requests;
+		assert(add_finder_volume_with_history(url, @"Pool", &mounted, key));
+		assert(finder_entries.count == 3 && finder_entries[0] == before && finder_entries[2] == after);
+		assert([finder_entries[1][@"name"] isEqualToString:@"Pool"] && finder_insert_requests == inserted);
+		assert([[defaults dictionaryForKey:key][@"itemID"] isEqual:finder_entries[1][@"id"]]);
+		assert([[defaults dictionaryForKey:key][@"label"] isEqual:@"Pool"]);
+	} @finally {
+		[defaults removeObjectForKey:key];
+		finder_remove_fails = false;
+		finder_insert_duplicates = false;
+		finder_prior_label = nil;
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -874,6 +933,7 @@ main(int argc, char **argv)
 		check_finder_locations();
 		check_refresh_finder_cli();
 		check_finder_duplicate_refresh();
+		check_renamed_finder_location();
 		puts("FSKit activator validation, mocked mount lifecycle and Finder locations passed");
 		return (0);
 	}

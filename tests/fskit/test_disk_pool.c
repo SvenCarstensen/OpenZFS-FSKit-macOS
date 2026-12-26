@@ -245,6 +245,31 @@ read_label(int fd, off_t offset, vdev_phys_t *phys, uint64_t expected_state)
 }
 
 static void
+check_renamed_labels(const char *name, const int fds[FSKIT_TEST_DISKS],
+    uint64_t guid, off_t first_member_size)
+{
+	vdev_phys_t phys;
+	for (size_t member = 0; member < FSKIT_TEST_DISKS; member++) {
+		uint64_t size = P2ALIGN_TYPED(member == 0 ? first_member_size :
+		    image_size, sizeof (vdev_label_t), uint64_t);
+		for (int slot = 0; slot < VDEV_LABELS; slot++) {
+			off_t offset = vdev_label_offset(size, slot,
+			    offsetof(vdev_label_t, vl_vdev_phys));
+			nvlist_t *label = read_label_config(fds[member], offset,
+			    &phys, POOL_STATE_EXPORTED);
+			const char *found_name;
+			uint64_t found_guid;
+			CHECK(nvlist_lookup_string(label, ZPOOL_CONFIG_POOL_NAME,
+			    &found_name), 0);
+			CHECK(nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_GUID,
+			    &found_guid), 0);
+			REQUIRE(strcmp(found_name, name) == 0 && found_guid == guid);
+			nvlist_free(label);
+		}
+	}
+}
+
+static void
 check_destroy_requires_export(const char *const paths[FSKIT_TEST_DISKS],
     const int fds[FSKIT_TEST_DISKS], uint64_t guid)
 {
@@ -547,9 +572,47 @@ check_maintenance(const char *const paths[FSKIT_TEST_DISKS],
 	CHECK(fskit_pool_open_disks(pool, reordered, pinned, 0, 0), 0);
 	check_status(rebuilt, FSKIT_TEST_DISKS);
 	verify_payload();
+	const char *old_name = pool;
+	const char *new_name = "fskit_renamed";
+	writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_rename_disks(old_name, reordered, pinned, guid,
+	    new_name), EBUSY);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
 	check_destroy_requires_export(reordered, pinned, guid);
 
 	writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_rename_disks(old_name, reordered, pinned, wrong_guid,
+	    new_name), EPERM);
+	check_renamed_labels(old_name, pinned, guid, replacement_size);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	CHECK(fskit_pool_rename_disks(old_name, reordered, pinned, guid,
+	    new_name), 0);
+	REQUIRE(fskit_test_disk_write_requests() > writes);
+	writes = fskit_test_disk_write_requests();
+	check_renamed_labels(new_name, pinned, guid, replacement_size);
+	CHECK(fskit_pool_rename_disks(old_name, reordered, pinned, guid,
+	    new_name), EPERM);
+	int read_only[FSKIT_TEST_DISKS];
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++) {
+		const char *image = i == target ? replacement_image :
+		    images[rebuild_order[i]];
+		read_only[i] = openat(dirfd, image, O_RDONLY | O_NOFOLLOW |
+		    O_CLOEXEC);
+		REQUIRE(read_only[i] >= 0);
+	}
+	CHECK(fskit_pool_open_disks(old_name, reordered, read_only, 0, 1), EPERM);
+	pool = new_name;
+	CHECK(fskit_pool_open_disks(pool, reordered, read_only, 0, 1), 0);
+	CHECK(fskit_pool_guid(pool, &open_guid), 0);
+	REQUIRE(open_guid == guid);
+	check_status(rebuilt, FSKIT_TEST_DISKS);
+	verify_readonly();
+	CHECK(fskit_pool_export(pool), 0);
+	for (size_t i = 0; i < FSKIT_TEST_DISKS; i++)
+		REQUIRE(close(read_only[i]) == 0);
+	REQUIRE(fskit_test_disk_write_requests() == writes);
+	puts("FSKit offline rename preserved the GUID and payload on private file-backed disks.");
+
 	CHECK(fskit_pool_destroy_disks(pool, reordered, pinned, wrong_guid), EPERM);
 	REQUIRE(fskit_test_disk_write_requests() == writes);
 	CHECK(fskit_pool_destroy_disks(pool, reordered, pinned, guid), 0);

@@ -58,11 +58,14 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var catalog: Catalog?
     private var failure: String?
     private var refreshing = false
+    private var refreshQueued = false
+    private var renamingPool = false
+    private var writingVolumeName = false
     private var lastScan = Date.distantPast
     private var detailsWindow: NSWindow?
     private var creationWindow: NSWindow?
     private var selectedPool: String?
-    private var sidebarVolume: Mounted?
+    private var sidebarVolume: (mount: Mounted, label: String?)?
     private var bootSetup = false
     private var restoreStartup: (target: String, guid: String, since: Date)?
     private var cancelTitle: String { word("Abbrechen","Cancel","Annuler","Cancelar") }
@@ -76,11 +79,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         item.menu = menu
         item.autosaveName = "OpenZFS FSKit"
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(volumeRenamed(_:)),
+            name: NSWorkspace.didRenameVolumeNotification, object: nil)
         draw()
         refresh()
         Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+    }
+
+    @objc nonisolated private func volumeRenamed(_ notification: Notification) {
+        Task { @MainActor [weak self] in self?.refresh() }
     }
 
     private func draw() {
@@ -99,32 +108,51 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        guard !refreshing else { return }
+        guard !refreshing else { refreshQueued = true; return }
         refreshing = true
         Task {
-            defer { refreshing = false; draw() }
+            defer {
+                refreshing = false
+                draw()
+                if refreshQueued { refreshQueued = false; refresh() }
+            }
             do {
-                catalog = try await Task.detached(priority: .utility) { try Catalog.scan() }.value
+                let (snapshot, sidebar) = try await Task.detached(priority: .utility) {
+                    let snapshot = try Catalog.scan()
+                    let sidebar = snapshot.rows.compactMap(\.mount).first.map { ($0, try? $0.displayName()) }
+                    return (snapshot, sidebar)
+                }.value
+                catalog = snapshot
                 lastScan = Date()
-                // An early mount can predate Finder. Refresh it once in the
-                // Aqua session, without opening a new window on every login.
-                let current = catalog?.rows.first(where: { $0.mount != nil })?.mount
-                if current != sidebarVolume {
-                    sidebarVolume = current
-                    if let current, CommandLine.arguments.contains("--login-menu") {
-                        Task.detached(priority: .utility) {
-                            try? await Task.sleep(for: .seconds(4))
-                            let tools = Tools.installed
-                            if (try? tools.verify()) != nil { tools.refreshFinder(current) }
-                        }
-                    }
-                }
+                updateSidebar(sidebar)
                 failure = nil
             } catch { failure = error.localizedDescription }
-            if let pool = selectedPool, detailsWindow?.isVisible == true {
-                updateDetails(pool)
+            if let pool = selectedPool, detailsWindow?.isVisible == true, !renamingPool {
+                if let moved = catalog?.rows.first(where: { $0.pendingRename?.original.pool == pool }) {
+                    selectedPool = moved.pool
+                }
+                updateDetails(selectedPool ?? pool)
             }
             if failure == nil, !bootSetup, !performingJob, let catalog { checkRenameOffers(catalog) }
+        }
+    }
+
+    private func updateSidebar(_ current: (Mounted, String?)?) {
+        guard !writingVolumeName else { return }
+        guard let (mounted, label) = current else { sidebarVolume = nil; return }
+        let previous = sidebarVolume
+        let sameMount = previous?.mount.id == mounted.id && previous?.mount.pool == mounted.pool
+        sidebarVolume = (mounted, label ?? (sameMount ? previous?.label : nil))
+        let renamed = sameMount && (previous?.mount.path != mounted.path ||
+            (label != nil && previous?.label != label))
+        // Establish the original Finder title even if the menu launches
+        // after a mount. At login, give Finder time to finish starting.
+        let loginMount = !sameMount && CommandLine.arguments.contains("--login-menu")
+        guard renamed || !sameMount else { return }
+        Task.detached(priority: .utility) {
+            if loginMount { try? await Task.sleep(for: .seconds(4)) }
+            let tools = Tools.installed
+            if (try? tools.verify()) != nil { tools.refreshFinder(mounted) }
         }
     }
 
@@ -174,7 +202,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateDetails(_ pool: String) {
         guard failure == nil, let row = catalog?.rows.first(where: { $0.pool == pool }),
-              let record = row.record else {
+              let record = row.record ?? row.pendingRename?.original else {
             detailsWindow?.close()
             selectedPool = nil
             show(pool, failure ?? word("Pool nicht mehr registriert.", "Pool no longer registered.",
@@ -324,6 +352,42 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         word("Pool umbenennen…", "Rename pool…", "Renommer le pool…", "Renombrar pool…")
     }
 
+    private var volumeRenameTitle: String {
+        word("Finder-Anzeigenamen ändern…", "Change Finder display name…",
+             "Modifier le nom affiché dans le Finder…", "Cambiar el nombre en Finder…")
+    }
+
+    private func renameVolume(_ volume: Mounted) async throws {
+        let current = try await Task.detached(priority: .userInitiated) { try volume.displayName() }.value
+        let prompt = word("Gib den Namen ein, der im Finder angezeigt werden soll.",
+                          "Enter the name to display in Finder.",
+                          "Saisissez le nom à afficher dans le Finder.",
+                          "Introduce el nombre que se mostrará en Finder.")
+        guard let label = input(volumeRenameTitle, prompt, initial: current), label != current else { return }
+        guard Mounted.validLabel(label) else {
+            throw PoolFailure(word(
+                "Verwende 1–255 UTF-8-Bytes und vermeide einen Punkt am Anfang, /, : und Leerzeichen am Rand.",
+                "Use 1–255 UTF-8 bytes and avoid a leading period, /, : and spaces at either end.",
+                "Utilisez 1 à 255 octets UTF-8. Évitez le point initial, /, : et les espaces aux extrémités.",
+                "Usa de 1 a 255 bytes UTF-8. Evita un punto inicial, /, : y espacios al principio o al final."))
+        }
+        writingVolumeName = true
+        defer { writingVolumeName = false }
+        let updated: Mounted? = try await Task.detached(priority: .userInitiated) {
+            let tools = Tools.installed
+            let verified = (try? tools.verify()) != nil
+            // Record the old title before asking macOS to advance it.
+            if verified { tools.refreshFinder(volume) }
+            try volume.renameLabel(label)
+            guard verified, let mounted = (try? Mounted.all())?.first(where: {
+                $0.pool == volume.pool && $0.id == volume.id && !$0.readOnly
+            }) else { return nil }
+            tools.refreshFinder(mounted)
+            return mounted
+        }.value
+        if let updated { sidebarVolume = (updated, label) }
+    }
+
     private func checkRenameOffers(_ catalog: Catalog) {
         if let restore = restoreStartup {
             if let record = catalog.rows.compactMap(\.record).first(where: {
@@ -340,21 +404,24 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let path = RenameOffer.path(row.pool)
             guard let offer = try? Catalog.read(path, as: RenameOffer.self), offer.matches(row),
                   unlink(path.path) == 0 else { continue }
+            performingJob = true
             NSApp.activate()
-            renamePool(offer.record, suggested: offer.label.name)
+            Task {
+                defer { performingJob = false; refresh() }
+                do { try await renamePool(offer.record, suggested: offer.label.name) }
+                catch { show(renameTitle, error.localizedDescription) }
+            }
             return
         }
     }
 
-    private func renamePool(_ record: PoolRecord, suggested: String? = nil) {
+    private func renamePool(_ record: PoolRecord, suggested: String? = nil) async throws {
         let plan = BootPlan(record)
         let configured = plan.installed
         let question = word("Auch den ZFS-Pool umbenennen?", "Rename the ZFS pool too?",
                             "Renommer aussi le pool ZFS ?", "¿Renombrar también el pool ZFS?")
-        let intro = word("Der Finder-Name ist bereits gespeichert. Mit „Abbrechen“ bleibt der Poolname unverändert.",
-                         "The Finder name is saved. Cancel to keep the current pool name.",
-                         "Le nom du Finder est enregistré. Annulez pour conserver le nom actuel du pool.",
-                         "El nombre del Finder ya se ha guardado. Cancela para mantener el nombre actual del pool.")
+        let intro = word("Der Finder-Anzeigename wurde gespeichert.", "The Finder display name has been saved.",
+                         "Le nom affiché dans le Finder a été enregistré.", "Se ha guardado el nombre de Finder.")
         let hint = word("Der Pool ist ausgeworfen. Der neue Name gilt auch auf den Laufwerken. Verwende 1–63 Zeichen aus A–Z, a–z, 0–9 und . _ - und beginne mit einem Buchstaben.",
                         "The pool is ejected. The new name is written to the drives. Use 1–63 characters from A–Z, a–z, 0–9 and . _ - starting with a letter.",
                         "Le pool est démonté. Le nouveau nom sera écrit sur les disques. Utilisez 1 à 63 caractères parmi A–Z, a–z, 0–9 et . _ - en commençant par une lettre.",
@@ -363,7 +430,12 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         "Automatic startup will be disabled first. You can enable it again after renaming.",
                         "Le démarrage automatique sera désactivé. Vous pourrez le réactiver après le changement de nom.",
                         "Se desactivará el inicio automático. Podrás volver a activarlo después del cambio de nombre.")
-        let description = [suggested == nil ? nil : intro, hint, configured ? note : nil].compactMap { $0 }.joined(separator:"\n\n")
+        let authorization = word("macOS kann dich um die Freigabe der Laufwerke bitten.",
+                                 "macOS may ask you to authorize access to the drives.",
+                                 "macOS peut vous demander d’autoriser l’accès aux disques.",
+                                 "macOS puede pedirte que autorices el acceso a las unidades.")
+        let description = [suggested == nil ? nil : intro, hint, configured ? note : nil, authorization]
+            .compactMap { $0 }.joined(separator: "\n\n")
         guard let target = input(suggested == nil ? renameTitle : question,
                                  record.pool + "\n\n" + description, initial:suggested ?? record.pool) else { return }
         guard nameOK(target), record.pool.caseInsensitiveCompare(target) != .orderedSame,
@@ -372,22 +444,118 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                    "Choisissez un nom valide et disponible.", "Elige un nombre válido y libre."))
             return
         }
-        bootSetup = true
-        Task {
-            defer { bootSetup = false; refresh() }
-            do {
+        try await performPoolRename(record, to: target, disablingStartup: configured)
+    }
+
+    private func resumePoolRename(_ journal: PoolRenameJournal, finalize: Bool) async throws {
+        let alert = NSAlert()
+        alert.messageText = "\(journal.original.pool) → \(journal.newName)"
+        alert.informativeText = finalize ? word(
+            "Die App prüft den neuen Namen auf den Laufwerken und schließt die lokale Registrierung ab.",
+            "The app checks the new name on the drives and completes the local registration.",
+            "L’app vérifie le nouveau nom sur les disques et termine l’enregistrement local.",
+            "La app comprueba el nombre nuevo en las unidades y completa el registro local.") : word(
+            "Die App prüft den ursprünglichen Namen auf den Laufwerken und versucht die Umbenennung erneut.",
+            "The app checks the original name on the drives and retries the rename.",
+            "L’app vérifie le nom d’origine sur les disques et réessaie de renommer le pool.",
+            "La app comprueba el nombre original en las unidades y vuelve a intentar el cambio de nombre.")
+        alert.addButton(withTitle: nextTitle)
+        alert.addButton(withTitle: cancelTitle)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        try await performPoolRename(journal.original, to: journal.newName, recovery: journal, finalize: finalize)
+    }
+
+    private func performPoolRename(_ record: PoolRecord, to target: String, disablingStartup: Bool = false,
+                                   recovery: PoolRenameJournal? = nil, finalize: Bool = false) async throws {
+        renamingPool = true
+        defer { renamingPool = false }
+        let progress = renameProgress(target, finalize: finalize)
+        do {
+            defer { progress.close() }
+            if disablingStartup {
                 try await Task.detached(priority: .userInitiated) {
-                    let check = try Catalog.scan()
-                    guard let row = check.rows.first(where: { $0.record == record }),
-                          BootPlan.eligible(row, record: record, pending: check.pending[record.pool]),
-                          !check.rows.contains(where: { $0.pool.caseInsensitiveCompare(target) == .orderedSame }),
-                          try Mounted.all().isEmpty else { throw PoolFailure("OpenZFS – \(record.pool)") }
-                    if configured { try plan.disable() }
+                    try Catalog.checkRename(record, to: target, recovery: nil, finalize: false)
+                    try BootPlan(record).disable()
                 }.value
-                try await Request.launch(["rename", record.pool, target, record.guid])
-                if configured { restoreStartup = (target, record.guid, Date()) }
-            } catch { show(renameTitle, error.localizedDescription) }
+            }
+            try await Task.detached(priority: .userInitiated) {
+                try Request.rename(record, to: target, recovery: recovery, finalize: finalize)
+            }.value
+        } catch {
+            try await reportPoolRenameFailure(error, record: record, target: target, disablingStartup: disablingStartup)
+            return
         }
+        if selectedPool == record.pool { selectedPool = target }
+        if disablingStartup { restoreStartup = (target, record.guid, Date()) }
+        show(target, word("Der Pool wurde umbenannt und lokal registriert.",
+                          "The pool was renamed and registered on this Mac.",
+                          "Le pool a été renommé et enregistré sur ce Mac.",
+                          "Se ha cambiado el nombre del pool y se ha registrado en este Mac."))
+    }
+
+    private func reportPoolRenameFailure(_ error: Error, record: PoolRecord, target: String,
+                                         disablingStartup: Bool) async throws {
+        let latest = await Task.detached(priority: .utility) { try? Catalog.scan() }.value
+        let journal = PoolRenameJournal(original: record, newName: target)
+        let pending = latest?.rows.first(where: { $0.pendingRename == journal })
+        var detail = error.localizedDescription
+        if let pending {
+            detail += "\n\n" + word(
+                "Wähle „Umbenennung abschließen…“ im Pool-Menü, wenn der neue Name bereits auf den Laufwerken steht.",
+                "Choose Complete rename… in the pool menu if the new name is already on the drives.",
+                "Choisissez « Finaliser le changement de nom… » dans le menu du pool si les disques portent déjà le nouveau nom.",
+                "Selecciona «Completar el cambio de nombre…» en el menú del pool si las unidades ya tienen el nuevo nombre.")
+            if pending.pool == record.pool {
+                detail += " " + word(
+                    "„Umbenennung erneut versuchen…“ prüft den ursprünglichen Namen und wiederholt den Vorgang.",
+                    "Retry rename… checks the original name and repeats the operation.",
+                    "« Réessayer le changement de nom… » vérifie le nom d’origine et relance l’opération.",
+                    "«Reintentar el cambio de nombre…» comprueba el nombre original y repite la operación.")
+            }
+        }
+        if disablingStartup, !BootPlan(record).installed {
+            detail += "\n\n" + word("Der Autostart für diesen Pool ist deaktiviert.",
+                                     "Automatic startup for this pool is disabled.",
+                                     "Le démarrage automatique de ce pool est désactivé.",
+                                     "El inicio automático de este pool está desactivado.")
+            if let latest, pending == nil, latest.pending[record.pool] == nil,
+               latest.rows.contains(where: { $0.record == record && $0.mount == nil && !$0.mismatch }) {
+                show(renameTitle, detail)
+                startup(record)
+                return
+            }
+            if pending != nil || latest?.rows.contains(where: { $0.pool == target && $0.record?.guid == record.guid }) == true {
+                restoreStartup = (target, record.guid, Date())
+            }
+        }
+        throw PoolFailure(detail)
+    }
+
+    private func renameProgress(_ target: String, finalize: Bool) -> NSWindow {
+        let text = finalize ? word("Umbenennung wird geprüft und abgeschlossen…",
+                                   "Checking and completing the rename…",
+                                   "Vérification et finalisation du changement de nom…",
+                                   "Comprobando y finalizando el cambio de nombre…") :
+            word("Pool wird geprüft und umbenannt…", "Checking and renaming the pool…",
+                 "Vérification et changement de nom du pool…", "Comprobando y cambiando el nombre del pool…")
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.startAnimation(nil)
+        let stack = NSStackView(views: [spinner, NSTextField(labelWithString: text)])
+        stack.alignment = .centerY
+        stack.spacing = 12
+        let size = stack.fittingSize
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: size.width + 48, height: size.height + 40),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = target
+        stack.setFrameOrigin(NSPoint(x: 24, y: 20))
+        stack.setFrameSize(size)
+        window.contentView?.addSubview(stack)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        return window
     }
 
     private func populate(_ sub: NSMenu, _ row: Row, _ pending: Pending?) {
@@ -396,6 +564,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(sub,word("Im Finder öffnen","Open in Finder","Afficher dans le Finder","Abrir en Finder"),"folder") { [weak self] in
                 try await self?.reveal(volume)
             }
+            add(sub, volumeRenameTitle, "pencil", enabled: !volume.readOnly) { [weak self] in
+                try await self?.renameVolume(volume)
+            }
             add(sub,word("Auswerfen…","Eject…","Éjecter…","Expulsar…"),"eject") { [weak self] in
                 try volume.eject()
                 self?.show(name,word("Der Pool wird exportiert. Trenne das Gehäuse erst, wenn im Menü „Ausgeworfen“ steht und keine Warnung angezeigt wird.",
@@ -403,6 +574,22 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     "Exportation en cours. Avant de débrancher, attendez que le menu affiche « Démonté » sans avertissement.",
                     "Exportando el pool. Antes de desconectar, espera a que el menú muestre «Desmontado» sin avisos."))
             }
+        }
+        if let journal = row.pendingRename {
+            let ready = row.renameRecoveryReady && pending == nil && !bootSetup
+            add(sub, word("Umbenennung abschließen…", "Complete rename…",
+                          "Finaliser le changement de nom…", "Completar el cambio de nombre…"),
+                "checkmark.circle", enabled: ready) { [weak self] in
+                try await self?.resumePoolRename(journal, finalize: true)
+            }
+            if row.pool == journal.original.pool {
+                add(sub, word("Umbenennung erneut versuchen…", "Retry rename…",
+                              "Réessayer le changement de nom…", "Reintentar el cambio de nombre…"),
+                    "arrow.clockwise", enabled: ready) { [weak self] in
+                    try await self?.resumePoolRename(journal, finalize: false)
+                }
+            }
+            return
         }
         guard let record = row.record else { return }
         let idle = row.mount == nil && row.activity?.active != true && !row.mismatch
@@ -430,7 +617,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateDetails(name)
             self?.detailsWindow?.makeKeyAndOrderFront(nil)
         }
-        add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in self?.renamePool(record) }
+        add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in try await self?.renamePool(record) }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
             "checkmark.shield",enabled:all) { try await Request.launch(["status",name]) }

@@ -806,6 +806,37 @@ private struct InstalledTools {
     }
 }
 
+private final class RenameAuthorization {
+#if !TESTING
+    private let reference: AuthorizationRef
+#endif
+
+    init() throws {
+#if !TESTING
+        var result: AuthorizationRef?
+        guard AuthorizationCreate(nil, nil, [], &result) == errAuthorizationSuccess,
+              let result else {
+            throw CLIError("Die macOS-Autorisierung konnte nicht eingerichtet werden.")
+        }
+        reference = result
+#endif
+    }
+
+#if !TESTING
+    deinit {
+        AuthorizationFree(reference, .destroyRights)
+    }
+
+    func externalForm() throws -> Data {
+        var form = AuthorizationExternalForm()
+        guard AuthorizationMakeExternalForm(reference, &form) == errAuthorizationSuccess else {
+            throw CLIError("Die macOS-Autorisierung konnte nicht an den Datenträgerbroker übergeben werden.")
+        }
+        return withUnsafeBytes(of: &form) { Data($0) }
+    }
+#endif
+}
+
 private struct Runtime {
     let home: String
     let sudo: String
@@ -883,7 +914,7 @@ private struct Runtime {
         }
     }
 
-    func run(_ path: String, arguments: [String], capture: Bool = true) throws -> Data {
+    func run(_ path: String, arguments: [String], capture: Bool = true, input: Data? = nil) throws -> Data {
         if path == sudo {
             let result = try runForeground(path, arguments, capture: capture)
             guard result.status == 0 else {
@@ -895,7 +926,15 @@ private struct Runtime {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: path)
         task.arguments = arguments
-        task.standardInput = FileHandle.standardInput
+        let inputPipe = input.map { _ in Pipe() }
+        if let input, let inputPipe {
+            // Only the fixed-size AuthorizationExternalForm is written here.
+            try inputPipe.fileHandleForWriting.write(contentsOf: input)
+            try inputPipe.fileHandleForWriting.close()
+            task.standardInput = inputPipe.fileHandleForReading
+        } else {
+            task.standardInput = FileHandle.standardInput
+        }
         task.standardError = FileHandle.standardError
         let pipe = Pipe()
         task.standardOutput = capture ? pipe : FileHandle.standardOutput
@@ -911,6 +950,21 @@ private struct Runtime {
                            status: task.terminationStatus)
         }
         return data
+    }
+
+    func runGUIBroker(_ path: String, arguments: [String], capture: Bool,
+                      authorization: RenameAuthorization) throws -> Data {
+#if TESTING
+        guard let runner = ProcessInfo.processInfo.environment["TERRACLI_TEST_GUI_BROKER"],
+              runner.hasPrefix("/"), runner != path, runner != "/usr/bin/sudo",
+              runner != "/usr/libexec/authopen" else {
+            throw CLIError("Der synthetische GUI-Datenträgerbroker fehlt.")
+        }
+        return try run(runner, arguments: ["--gui"] + arguments, capture: capture)
+#else
+        return try run(path, arguments: ["--gui"] + arguments, capture: capture,
+                       input: authorization.externalForm())
+#endif
     }
 
     func memberSizes(_ members: [String], absent: String? = nil) throws -> [Int64] {
@@ -964,11 +1018,16 @@ private struct Commands {
     }
 
     private func broker(_ operation: String, pool: String, members: [String],
-                        options: [String] = [], extra: [String] = [], capture: Bool = true) throws -> Data {
+                        options: [String] = [], extra: [String] = [], capture: Bool = true,
+                        authorization: RenameAuthorization? = nil) throws -> Data {
         let broker = try tools.url(for: "disks")
         try tools.checkBroker(broker)
-        return try runtime.run(runtime.sudo, arguments: ["--", broker.path] + options + [operation, pool] + brokerSlots(members) + extra,
-                               capture: capture)
+        let arguments = options + [operation, pool] + brokerSlots(members) + extra
+        if let authorization {
+            return try runtime.runGUIBroker(broker.path, arguments: arguments, capture: capture,
+                                            authorization: authorization)
+        }
+        return try runtime.run(runtime.sudo, arguments: ["--", broker.path] + arguments, capture: capture)
     }
 
     private func checkedStatus(_ data: Data, pool: String, memberCount: Int, layout: PoolLayout?,
@@ -984,8 +1043,8 @@ private struct Commands {
     }
 
     private func inspect(_ pool: String, members: [String], layout: PoolLayout?,
-                         expectedGUID: String? = nil) throws -> BrokerStatus {
-        try checkedStatus(broker("status", pool: pool, members: members), pool: pool,
+                         expectedGUID: String? = nil, authorization: RenameAuthorization? = nil) throws -> BrokerStatus {
+        try checkedStatus(broker("status", pool: pool, members: members, authorization: authorization), pool: pool,
                           memberCount: members.count, layout: layout, expectedGUID: expectedGUID)
     }
 
@@ -1100,15 +1159,17 @@ private struct Commands {
     }
 
     func rename(_ args: [String]) throws {
-        let usage = CLIError("Verwende zfs-fskit zpool rename ALT NEU [--confirm-rename | --finalize] mit der erwarteten GUID.", status: 2)
+        let usage = CLIError("Verwende zfs-fskit zpool rename ALT NEU [--confirm-rename | --finalize | --gui-confirm-rename | --gui-finalize] mit der erwarteten GUID.", status: 2)
         guard args.count == 2 || args.count == 4, validPool(args[0]), validPool(args[1]),
               args[0].lowercased() != args[1].lowercased() else { throw usage }
         let old = args[0]
         let new = args[1]
         let mode = args.count == 4 ? args[2] : ""
+        let finalize = mode == "--finalize" || mode == "--gui-finalize"
+        let gui = mode == "--gui-confirm-rename" || mode == "--gui-finalize"
         var expectedGUID: String?
         if args.count == 4 {
-            guard ["--confirm-rename", "--finalize"].contains(mode), let guid = decimal(args[3][...]), guid != 0 else {
+            guard mode == "--confirm-rename" || finalize || gui, let guid = decimal(args[3][...]), guid != 0 else {
                 throw usage
             }
             expectedGUID = String(guid)
@@ -1116,7 +1177,7 @@ private struct Commands {
 
         try requireRenameUnmounted(old, new)
         let registry = try store.lockRegistrations()
-        let location = try store.renameLocation(old, new, finalize: mode == "--finalize", registry: registry)
+        let location = try store.renameLocation(old, new, finalize: finalize, registry: registry)
         let poolFD = try store.lockReplacement(location, shared: mode.isEmpty)
         defer { withExtendedLifetime((registry, poolFD)) {} }
         guard try store.pendingReplacement(location, in: poolFD) == nil else {
@@ -1129,7 +1190,7 @@ private struct Commands {
             }
             plan = pending
         } else {
-            guard mode != "--finalize" else { throw CLIError("Es gibt keine passende Wiederanlaufdatei für die Umbenennung.") }
+            guard !finalize else { throw CLIError("Es gibt keine passende Wiederanlaufdatei für die Umbenennung.") }
             plan = PendingRename(original: try store.read(old, in: poolFD), newName: new)
         }
         if let expectedGUID, expectedGUID != plan.original.guid {
@@ -1139,9 +1200,10 @@ private struct Commands {
         try runtime.requireNoBootRegistration(plan)
         try store.requireNoRenameConflict(new, members: plan.original.members, except: location)
         try requireUnclaimed(plan.original.members, except: location)
+        let authorization = gui ? try RenameAuthorization() : nil
 
-        if mode != "--finalize" {
-            try verifyRenamePool(plan.original)
+        if !finalize {
+            try verifyRenamePool(plan.original, authorization: authorization)
             if mode.isEmpty {
                 print("Umbenennung von \(old) nach \(new) geprüft (GUID \(plan.original.guid)).")
                 print("Bestätige die Umbenennung mit --confirm-rename \(plan.original.guid).")
@@ -1153,16 +1215,18 @@ private struct Commands {
         }
 
         do {
-            if mode == "--confirm-rename" {
+            if !finalize {
                 _ = try broker("rename", pool: old, members: plan.original.members, options: ["--confirm-rename"],
-                               extra: [plan.original.guid, new], capture: false)
+                               extra: [plan.original.guid, new], capture: false, authorization: authorization)
             }
-            try verifyRenamePool(plan.target)
+            try verifyRenamePool(plan.target, authorization: authorization)
             try requireRenameUnmounted(old, new)
             try runtime.requireNoBootRegistration(plan)
             try store.finishRename(plan, at: location, in: poolFD, registry: registry)
         } catch {
-            writeNotice("Prüfe eine unterbrochene Umbenennung mit zpool rename \(old) \(new) --finalize \(plan.original.guid).")
+            if !gui {
+                writeNotice("Prüfe eine unterbrochene Umbenennung mit zpool rename \(old) \(new) --finalize \(plan.original.guid).")
+            }
             throw error
         }
         print("\(old) wurde in \(new) umbenannt und die lokale Registrierung aktualisiert.")
@@ -1173,8 +1237,10 @@ private struct Commands {
         try requireUnmounted(new, ignoringCase: true)
     }
 
-    private func verifyRenamePool(_ record: PoolRecord) throws {
-        guard try runtime.memberSizes(record.members) == record.sizes, try inspect(record).healthy,
+    private func verifyRenamePool(_ record: PoolRecord, authorization: RenameAuthorization?) throws {
+        guard try runtime.memberSizes(record.members) == record.sizes,
+              try inspect(record.pool, members: record.members, layout: record.layout, expectedGUID: record.guid,
+                          authorization: authorization).healthy,
               try runtime.memberSizes(record.members) == record.sizes else {
             throw CLIError("Für die Umbenennung müssen alle registrierten Mitglieder mit erwarteter Größe und ONLINE ohne Gerätefehler vorliegen.")
         }
@@ -1473,6 +1539,7 @@ ZFSFSKit-Kommandozeile für ZFS-Pools auf GPT-Partitionen
   zpool scrub POOL           Offline-Scrub ausführen und auf Abschluss warten
   zpool create POOL \(layoutArguments) --confirm-create
   zpool rename ALT NEU [--confirm-rename EXPECTED_GUID | --finalize EXPECTED_GUID]
+  zpool rename ALT NEU [--gui-confirm-rename EXPECTED_GUID | --gui-finalize EXPECTED_GUID]
   zpool destroy POOL --confirm-destroy-pool EXPECTED_GUID
   zpool replace POOL OLD_UUID NEW_UUID [--confirm-replace | --finalize]
   zfs list [POOL]            Wurzel-Dataset anzeigen
@@ -1499,6 +1566,7 @@ ausstehenden Scrub durchführen. --finalize kann einen gesunden Pool mit
 abgeschlossenem Scrub nachträglich lokal registrieren.
 rename prüft beide Namen und den Offline-Pool. --confirm-rename ändert den Poolnamen.
 Nach einer Unterbrechung prüft --finalize den neuen Namen und aktualisiert die Registrierung.
+--gui-confirm-rename und --gui-finalize verwenden bei Bedarf den macOS-Autorisierungsdialog.
 
   zfs-fskit disks …         Datenträgerbroker als aktueller Benutzer aufrufen
   zfs-fskit pool …          Nativen Pool-Dienst aufrufen

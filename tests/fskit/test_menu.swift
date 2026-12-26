@@ -748,8 +748,9 @@ private func testRenameOffer(_ record: PoolRecord) throws {
 
     let ready = row(activity())
     try require(decoded.matches(ready, now: exported), "offer the Finder rename after a clean export")
-    let request = ["rename", decoded.record.pool, decoded.label.name, decoded.record.guid]
-    try require(try Request.command(request) == ["zpool", "rename", pool, label.name, "--confirm-rename", guid],
+    let command = try Request.renameCommand(old: decoded.record.pool, new: decoded.label.name,
+                                            guid: decoded.record.guid, finalize: false)
+    try require(command == ["zpool", "rename", pool, label.name, "--gui-confirm-rename", guid],
                 "confirm the Finder suggestion for the exported pool's original GUID")
     try require(decoded.matches(ready, now: time.addingTimeInterval(600)), "accept an offer at its lifetime limit")
     try require(!decoded.matches(ready, now: time.addingTimeInterval(601)), "reject an expired offer")
@@ -783,6 +784,58 @@ private func testRenameOffer(_ record: PoolRecord) throws {
         try require(!RenameOffer(record: record, label: otherLabel, timestamp: time).matches(ready, now: exported),
                     "reject an unchanged Finder name or a label for another pool")
     }
+}
+
+private func testVolumeLabels() throws {
+    let maximum = String(repeating: "é", count: 127) + "a"
+    for label in ["New display name", "Équipe – 東京", maximum] {
+        try require(Mounted.validLabel(label), "rejecting a valid Finder display name")
+    }
+    for label in ["", ".hidden", " lead", "trail ", "pool/name", "pool:name",
+                  "line\nbreak", "a\u{2028}b", "zero\u{0000}byte", maximum + "a"] {
+        try require(!Mounted.validLabel(label), "accepted an invalid Finder display name")
+    }
+    let unmounted = Mounted(pool: pool, path: "/Volumes/\(UUID().uuidString)", id: [0, 0],
+                            readOnly: false)
+    try require((try? unmounted.displayName()) == nil && (try? unmounted.renameLabel("New display name")) == nil,
+                "volume rename must verify the live mount before writing")
+}
+
+private func testPoolRenameJournal(_ record: PoolRecord) throws {
+    let newName = "new-menu-test"
+    let journal = PoolRenameJournal(original: record, newName: newName)
+    let target = PoolRecord(pool: newName, members: record.members, sizes: record.sizes,
+                            guid: record.guid, layout: record.layout)
+    let wrong = PoolRecord(pool: newName, members: record.members, sizes: record.sizes,
+                           guid: "91", layout: record.layout)
+    try require(journal.matches(directory: record.pool, registration: record),
+                "recognize a pending rename at the original registration")
+    try require(journal.matches(directory: newName, registration: record),
+                "recognize a pending rename if only the directory name was updated")
+    try require(journal.matches(directory: newName, registration: target),
+                "recognize a pending rename if the registration was already updated")
+    try require(!journal.matches(directory: record.pool, registration: target) &&
+                !journal.matches(directory: "different-pool", registration: record) &&
+                !journal.matches(directory: newName, registration: wrong),
+                "reject inconsistent rename journals")
+
+    let devices = Dictionary(uniqueKeysWithValues: zip(record.members, record.members.indices.map { "disk\($0)" }))
+    let mounted = Mounted(pool: newName, path: "/Volumes/new-menu-test", id: [42, 64], readOnly: true)
+    let busy = Activity(guid: record.guid, operation: "rename", pid: getpid(), timestamp: Date(), state: "running")
+    let available = Row(pool: newName, record: target, mount: nil, missing: [], mismatch: false,
+                        activity: nil, unregistered: false, devices: devices, pendingRename: journal)
+    try require(available.renameRecoveryReady && available.warning, "offer recovery for the exported full pool")
+    let rejected = [
+        Row(pool: newName, record: target, mount: mounted, missing: [], mismatch: false,
+            activity: nil, unregistered: false, devices: devices, pendingRename: journal),
+        Row(pool: newName, record: target, mount: nil, missing: [], mismatch: false,
+            activity: busy, unregistered: false, devices: devices, pendingRename: journal),
+        Row(pool: newName, record: target, mount: nil, missing: [], mismatch: false,
+            activity: nil, unregistered: false, devices: devices, suspect: Set(record.members), pendingRename: journal),
+        Row(pool: newName, record: target, mount: nil, missing: record.members, mismatch: false,
+            activity: nil, unregistered: false, pendingRename: journal),
+    ]
+    try require(rejected.allSatisfy { !$0.renameRecoveryReady }, "reject unsafe rename recovery")
 }
 
 private func testHostAction() throws {
@@ -1175,6 +1228,10 @@ private func testRequests() throws {
     for (request, expected) in commands {
         try require(try Request.command(request) == expected, "wrong command for \(request)")
     }
+    for (finalize, flag) in [(false, "--gui-confirm-rename"), (true, "--gui-finalize")] {
+        let command = try Request.renameCommand(old: pool, new: renamed, guid: guid, finalize: finalize)
+        try require(command == ["zpool", "rename", pool, renamed, flag, guid], "wrong GUI rename command")
+    }
     try Request.validate(["mount", pool])
     try require((try? Request.command(["mount", pool])) == nil, "mount uses its own request handler")
 
@@ -1212,6 +1269,13 @@ private func testRequests() throws {
         invalid += ["", "9pool", "bad/name", "raidz", "Finder name", "pool\n", pool, pool.uppercased(),
                     String(repeating: "a", count: 64), renamed + metacharacters].map { [operation, pool, $0, guid] }
         invalid += invalidGUIDs.map { [operation, pool, renamed, $0] }
+    }
+    for finalize in [false, true] {
+        for request in invalid where request.count == 4 && request[0] == "rename" {
+            try require((try? Request.renameCommand(old: request[1], new: request[2],
+                                                    guid: request[3], finalize: finalize)) == nil,
+                        "accepted invalid GUI rename input: \(request)")
+        }
     }
     for operation in ["replace", "plan", "finalize"] {
         invalid += [
@@ -1335,6 +1399,8 @@ struct MenuTests {
         try testRows(record)
         try testCompression(record)
         try testRenameOffer(record)
+        try testVolumeLabels()
+        try testPoolRenameJournal(record)
         try testHostAction()
         try testBootJobs(record)
         try testBootBackgroundJob(record)

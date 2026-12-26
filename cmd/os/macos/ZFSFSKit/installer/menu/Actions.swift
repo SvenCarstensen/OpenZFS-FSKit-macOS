@@ -48,6 +48,46 @@ enum Request {
         }
     }
 
+    static func renameCommand(old: String, new: String, guid: String, finalize: Bool) throws -> [String] {
+        try validate([finalize ? "finish-rename" : "rename", old, new, guid])
+        return ["zpool", "rename", old, new, finalize ? "--gui-finalize" : "--gui-confirm-rename", guid]
+    }
+
+    static func rename(_ record: PoolRecord, to new: String, recovery: PoolRenameJournal?, finalize: Bool) throws {
+        let arguments = try renameCommand(old: record.pool, new: new, guid: record.guid, finalize: finalize)
+        guard getuid() > 0, getuid() == geteuid(), (!finalize || recovery != nil),
+              recovery.map({ $0.original == record && $0.newName == new }) != false else {
+            throw PoolFailure("OpenZFS – rename")
+        }
+        let tools = Tools.installed
+        try tools.verify()
+        try Catalog.prepare()
+        var locks: [Int32] = []
+        defer { locks.forEach { close($0) } }
+        // Interlock with both mount targets until the verified CLI transaction exits.
+        for pool in [record.pool, new].sorted() {
+            let lock = Catalog.activityDir.appendingPathComponent("\(pool).lock")
+            let fd = open(lock.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK, 0o600)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            locks.append(fd)
+            guard try BootPlan.lockIfAvailable(fd) else {
+                throw PoolFailure(word("Vorgang läuft bereits.", "Operation already in progress.",
+                                       "Opération déjà en cours.", "Operación en curso."))
+            }
+        }
+        try Catalog.checkRename(record, to: new, recovery: recovery, finalize: finalize)
+        let session = Session(tools: tools, record: record)
+        let operation = finalize ? "finish-rename" : "rename"
+        try session.note(operation, "running")
+        do {
+            try tools.runRenameCLI(arguments)
+        } catch {
+            try? session.note(operation, "failed")
+            throw error
+        }
+        try? session.note(operation, "done")
+    }
+
     static func quote(_ text: String) -> String {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }

@@ -495,20 +495,101 @@ struct Mounted: Equatable, Sendable {
         let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
         guard count > 0, let entries else { throw PoolFailure("getmntinfo") }
         defer { free(entries) }
-        return UnsafeBufferPointer(start: entries, count: Int(count)).compactMap { v in
-            func field<T>(_ value: T) -> String {
-                withUnsafeBytes(of: value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            }
-            let source = field(v.f_mntfromname)
-            let prefix = "zfs://localhost/"
-            guard v.f_flags_ext & UInt32(MNT_EXT_FSKIT) != 0, v.f_flags & UInt32(MNT_ROOTFS) == 0,
-                  field(v.f_fstypename) == "zfs", source.hasPrefix(prefix) else { return nil }
-            let pool = String(source.dropFirst(prefix.count))
-            let path = field(v.f_mntonname)
-            guard nameOK(pool), path.hasPrefix("/Volumes/"), path.split(separator: "/").count == 2 else { return nil }
-            return Mounted(pool: pool, path: path, id: [v.f_fsid.val.0, v.f_fsid.val.1],
-                           readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0, usage: VolumeUsage.from(v))
+        return UnsafeBufferPointer(start: entries, count: Int(count)).compactMap(observed)
+    }
+
+    private static func observed(_ v: statfs) -> Mounted? {
+        func field<T>(_ value: T) -> String {
+            withUnsafeBytes(of: value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         }
+        let source = field(v.f_mntfromname)
+        let prefix = "zfs://localhost/"
+        guard v.f_flags_ext & UInt32(MNT_EXT_FSKIT) != 0, v.f_flags & UInt32(MNT_ROOTFS) == 0,
+              field(v.f_fstypename) == "zfs", source.hasPrefix(prefix) else { return nil }
+        let pool = String(source.dropFirst(prefix.count))
+        let path = field(v.f_mntonname)
+        guard nameOK(pool), path.hasPrefix("/Volumes/"), path.split(separator: "/").count == 2 else { return nil }
+        return Mounted(pool: pool, path: path, id: [v.f_fsid.val.0, v.f_fsid.val.1],
+                       readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0, usage: VolumeUsage.from(v))
+    }
+
+    static func validLabel(_ label: String) -> Bool {
+        !label.isEmpty && label.utf8.count <= 255 && !label.hasPrefix(".") &&
+            label == label.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            label.rangeOfCharacter(from: CharacterSet(charactersIn: "/:")
+                .union(.controlCharacters).union(.newlines)) == nil
+    }
+
+    private var renameUnavailable: PoolFailure {
+        PoolFailure(word("Das beschreibbare Volume ist nicht mehr verfügbar.",
+                         "The writable volume is no longer available.",
+                         "Le volume accessible en écriture n’est plus disponible.",
+                         "El volumen con acceso de escritura ya no está disponible."))
+    }
+
+    private func openMount() throws -> Int32 {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var metadata = statfs()
+        guard fstatfs(fd, &metadata) == 0, Self.observed(metadata) == self else {
+            close(fd)
+            throw renameUnavailable
+        }
+        return fd
+    }
+
+    private static var labelAttribute: attrlist {
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.volattr = attrgroup_t(ATTR_VOL_INFO) | attrgroup_t(ATTR_VOL_NAME)
+        return attributes
+    }
+
+    func displayName() throws -> String {
+        let fd = try openMount()
+        defer { close(fd) }
+        var attributes = Self.labelAttribute
+        var data = Data(count: 1024)
+        let result = data.withUnsafeMutableBytes {
+            fgetattrlist(fd, &attributes, $0.baseAddress, $0.count, 0)
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return try data.withUnsafeBytes { bytes in
+            // getattrlist prefixes the attributes with the buffered byte count.
+            let headerSize = MemoryLayout<UInt32>.size
+            let size = Int(bytes.loadUnaligned(as: UInt32.self))
+            let reference = bytes.loadUnaligned(fromByteOffset: headerSize, as: attrreference_t.self)
+            let offset = headerSize + Int(reference.attr_dataoffset)
+            let length = Int(reference.attr_length)
+            guard size <= bytes.count, offset >= headerSize + MemoryLayout<attrreference_t>.size,
+                  length > 1, offset + length <= size, bytes[offset + length - 1] == 0,
+                  let label = String(bytes: bytes[offset..<(offset + length - 1)], encoding: .utf8),
+                  Self.validLabel(label) else {
+                throw POSIXError(.EIO)
+            }
+            return label
+        }
+    }
+
+    func renameLabel(_ label: String) throws {
+        guard Self.validLabel(label) else { throw POSIXError(.EINVAL) }
+        guard !readOnly else { throw renameUnavailable }
+        let fd = try openMount()
+        defer { close(fd) }
+
+        // Set the native volume attribute relative to the checked mount.
+        // Its payload is an attrreference followed by the padded UTF-8 name.
+        var attributes = Self.labelAttribute
+        let name = label.utf8CString
+        var reference = attrreference_t(attr_dataoffset: Int32(MemoryLayout<attrreference_t>.size),
+                                        attr_length: UInt32(name.count))
+        var data = withUnsafeBytes(of: &reference) { Data($0) }
+        name.withUnsafeBytes { data.append(contentsOf: $0) }
+        data.append(contentsOf: repeatElement(UInt8(0), count: (4 - name.count % 4) % 4))
+        let result = data.withUnsafeMutableBytes {
+            setattrlistat(fd, ".", &attributes, $0.baseAddress, $0.count, UInt32(FSOPT_NOFOLLOW))
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
     func eject() throws {
@@ -556,9 +637,11 @@ struct Row: Sendable {
     let unregistered: Bool
     let devices: [String: String]
     let suspect: Set<String>
+    let pendingRename: PoolRenameJournal?
 
     init(pool: String, record: PoolRecord?, mount: Mounted?, missing: [String], mismatch: Bool,
-         activity: Activity?, unregistered: Bool, devices: [String: String] = [:], suspect: Set<String> = []) {
+         activity: Activity?, unregistered: Bool, devices: [String: String] = [:], suspect: Set<String> = [],
+         pendingRename: PoolRenameJournal? = nil) {
         self.pool = pool
         self.record = record
         self.mount = mount
@@ -568,6 +651,14 @@ struct Row: Sendable {
         self.unregistered = unregistered
         self.devices = devices
         self.suspect = suspect
+        self.pendingRename = pendingRename
+    }
+
+    var renameRecoveryReady: Bool {
+        guard let original = pendingRename?.original else { return false }
+        return mount == nil && !mismatch && missing.isEmpty && suspect.isEmpty && activity?.active != true &&
+            devices.count == original.members.count && Set(devices.values).count == original.members.count &&
+            original.members.allSatisfy { devices[$0] != nil }
     }
 
     var compression: CompressionStats? {
@@ -579,6 +670,7 @@ struct Row: Sendable {
     private var memberCount: Int { record?.members.count ?? 4 }
 
     var warning: Bool {
+        if pendingRename != nil { return true }
         if mismatch || (record == nil && !unregistered) { return true }
         if !missing.isEmpty && (missing.count < memberCount || mount != nil) { return true }
         guard let activity else { return false }
@@ -592,12 +684,17 @@ struct Row: Sendable {
 
     var status: String {
         if mismatch { return word("Laufwerke prüfen", "Check devices", "Vérifier les disques", "Revisar discos") }
+        if activity?.active != true, pendingRename != nil {
+            return word("Umbenennung offen", "Rename pending", "Renommage en attente", "Cambio de nombre pendiente")
+        }
         if record == nil && !unregistered { return word("Konfiguration prüfen", "Check configuration", "Vérifier la configuration", "Revisar configuración") }
         if activity?.active == true {
             switch activity?.operation {
             case "replace": return word("Laufwerk wird wiederaufgebaut", "Rebuilding drive", "Reconstruction du disque", "Reconstruyendo unidad")
             case "scrub": return word("Datenprüfung läuft", "Scrub in progress", "Vérification en cours", "Verificando datos")
             case "export": return word("Export läuft", "Exporting", "Exportation en cours", "Exportando")
+            case "rename", "finish-rename":
+                return word("Umbenennung läuft", "Renaming", "Renommage en cours", "Cambiando el nombre")
             default: return word("Vorgang läuft", "In progress", "En cours", "En curso")
             }
         }

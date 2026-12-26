@@ -21,6 +21,8 @@ export TERRACLI_TEST_HEALTH=ONLINE
 export TERRACLI_TEST_LAYOUT=RAIDZ1
 export TERRACLI_TEST_REBUILD_STATE="$fixture/rebuild-state"
 export TERRACLI_TEST_RENAME_STATE="$fixture/rename-state"
+export TERRACLI_TEST_GUI_LOG="$fixture/gui-calls"
+export TERRACLI_TEST_GUI_BROKER="$fixture/mock-gui-broker"
 
 app="$fixture/Relocated ZFSFSKit.app"
 helpers="$app/Contents/Helpers"
@@ -139,12 +141,27 @@ PYTHON
 cat > "$TERRACLI_TEST_SUDO" <<'STUB'
 #!/bin/bash
 set -eu
+[[ "${TERRACLI_TEST_REQUIRE_GUI:-}" != yes ]] || exit 78
 [[ "$1" == -- && "$2" == "$TERRACLI_TEST_BROKER" ]]
 if [[ "${TERRACLI_TEST_EXPECT_PGROUP:-}" == yes ]]; then
     [[ "$(/bin/ps -o pgid= -p "$$")" == "$(/bin/ps -o pgid= -p "$PPID")" ]] || exit 78
 fi
 shift
 exec "$@"
+STUB
+
+cat > "$TERRACLI_TEST_GUI_BROKER" <<'STUB'
+#!/bin/bash
+set -eu
+[[ "$1" == --gui ]]
+(IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_GUI_LOG"
+shift
+case "$1" in
+    status) [[ "${TERRACLI_TEST_GUI_CANCEL:-}" != status ]] || exit 125 ;;
+    --confirm-rename) [[ "${TERRACLI_TEST_GUI_CANCEL:-}" != rename ]] || exit 125 ;;
+    *) exit 78 ;;
+esac
+exec "$TERRACLI_TEST_BROKER" "$@"
 STUB
 
 cat > "$TERRACLI_TEST_DISKUTIL" <<'STUB'
@@ -255,7 +272,7 @@ if [[ "$1" == status ]]; then
         [[ "$rebuild_state" != replacing && "$rebuild_state" != nonblank ]] || exit 7
     fi
     reported_layout=${TERRACLI_TEST_REPORTED_LAYOUT:-$TERRACLI_TEST_LAYOUT}
-    printf '%s guid=%s %s\n' "$2" "$TERRACLI_TEST_GUID" "$reported_layout"
+    printf '%s guid=%s %s\n' "$2" "${TERRACLI_TEST_REPORTED_GUID:-$TERRACLI_TEST_GUID}" "$reported_layout"
     printf 'root  %s read=0 write=0 checksum=0\n' "$health"
     case "$rebuild_state" in
       rebuilt) printf 'scan scrub finished errors=0 processed=8192\n' ;;
@@ -293,7 +310,7 @@ if [[ $# -gt 0 ]]; then printf '<%s>\n' "$@"; fi
 STUB
     chmod +x "$helper"
 done
-chmod +x "$TERRACLI_TEST_SUDO" "$TERRACLI_TEST_DISKUTIL" "$TERRACLI_TEST_BROKER"
+chmod +x "$TERRACLI_TEST_SUDO" "$TERRACLI_TEST_DISKUTIL" "$TERRACLI_TEST_BROKER" "$TERRACLI_TEST_GUI_BROKER"
 
 ln -s "$cli" "$fixture/wrapper"
 for name in zfs-fskit zpool zfs zfs-fskit-disks zfs-fskit-pool zfs-fskit-files zfs-fskit-host; do
@@ -1152,5 +1169,93 @@ zfs-fskit inspect recovered > "$out"
 match '"pool":"recovered"' "$out"
 missing "$base/finalname"
 missing "$base/recovered/rename-pending.json"
+
+gui_old=recovered
+gui_new=gui_new
+gui_journal="$base/$gui_old/rename-pending.json"
+gui_confirm=(zpool rename "$gui_old" "$gui_new" --gui-confirm-rename "$TERRACLI_TEST_GUID")
+gui_finalize=(zpool rename "$gui_old" "$gui_new" --gui-finalize "$TERRACLI_TEST_GUID")
+cp "$base/$gui_old/pool.json" "$fixture/gui-original.json"
+cp "$TERRACLI_TEST_RENAME_STATE" "$fixture/gui-original-mutations"
+export TERRACLI_TEST_REQUIRE_GUI=yes
+: > "$TERRACLI_TEST_GUI_LOG"
+: > "$TERRACLI_TEST_LOG"
+rejected 2 zpool rename "$gui_old" "$gui_new" --gui-confirm-rename
+rejected 2 zpool rename "$gui_old" "$gui_new" --gui-finalize 0
+rejected 1 zpool rename "$gui_old" "$gui_new" --gui-confirm-rename 42
+rejected 1 "${gui_finalize[@]}"
+TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/RECOVERED","type":"zfs","path":"/Volumes/test","flags":0,"extendedFlags":2}]' \
+    rejected 1 "${gui_confirm[@]}"
+[[ ! -s "$TERRACLI_TEST_GUI_LOG" && ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Unsafe GUI renames reached a broker'
+missing "$gui_journal"
+
+TERRACLI_TEST_GUI_CANCEL=status rejected 125 "${gui_confirm[@]}" < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status && ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Cancelled GUI preflight reached a broker'
+cmp "$fixture/gui-original.json" "$base/$gui_old/pool.json"
+cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
+missing "$gui_journal"
+missing "$base/$gui_new"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_REPORTED_GUID=42 rejected 1 "${gui_confirm[@]}" < /dev/null
+match 'gelesene GUID stimmt nicht' "$err"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'A different on-disk GUID allowed GUI rename'
+missing "$gui_journal"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_GUI_CANCEL=rename rejected 125 "${gui_confirm[@]}" < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\n--confirm-rename' ]] || fail 'GUI cancellation did not happen at the mutation'
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'GUI cancellation reached the write broker'
+cmp "$fixture/gui-original.json" "$base/$gui_old/pool.json"
+cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
+match "$gui_new" "$gui_journal"
+missing "$base/$gui_new"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_UNRENAMED_TARGET="$gui_new" rejected 7 "${gui_finalize[@]}" < /dev/null
+[[ "$(cut -f 2-3 "$TERRACLI_TEST_GUI_LOG")" == $'status\t'"$gui_new" ]] || fail 'GUI finalize must first verify the stored target name'
+cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
+match "$gui_new" "$gui_journal"
+missing "$base/$gui_new"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+: > "$TERRACLI_TEST_LOG"
+TERRACLI_TEST_MODE=interrupted-rename rejected 8 "${gui_confirm[@]}" < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\n--confirm-rename' ]] || fail 'GUI rename must run exactly one write after preflight'
+match "$(printf '%s\t%s\trename\t%s\t%s\t%s\t.\t.\t%s\t%s' --gui --confirm-rename "$gui_old" "$first" "$second" "$TERRACLI_TEST_GUID" "$gui_new")" "$TERRACLI_TEST_GUI_LOG"
+match "$gui_new" "$gui_journal"
+printf '%s\t%s\n' "$gui_old" "$gui_new" >> "$fixture/gui-original-mutations"
+cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
+missing "$base/$gui_new"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+rejected 1 zpool rename "$gui_old" "$gui_new" --gui-finalize 42
+[[ ! -s "$TERRACLI_TEST_GUI_LOG" ]] || fail 'GUI recovery accepted a different GUID'
+TERRACLI_TEST_REPORTED_GUID=42 rejected 1 "${gui_finalize[@]}" < /dev/null
+match 'gelesene GUID stimmt nicht' "$err"
+match "$gui_new" "$gui_journal"
+cmp "$fixture/gui-original.json" "$base/$gui_old/pool.json"
+missing "$base/$gui_new"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+: > "$TERRACLI_TEST_LOG"
+"${gui_finalize[@]}" < /dev/null > "$out"
+match 'Registrierung aktualisiert' "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'GUI finalize must only read the target name'
+match "$(printf '%s\tstatus\t%s\t%s\t%s\t.\t.' --gui "$gui_new" "$first" "$second")" "$TERRACLI_TEST_GUI_LOG"
+cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
+missing "$base/$gui_old"
+missing "$base/$gui_new/rename-pending.json"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+: > "$TERRACLI_TEST_LOG"
+zpool rename "$gui_new" gui_final --gui-confirm-rename "$TERRACLI_TEST_GUID" < /dev/null > "$out"
+match 'Registrierung aktualisiert' "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\n--confirm-rename\nstatus' ]] || fail 'GUI rename requires exactly one write and status before and after'
+printf '%s\t%s\n' "$gui_new" gui_final >> "$fixture/gui-original-mutations"
+cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
+missing "$base/$gui_new"
+missing "$base/gui_final/rename-pending.json"
 
 printf 'FSKit installer CLI synthetic tests passed.\n'

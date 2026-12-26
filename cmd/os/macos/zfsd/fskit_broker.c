@@ -6,6 +6,8 @@
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/acl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <Security/Security.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -18,6 +20,8 @@
 #include <libproc.h>
 #include <limits.h>
 #include <pwd.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +53,9 @@ usage(void)
 	    "       zfs-fskit-disks [--virtual] --confirm-destroy-pool destroy "
 	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
 	    "       zfs-fskit-disks [--virtual] --confirm-rename rename "
+	    "OLD UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID NEW\n"
+	    "       zfs-fskit-disks --gui status POOL UUID1 UUID2 UUID3 UUID4\n"
+	    "       zfs-fskit-disks --gui --confirm-rename rename "
 	    "OLD UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID NEW\n"
 	    "       zfs-fskit-disks --boot status|serve "
 	    "POOL GUID UUID1 UUID2 UUID3 UUID4\n"
@@ -687,6 +694,101 @@ boot_main(int argc, char **argv)
 		boot_client(&identity, &pool, argv[2]);
 }
 
+/* Only Apple's authopen receives elevated privileges. Its stdin carries
+ * the caller's transaction-scoped AuthorizationExternalForm and its stdout
+ * returns a single open file descriptor over a private Unix socket. */
+#define AUTHOPEN_FAILED 125
+
+static int
+authopen_member(const char *path, int flags,
+    const AuthorizationExternalForm *authorization)
+{
+	int input[2], channel[2];
+	if (pipe2(input, O_CLOEXEC) || socketpair(AF_UNIX, SOCK_STREAM, 0,
+	    channel))
+		err(AUTHOPEN_FAILED, "prepare macOS authorization channels");
+	if (input[0] <= STDERR_FILENO || channel[0] <= STDERR_FILENO)
+		errx(AUTHOPEN_FAILED, "macOS authorization requires standard descriptors");
+
+	ssize_t sent;
+	do {
+		sent = write(input[1], authorization, sizeof (*authorization));
+	} while (sent < 0 && errno == EINTR);
+	if (sent != sizeof (*authorization))
+		errx(AUTHOPEN_FAILED, "send macOS authorization reference");
+	close(input[1]);
+
+	posix_spawn_file_actions_t actions;
+	posix_spawnattr_t attributes;
+	int rc = posix_spawn_file_actions_init(&actions);
+	if (rc)
+		errc(AUTHOPEN_FAILED, rc, "initialize macOS authorization actions");
+	rc = posix_spawnattr_init(&attributes);
+	if (rc)
+		errc(AUTHOPEN_FAILED, rc, "initialize macOS authorization attributes");
+	if ((rc = posix_spawn_file_actions_adddup2(&actions, input[0],
+	    STDIN_FILENO)) ||
+	    (rc = posix_spawn_file_actions_adddup2(&actions, channel[1],
+	    STDOUT_FILENO)) ||
+	    (rc = posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO)) ||
+	    (rc = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT)))
+		errc(AUTHOPEN_FAILED, rc, "isolate macOS authorization descriptors");
+
+	char flag_text[24];
+	snprintf(flag_text, sizeof (flag_text), "%d", flags);
+	const char tool[] = "/usr/libexec/authopen";
+	char *args[] = {(char *)tool, "-stdoutpipe", "-extauth", "-o",
+	    flag_text, (char *)path, NULL};
+	char *env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+	pid_t child;
+	rc = posix_spawn(&child, tool, &actions, &attributes, args, env);
+	posix_spawnattr_destroy(&attributes);
+	posix_spawn_file_actions_destroy(&actions);
+	close(input[0]);
+	close(channel[1]);
+	if (rc)
+		errc(AUTHOPEN_FAILED, rc, "start macOS authorization");
+
+	union {
+		struct cmsghdr alignment;
+		char bytes[CMSG_SPACE(sizeof (int))];
+	} control;
+	char bytes[16];
+	struct iovec payload = { .iov_base = bytes, .iov_len = sizeof (bytes) };
+	struct msghdr reply = {
+		.msg_iov = &payload, .msg_iovlen = 1,
+		.msg_control = control.bytes, .msg_controllen = sizeof (control.bytes)
+	};
+	ssize_t received;
+	do {
+		received = recvmsg(channel[0], &reply, 0);
+	} while (received < 0 && errno == EINTR);
+	close(channel[0]);
+	if (received < 0)
+		(void) kill(child, SIGKILL);
+	int status;
+	pid_t waited;
+	do {
+		waited = waitpid(child, &status, 0);
+	} while (waited < 0 && errno == EINTR);
+
+	if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) ||
+	    received <= 0 || (reply.msg_flags & (MSG_CTRUNC | MSG_TRUNC)))
+		errx(AUTHOPEN_FAILED, "macOS could not authorize opening the requested partition");
+	struct cmsghdr *message = CMSG_FIRSTHDR(&reply);
+	if (!message || message->cmsg_level != SOL_SOCKET ||
+	    message->cmsg_type != SCM_RIGHTS ||
+	    message->cmsg_len != CMSG_LEN(sizeof (int)) ||
+	    CMSG_NXTHDR(&reply, message))
+		errx(AUTHOPEN_FAILED, "macOS returned an invalid authorization reply");
+
+	int fd;
+	memcpy(&fd, CMSG_DATA(message), sizeof (fd));
+	if (fd <= STDERR_FILENO || fcntl(fd, F_SETFD, FD_CLOEXEC))
+		errx(AUTHOPEN_FAILED, "invalid descriptor from macOS authorization");
+	return (fd);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -695,11 +797,14 @@ main(int argc, char **argv)
 		boot_main(argc, argv);
 		return (1);
 	}
+	bool gui = argc > 1 && !strcmp(argv[1], "--gui");
+	if (gui && !getuid())
+		errx(1, "graphical authorization requires an ordinary user");
 	uid_t uid = caller();
 	bool image = false, confirm_destroy = false, confirm_replace = false;
 	bool confirm_destroy_pool = false, confirm_rename = false;
 	char *socket = NULL;
-	int pos = 1;
+	int pos = gui ? 2 : 1;
 	if (pos < argc && strcmp(argv[pos], "--virtual") == 0) {
 		image = true;
 		pos++;
@@ -736,11 +841,13 @@ main(int argc, char **argv)
 	bool rename = strcmp(op, "rename") == 0;
 	bool serve_readonly = strcmp(op, "serve-ro") == 0;
 	bool serving = strcmp(op, "serve") == 0 || serve_readonly || serve_checked;
-	bool readonly = plan || strcmp(op, "status") == 0 || serve_readonly;
+	bool status = strcmp(op, "status") == 0;
+	bool readonly = plan || status || serve_readonly;
 	int extras = rebuild || plan ? 4 : rename || snapshot_checked ? 2 :
 	    snapshot || destroy || checked;
 	int members = fskit_disk_member_count(refs);
 	if (argc != pos + 6 + extras || !members ||
+	    (gui && (image || socket || (!status && !rename))) ||
 	    (create && members < create->minimum_members) ||
 	    (create != NULL) != confirm_destroy || rebuild != confirm_replace ||
 	    destroy != confirm_destroy_pool || rename != confirm_rename ||
@@ -763,7 +870,7 @@ main(int argc, char **argv)
 	if (rename && fskit_disk_parse_rename(pool, refs[4], refs[5],
 	    &expected_guid))
 		usage();
-	if (rebuild || destroy || rename) {
+	if (!gui && (rebuild || destroy || rename)) {
 		int rc = fskit_disk_protect_write();
 		if (rc)
 			errc(1, rc, "protect %s from interruption", op);
@@ -774,12 +881,27 @@ main(int argc, char **argv)
 		errx(1, "the old partition UUID is still present in the IORegistry");
 	if (rc)
 		errc(1, rc, "cannot select the requested idle, distinct ZFS partitions");
+	if (gui)
+		for (int i = 0; i < members; i++)
+			if (before[i].omitted)
+				usage();
+	AuthorizationExternalForm authorization;
+	bool has_authorization = false;
 	char inherited[FSKIT_DISKS][24];
 	for (int i = 0; i < FSKIT_DISKS; i++) {
 		if (!before[i].omitted && !before[i].unused) {
 			int flags = (readonly ? O_RDONLY : O_RDWR) |
 			    O_NOFOLLOW_ANY | O_EXLOCK | O_EXCL | O_NONBLOCK;
+			if (gui)
+				flags |= O_CLOEXEC;
 			int fd = open(before[i].path, flags);
+			if (fd < 0 && errno == EACCES && gui) {
+				if (!has_authorization &&
+				    fread(&authorization, sizeof (authorization), 1, stdin) != 1)
+					errx(AUTHOPEN_FAILED, "missing macOS authorization reference");
+				has_authorization = true;
+				fd = authopen_member(before[i].path, flags, &authorization);
+			}
 			if (fd < 0)
 				err(1, "cannot exclusively open member %d", i + 1);
 			before[i].fd = fd;
@@ -789,6 +911,11 @@ main(int argc, char **argv)
 		}
 		snprintf(inherited[i], sizeof (inherited[i]), "%d", before[i].fd);
 	}
+	if (has_authorization)
+		(void) memset_s(&authorization, sizeof (authorization), 0,
+		    sizeof (authorization));
+	if (gui && !freopen("/dev/null", "r", stdin))
+		err(1, "clear authorization input before starting pool service");
 	drop_privileges(uid);
 	rc = fskit_disk_resolve(refs, image, true, readonly, absent, after);
 	if (absent && rc == EBUSY)
@@ -800,6 +927,13 @@ main(int argc, char **argv)
 		    before[i].parent != after[i].parent ||
 		    fskit_disk_check(&after[i], before[i].fd, readonly))
 			errx(1, "media changed after opening");
+
+	if (gui && rename && (rc = fskit_disk_protect_write()))
+		errc(1, rc, "protect %s from interruption", op);
+	if (gui)
+		for (int i = 0; i < members; i++)
+			if (fcntl(before[i].fd, F_SETFD, 0))
+				err(1, "inherit checked device descriptor");
 
 	char executable[PATH_MAX], path[PATH_MAX], endpoint[PATH_MAX];
 	uint32_t n = sizeof (executable);

@@ -72,11 +72,16 @@ one per drive. Files on the same physical disk share a failure domain.
 
 ## Naming and maintenance
 
-Renaming a mounted volume in Finder saves a local display name. After a
-successful eject and export, the menu offers to apply the change to the
-ZFS pool too. Cancel to keep the pool name. To rename an exported pool
-directly, use **Rename pool…** or preview the operation with
-`zpool rename OLD NEW`. The write requires `--confirm-rename EXPECTED_GUID`.
+To change the name under Finder **Locations**, choose **Change Finder display
+name…** in the OpenZFS menu. This keeps the current mount path available to
+open apps. You can change the label of a writable volume with your ordinary
+user account.
+
+After export, **Rename pool…** changes the name recorded on the drives. The
+menu handles the operation and any recovery in a native window. macOS can ask
+for authorization to access the devices and to change automatic startup. In
+the CLI, preview with `zpool rename OLD NEW` and confirm with
+`--confirm-rename EXPECTED_GUID`.
 
 The menu also supports scrubs, root dataset snapshots, drive replacement
 and pool destruction. Disable automatic startup before changing pool identity

@@ -2,6 +2,10 @@
 #pragma once
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/attr.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -20,6 +24,42 @@ zfs_valid_volume_label(NSString *value)
 	    [NSCharacterSet characterSetWithCharactersInString:@"/:"]].location == NSNotFound &&
 	    [value rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound &&
 	    [value rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound);
+}
+
+/* Disk Arbitration can retain the original mount point while FSKit reports
+ * a new volume name. Read the name from the verified mount itself. */
+static inline NSString *
+zfs_mounted_volume_name(const char *path, fsid_t expected)
+{
+	int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+	if (fd < 0)
+		return (nil);
+	struct statfs fs;
+	struct attrlist request = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+	    .volattr = ATTR_VOL_INFO | ATTR_VOL_NAME };
+	struct {
+		uint32_t size;
+		attrreference_t name;
+		char storage[1024];
+	} result = {0};
+	BOOL ok = fstatfs(fd, &fs) == 0 &&
+	    memcmp(&fs.f_fsid, &expected, sizeof (expected)) == 0 &&
+	    strcmp(path, fs.f_mntonname) == 0 &&
+	    fgetattrlist(fd, &request, &result, sizeof (result), 0) == 0;
+	close(fd);
+	if (!ok || result.size > sizeof (result) ||
+	    result.name.attr_dataoffset < (int32_t)sizeof (attrreference_t))
+		return (nil);
+	size_t offset = offsetof(typeof(result), name) + (size_t)result.name.attr_dataoffset;
+	size_t length = result.name.attr_length;
+	if (offset > result.size || length < 2 || length > result.size - offset)
+		return (nil);
+	const char *bytes = (const char *)&result + offset;
+	if (bytes[length - 1] != '\0')
+		return (nil);
+	NSString *label = [[NSString alloc] initWithBytes:bytes length:length - 1
+	    encoding:NSUTF8StringEncoding];
+	return (zfs_valid_volume_label(label) ? label : nil);
 }
 
 static inline NSURL *

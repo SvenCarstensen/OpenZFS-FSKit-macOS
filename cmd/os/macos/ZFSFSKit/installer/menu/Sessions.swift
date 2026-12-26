@@ -110,6 +110,35 @@ struct Tools: Sendable {
         return result.output
     }
 
+    func runRenameCLI(_ arguments: [String]) throws {
+        let process = Process(), diagnostics = Pipe()
+        process.executableURL = cli
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = diagnostics
+        try process.run()
+        let data = diagnostics.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            let summary: String
+            if process.terminationReason == .exit, process.terminationStatus == 125 {
+                summary = word("Die Datenträgerfreigabe ist fehlgeschlagen oder wurde abgebrochen.",
+                               "Drive authorization failed or was canceled.",
+                               "L’autorisation d’accès aux disques a échoué ou a été annulée.",
+                               "La autorización de acceso a las unidades falló o se canceló.")
+            } else {
+                summary = word("Die Pool-Umbenennung wurde nicht abgeschlossen.",
+                               "The pool rename could not be completed.",
+                               "Le changement de nom du pool n’a pas abouti.",
+                               "No se pudo completar el cambio de nombre del pool.")
+            }
+            let detail = String(decoding: data.suffix(4096), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw PoolFailure(detail.isEmpty ? summary : summary + "\n\n" + detail)
+        }
+    }
+
     // Finder may still be reconciling its sidebar when FSKit reports
     // completion. A failed refresh must never tear down a working mount.
     func refreshFinder(_ volume: Mounted) {
@@ -146,6 +175,20 @@ struct Pending: Decodable, Sendable, Equatable {
     let original: PoolRecord
     let target: PoolRecord
     let slot: Int
+}
+
+struct PoolRenameJournal: Decodable, Sendable, Equatable {
+    let original: PoolRecord
+    let newName: String
+
+    func matches(directory: String, registration: PoolRecord) -> Bool {
+        guard (try? original.checked(original.pool)) != nil, nameOK(newName),
+              original.pool.caseInsensitiveCompare(newName) != .orderedSame else { return false }
+        if directory == original.pool { return registration == original }
+        return directory == newName && (registration == original ||
+            registration == PoolRecord(pool: newName, members: original.members, sizes: original.sizes,
+                                       guid: original.guid, layout: original.layout))
+    }
 }
 
 struct Catalog: Sendable {
@@ -206,13 +249,28 @@ struct Catalog: Sendable {
         let rows: [Row] = pools.sorted().map { pool in
             let folder = base.appendingPathComponent(pool)
             let path = folder.appendingPathComponent("pool.json")
-            let record = try? read(path, as: PoolRecord.self).checked(pool)
+            let registration = try? read(path, as: PoolRecord.self)
+            let record = try? registration?.checked(pool)
             let matches = mounts.filter { $0.pool == pool }
-            let members = record.map { drives.members(of: $0) }
-            let state = try? read(statusFile(pool), as: Activity.self)
-            var mismatch = matches.count > 1 || members?.suspect.isEmpty == false
-            if let record {
-                used.formUnion(record.members)
+            var rename: PoolRenameJournal?
+            var invalidRename = false
+            let renamePath = folder.appendingPathComponent("rename-pending.json")
+            var journalInfo = stat()
+            if lstat(renamePath.path, &journalInfo) == 0 {
+                if let registration, let journal = try? read(renamePath, as: PoolRenameJournal.self),
+                   journalInfo.st_size <= 4096, journal.matches(directory: pool, registration: registration) {
+                    rename = journal
+                } else { invalidRename = true }
+            } else if errno != ENOENT { invalidRename = true }
+            // Read the original membership even if the transaction already
+            // moved the directory and has yet to replace its pool.json.
+            let memberRecord = rename?.original ?? record ??
+                (invalidRename ? registration.flatMap { try? $0.checked($0.pool) } : nil)
+            let members = memberRecord.map { drives.members(of: $0) }
+            let state = try? read(statusFile(rename?.original.pool ?? pool), as: Activity.self)
+            var mismatch = invalidRename || matches.count > 1 || members?.suspect.isEmpty == false
+            if let memberRecord { used.formUnion(memberRecord.members) }
+            if let record = memberRecord {
                 let journal = folder.appendingPathComponent("replace-pending.json")
                 if fm.fileExists(atPath: journal.path) {
                     if let p = try? read(journal, as: Pending.self), p.original.members.indices.contains(p.slot),
@@ -231,12 +289,37 @@ struct Catalog: Sendable {
                     } else { mismatch = true }
                 }
             }
-            return Row(pool: pool, record: record, mount: matches.first, missing: members?.missing ?? [],
-                       mismatch: mismatch, activity: state?.guid == record?.guid ? state : nil,
+            return Row(pool: pool, record: rename == nil ? record : nil, mount: matches.first, missing: members?.missing ?? [],
+                       mismatch: mismatch, activity: state?.guid == memberRecord?.guid ? state : nil,
                        unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path),
-                       devices: members?.devices ?? [:], suspect: members?.suspect ?? [])
+                       devices: members?.devices ?? [:], suspect: members?.suspect ?? [], pendingRename: rename)
         }
         return Catalog(rows: rows, pending: pending, options: drives.available(excluding: used))
+    }
+
+    static func checkRename(_ record: PoolRecord, to new: String, recovery: PoolRenameJournal?, finalize: Bool) throws {
+        let catalog = try scan()
+        guard try Mounted.all().isEmpty else {
+            throw PoolFailure(word("Wirf zuerst das aktive ZFS-Volume aus.", "Eject the active ZFS volume first.",
+                                   "Éjectez d’abord le volume ZFS actif.", "Expulsa primero el volumen ZFS activo."))
+        }
+        let ready: Bool
+        if let recovery {
+            ready = catalog.rows.contains {
+                (finalize || $0.pool == record.pool) && $0.pendingRename == recovery &&
+                    $0.renameRecoveryReady && catalog.pending[$0.pool] == nil
+            }
+        } else {
+            ready = catalog.rows.contains {
+                BootPlan.eligible($0, record: record, pending: catalog.pending[record.pool])
+            } && !catalog.rows.contains { $0.pool.caseInsensitiveCompare(new) == .orderedSame }
+        }
+        guard ready else {
+            throw PoolFailure(word("Prüfe den Pool, seine Laufwerke und den gewünschten Namen.",
+                                   "Check the pool, its drives, and the proposed name.",
+                                   "Vérifiez le pool, ses disques et le nom proposé.",
+                                   "Comprueba el pool, sus unidades y el nombre propuesto."))
+        }
     }
 }
 
@@ -428,7 +511,11 @@ struct Session {
             // without forcing it. Keep serving until the filesystem lets go.
             let stop = background.map { _ in
                 let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
-                source.setEventHandler { try? volume.eject() }
+                source.setEventHandler {
+                    if let current = (try? Mounted.all())?.first(where: { $0.pool == pool && $0.id == volume.id }) {
+                        try? current.eject()
+                    }
+                }
                 source.resume()
                 return source
             }
@@ -443,7 +530,9 @@ struct Session {
                 if !mounts.contains(where: { $0.id == volume.id || $0.pool == pool }) { break }
                 if !refreshed && ProcessInfo.processInfo.systemUptime >= refreshAfter {
                     refreshed = true
-                    tools.refreshFinder(volume)
+                    if let current = mounts.first(where: { $0.pool == pool && $0.id == volume.id }) {
+                        tools.refreshFinder(current)
+                    }
                 }
                 let now = Date()
                 if now.timeIntervalSince(lastReport) > 5 {

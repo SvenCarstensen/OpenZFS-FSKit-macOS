@@ -362,7 +362,7 @@ finder_item_match(LSSharedFileListItemRef item, NSString *pool, NSString *target
 
 static BOOL
 remove_replaced_finder_item(LSSharedFileListRef list, CFArrayRef before, UInt32 oldID,
-    UInt32 newID, NSURL *target, NSString *pool, const struct statfs *entry)
+    UInt32 newID, NSURL *target, NSString *oldLabel, NSString *pool, const struct statfs *entry)
 {
 	UInt32 seed;
 	CFArrayRef snapshot = LSSharedFileListCopySnapshot(list, &seed);
@@ -393,7 +393,7 @@ remove_replaced_finder_item(LSSharedFileListRef list, CFArrayRef before, UInt32 
 		}
 		previousIndex++;
 		if (identifier == oldID) {
-			consistent = previous == NULL && match == FinderExactVisible;
+			consistent = previous == NULL && finder_item_match(item, oldLabel, targetPath) == FinderExactVisible;
 			previous = item;
 		} else {
 			consistent = match == FinderUnrelated;
@@ -407,7 +407,7 @@ remove_replaced_finder_item(LSSharedFileListRef list, CFArrayRef before, UInt32 
 }
 
 static BOOL
-add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
+add_finder_volume_with_history(NSURL *url, NSString *pool, const struct statfs *entry, NSString *historyKey)
 {
 	if (!valid_pool(pool) || !is_pool_mount(entry, pool))
 		return (NO);
@@ -420,28 +420,45 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 		return (NO);
 	/* FSKit keeps zfs://localhost/POOL as the service identity even
 	 * when Finder changes the volume's display name. */
-	NSString *display = nil;
-	if ([target getResourceValue:&display forKey:NSURLVolumeNameKey error:NULL] &&
-	    zfs_valid_volume_label(display) &&
-	    [display isEqualToString:target.lastPathComponent])
-		pool = display;
+	NSString *display = zfs_mounted_volume_name(target.fileSystemRepresentation, entry->f_fsid);
+	if (display == nil)
+		return (NO);
+	pool = display;
 
 	LSSharedFileListRef list = LSSharedFileListCreate(NULL,
 	    kLSSharedFileListFavoriteVolumes, NULL);
 	if (list == NULL)
 		return (NO);
+	/* Bookmarks can follow a renamed volume while retaining its old title.
+	 * Only replace a title previously verified for this volume and item. */
+	NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+	NSDictionary *history = historyKey ? [defaults dictionaryForKey:historyKey] : nil;
+	NSString *oldLabel = history[@"label"];
+	NSNumber *oldItemID = history[@"itemID"];
+	BOOL renamed = zfs_valid_volume_label(oldLabel) && ![oldLabel isEqualToString:pool] &&
+	    [oldItemID isKindOfClass:NSNumber.class];
 	BOOL updated = NO;
+	UInt32 visibleID = 0;
 	UInt32 seed;
 	CFArrayRef snapshot = LSSharedFileListCopySnapshot(list, &seed);
 	if (snapshot != NULL) {
 		BOOL blocked = NO;
-		LSSharedFileListItemRef refresh = NULL;
+		LSSharedFileListItemRef refresh = NULL, previous = NULL;
+		LSSharedFileListItemRef previousAfter = NULL;
 		LSSharedFileListItemRef after = kLSSharedFileListItemLast;
 		for (CFIndex i = 0; i < CFArrayGetCount(snapshot); i++) {
 			LSSharedFileListItemRef item = (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i);
 			FinderMatch match = finder_item_match(item, pool, targetPath);
 			if (match == FinderUnrelated)
 				continue;
+			if (match == FinderConflict && renamed && previous == NULL &&
+			    LSSharedFileListItemGetID(item) == oldItemID.unsignedIntValue &&
+			    finder_item_match(item, oldLabel, targetPath) == FinderExactVisible) {
+				previous = item;
+				previousAfter = i == 0 ? kLSSharedFileListItemBeforeFirst :
+				    (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i - 1);
+				continue;
+			}
 			if (refresh != NULL || match != FinderExactVisible) {
 				blocked = YES;
 				break;
@@ -450,7 +467,16 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 			after = i == 0 ? kLSSharedFileListItemBeforeFirst :
 			    (LSSharedFileListItemRef)CFArrayGetValueAtIndex(snapshot, i - 1);
 		}
-		if (!blocked) {
+		if (!blocked && refresh != NULL && previous != NULL) {
+			/* A previous insertion succeeded before its old bookmark was removed. */
+			visibleID = LSSharedFileListItemGetID(refresh);
+			updated = matches_mount_point(target, entry) && LSSharedFileListGetSeedValue(list) == seed &&
+			    LSSharedFileListItemRemove(list, previous) == noErr;
+		} else if (!blocked) {
+			if (previous != NULL) {
+				refresh = previous;
+				after = previousAfter;
+			}
 			UInt32 oldID = refresh != NULL ? LSSharedFileListItemGetID(refresh) : 0;
 			IconRef icon = refresh != NULL ? LSSharedFileListItemCopyIconRef(refresh) : NULL;
 			if (matches_mount_point(target, entry) && LSSharedFileListGetSeedValue(list) == seed) {
@@ -459,8 +485,12 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 				if (item != NULL) {
 					/* A remounted FSKit volume may get a new item ID. */
 					UInt32 newID = LSSharedFileListItemGetID(item);
-					updated = refresh == NULL || oldID == newID ||
-					    remove_replaced_finder_item(list, snapshot, oldID, newID, target, pool, entry);
+					visibleID = newID;
+					if (finder_item_match(item, pool, targetPath) == FinderExactVisible) {
+						updated = refresh == NULL || oldID == newID ||
+						    remove_replaced_finder_item(list, snapshot, oldID, newID,
+						    target, previous ? oldLabel : pool, pool, entry);
+					}
 					CFRelease(item);
 				}
 			}
@@ -470,7 +500,19 @@ add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
 		CFRelease(snapshot);
 	}
 	CFRelease(list);
+	if (updated && historyKey != nil && matches_mount_point(target, entry))
+		[defaults setObject:@{@"label":pool, @"itemID":@(visibleID)} forKey:historyKey];
 	return (updated);
+}
+
+static BOOL
+add_finder_volume(NSURL *url, NSString *pool, const struct statfs *entry)
+{
+	NSString *uuid = nil;
+	[url getResourceValue:&uuid forKey:NSURLVolumeUUIDStringKey error:NULL];
+	NSUUID *volumeID = uuid ? [[NSUUID alloc] initWithUUIDString:uuid] : nil;
+	NSString *key = volumeID ? [@"FSKitFinderItem." stringByAppendingString:volumeID.UUIDString] : nil;
+	return (add_finder_volume_with_history(url, pool, entry, key));
 }
 #pragma clang diagnostic pop
 

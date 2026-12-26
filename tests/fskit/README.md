@@ -509,6 +509,15 @@ following them, then unmounts and exports the pool. It reimports the
 pool read-only, checks the bytes and link metadata and requires creation to fail
 with `EROFS`.
 
+To check a Finder display name across a regular unmount and read-only reimport,
+run the following with the same extension idle. The test renames a fresh
+file-backed volume, verifies the mount path and filesystem ID, then checks the
+persisted display name and the original on-disk pool name and GUID.
+
+```sh
+python3 -B tests/fskit/test_signed_volume_label.py "$HOME/Applications/ZFSFSKit.app"
+```
+
 The lab remote test seeds immutable and append-only flags through a private
 socket before mounting the disposable pool. Pass `--protection-seeder PATH`
 when the matching `fskit-remote-test` executable is in a separate build
