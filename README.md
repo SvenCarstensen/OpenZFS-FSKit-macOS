@@ -441,6 +441,14 @@ need to survive a copy. [Comparison details](cmd/os/macos/ZFSFSKit/installer/REA
 
 ### Restore a macOS directory tree with its permissions
 
+Before a direct Finder or rsync copy, select **macOS archives → Check permissions before copying** in the menu bar, or inspect the original from the command line.
+
+```sh
+zfs-fskit archive check-source "/path/to/original"
+```
+
+The check counts entries with native ACLs, owners or groups different from the mounting user, special mode bits, BSD flags that require deferred restoration or are unsupported, and regular files with resource forks of 256 KiB or more. It also counts other extended attributes larger than the native 64 KiB limit. It reports unreadable entries, skipped subtrees and volumes that ignore ownership. It reads metadata without following symlinks or crossing mount points. Exit status 1 means the scan found a limitation or could not verify the source. Use `zfs-fskit compare` after copying to check the resulting data and metadata.
+
 Build 2443 can store a directory from a native macOS source as an Apple Archive on a mounted pool. Select a new archive outside the source tree. Use a new destination directory on an ACL-capable filesystem for restore. The CLI returns success after comparing the archive manifest with the restored tree.
 
 ```sh

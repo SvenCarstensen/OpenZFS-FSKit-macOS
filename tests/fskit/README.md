@@ -9,6 +9,27 @@ Run `./scripts/fskit-build.sh` and `make check-fskit` at the repository root.
 The second command creates fresh data under `.local-build/` on each run.
 See [data integrity checks and limits](DATA_INTEGRITY.md) for what these
 tests establish and what still requires verification on separate hardware.
+The [independent recovery test](UPSTREAM_RECOVERY.md) checks an exported
+file-vdev pool and its snapshot with released OpenZFS in a separate Linux guest.
+
+## Build 2451 menu recovery and copy tests
+
+Use the separately signed and enabled Lab app with its dedicated App Group and
+`zfslab` scheme. Run these tests sequentially. They create their own four regular
+file vdevs and verify the lab mount identity before filesystem operations.
+
+```sh
+python3 -B tests/fskit/test_signed_menu_recovery.py "$LAB_APP"
+python3 -B tests/fskit/test_signed_copy_workload.py "$LAB_APP" --large-mib 8192 --small-files 8192
+```
+
+The menu test terminates its own pool service after fsync. Recovery uses the
+same coordination code as the Connect action. The script checks live service
+and identity conflicts, writes after reconnecting, and validates both writes
+after a read-only reimport. The copy test uses Finder and macOS rsync, including
+an interrupted transfer and an equal-size, equal-timestamp update. The two
+trees are verified after a fresh read-only import.
+[Independent Linux import](UPSTREAM_RECOVERY.md)
 
 ## Build 2450 POSIX durability and mounted scrub tests
 

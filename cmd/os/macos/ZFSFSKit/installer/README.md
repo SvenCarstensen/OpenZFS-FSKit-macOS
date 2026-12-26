@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2450) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2451) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -211,6 +211,8 @@ Open **macOS archives** in the menu bar and choose **Archive a folder…** or
 archive and choose a new output path. The app uses the same verified archive
 workflow as the CLI. **Finder metadata and permissions…** lists the mounted
 volume’s ACL and resource-fork limits.
+
+Choose **macOS archives → Check permissions before copying** to inspect the original folder. The CLI equivalent is `zfs-fskit archive check-source SOURCE_DIR`. It reports native ACLs, ownership and mode restrictions, BSD flags requiring special handling, oversize attributes, and entries it could not inspect.
 
 Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture the original directory into a new archive. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
 

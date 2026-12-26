@@ -1512,27 +1512,35 @@ TERRACLI_TEST_REPORTED_GUID=42 rejected 1 "${gui_serve[@]}" < /dev/null
 [[ "$(cut -f 2 "$TERRACLI_TEST_ACCESS_LOG")" == status ]] || fail 'A different on-disk GUID must prevent GUI service startup'
 missing "$TERRACLI_TEST_SERVICE_STATE"
 
+public_export_marker="$base/.menu/export-$TERRACLI_TEST_GUID.pending"
+TERRACLI_TEST_ACCESS_DENY=serve-checked rejected 125 zfs-fskit serve-registered gui_final "$TERRACLI_TEST_GUID" < /dev/null
+match "\"$TERRACLI_TEST_GUID\"" "$public_export_marker"
+missing "$TERRACLI_TEST_SERVICE_STATE"
+
 : > "$TERRACLI_TEST_ACCESS_LOG"
 members=("$first")
 inventory 67108864 > "$fixture/surviving-mount-inventory.plist"
 members=("$first" "$second")
 python3 -B - "$cli" "$TERRACLI_TEST_GUID" "$TERRACLI_TEST_SERVICE_STATE" "$second" \
-    "$fixture/surviving-mount-inventory.plist" <<'PYTHON'
+    "$fixture/surviving-mount-inventory.plist" "$public_export_marker" <<'PYTHON'
 import os
 from pathlib import Path
+import json
 import select
 import signal
 import subprocess
 import sys
 
-cli, guid, state_path, missing, inventory = sys.argv[1:]
+cli, guid, state_path, missing, inventory, marker_path = sys.argv[1:]
 state = Path(state_path)
+marker = Path(marker_path)
 calls = (
-    (["--gui", "serve-registered", "gui_final", guid], signal.SIGTERM, os.environ),
+    (["--gui", "serve-registered", "gui_final", guid], signal.SIGTERM, os.environ, False),
     (["serve-registered", "gui_final", "--read-only", "--missing", missing],
-     signal.SIGINT, dict(os.environ, TERRACLI_TEST_INVENTORY=inventory)),
+     signal.SIGINT, dict(os.environ, TERRACLI_TEST_INVENTORY=inventory), False),
+    (["serve-registered", "gui_final", guid], signal.SIGTERM, os.environ, True),
 )
-for arguments, stop_signal, env in calls:
+for arguments, stop_signal, env, clears_pending in calls:
     state.unlink(missing_ok=True)
     with subprocess.Popen([cli, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           start_new_session=True, env=env) as worker:
@@ -1544,9 +1552,13 @@ for arguments, stop_signal, env in calls:
             contender = subprocess.run(destroy, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
             if contender.returncode != 1:
                 raise SystemExit(f"Destruction of the active registered pool reached the broker: {contender.returncode}")
+            if json.loads(marker.read_text()) != guid:
+                raise SystemExit("The pending export must identify the active registered pool")
             worker.send_signal(stop_signal)
             if worker.wait(timeout=10) != 0 or state.read_text().splitlines()[-1] != "exported":
                 raise SystemExit("The registered service exited before its graceful export")
+            if marker.exists() == clears_pending:
+                raise SystemExit("Only the checked public writable session may clear its export receipt")
         finally:
             if worker.poll() is None:
                 worker.kill()
@@ -1560,7 +1572,7 @@ for arguments, stop_signal, env in calls:
                     except ProcessLookupError:
                         pass
 PYTHON
-[[ "$(cut -f 2 "$TERRACLI_TEST_ACCESS_LOG")" == $'status\nserve-checked\nstatus\nserve-ro-checked' ]] || fail 'The registered service requires verified status and an exclusive maintenance hold until export'
+[[ "$(cut -f 2 "$TERRACLI_TEST_ACCESS_LOG")" == $'status\nserve-checked\nstatus\nserve-ro-checked\nstatus\nserve-checked' ]] || fail 'The registered service requires verified status and an exclusive maintenance hold until export'
 match "$(printf '%s\tserve-checked\tgui_final\t%s\t%s\t.\t.\t%s' --access "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_ACCESS_LOG"
 match "$(printf '%s\tserve-ro-checked\tgui_final\t%s\t-\t.\t.\t%s' --access "$first" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_ACCESS_LOG"
 

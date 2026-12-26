@@ -39,6 +39,39 @@ struct CompressionStats: Codable, Equatable, Sendable {
     }
 }
 
+struct ProcessIdentity: Codable, Equatable, Sendable {
+    let pid: Int32
+    let uid: uid_t
+    let seconds: UInt64
+    let microseconds: UInt64
+
+    enum Observation {
+        case running(ProcessIdentity)
+        case gone
+        case unavailable
+    }
+
+    static func observe(_ pid: Int32) -> Observation {
+        guard pid > 1 else { return .unavailable }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout.size(ofValue: info))
+        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size {
+            if info.pbi_status == SZOMB { return .gone }
+            guard info.pbi_start_tvsec > 0 else { return .unavailable }
+            return .running(Self(pid: pid, uid: info.pbi_uid, seconds: info.pbi_start_tvsec,
+                                 microseconds: info.pbi_start_tvusec))
+        }
+        return kill(pid, 0) != 0 && errno == ESRCH ? .gone : .unavailable
+    }
+
+    static var current: Self? {
+        guard case .running(let identity) = observe(getpid()) else { return nil }
+        return identity
+    }
+
+    var started: Date { Date(timeIntervalSince1970: Double(seconds) + Double(microseconds) / 1_000_000) }
+}
+
 /// Also read by the CLI for mounted pools, without a second pool import.
 struct Activity: Codable, Sendable {
     let guid: String
@@ -47,15 +80,17 @@ struct Activity: Codable, Sendable {
     let timestamp: Date
     let state: String
     let compression: CompressionStats?
+    let process: ProcessIdentity?
 
     init(guid: String, operation: String, pid: Int32, timestamp: Date, state: String,
-         compression: CompressionStats? = nil) {
+         compression: CompressionStats? = nil, process: ProcessIdentity? = nil) {
         self.guid = guid
         self.operation = operation
         self.pid = pid
         self.timestamp = timestamp
         self.state = state
         self.compression = compression
+        self.process = process
     }
 
     init(from decoder: Decoder) throws {
@@ -66,13 +101,20 @@ struct Activity: Codable, Sendable {
                       pid: c.decode(Int32.self, forKey: .pid),
                       timestamp: c.decode(Date.self, forKey: .timestamp),
                       state: c.decode(String.self, forKey: .state),
-                      compression: try? c.decode(CompressionStats.self, forKey: .compression))
+                      compression: try? c.decode(CompressionStats.self, forKey: .compression),
+                      process: c.decodeIfPresent(ProcessIdentity.self, forKey: .process))
+    }
+
+    var processIsCurrent: Bool {
+        guard case .running(let current) = ProcessIdentity.observe(pid), current.uid == getuid() else { return false }
+        // Legacy reports contain the PID and the time it reported activity.
+        return process.map { $0 == current } ?? (current.started <= timestamp)
     }
 
     func liveCompression(guid expected: String, now: Date = Date()) -> CompressionStats? {
         guard guid == expected, operation == "mount", state == "ONLINE",
               (0...45).contains(now.timeIntervalSince(timestamp)),
-              pid > 1, kill(pid, 0) == 0 else { return nil }
+              processIsCurrent else { return nil }
         return compression
     }
 }

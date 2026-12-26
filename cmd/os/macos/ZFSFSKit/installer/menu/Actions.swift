@@ -263,29 +263,48 @@ enum Request {
             try tools.verify()
             // The caller can be the menu or a CLI that exits once mounted.
             if getpgrp() != getpid(), setsid() < 0 { throw PoolFailure("OpenZFS – mount session") }
-            try Catalog.prepare()
-            let lock = try lockPool(pool)
-            defer { close(lock) }
-            let record = try tools.record(pool)
-            let current = try Catalog.scan()
-            guard record.guid == params[1], record == expected, let row = current.rows.first(where: { $0.pool == pool }),
-                  BootPlan.eligible(row, record: record, pending: current.pending[pool]) else {
-                throw PoolFailure(word("Prüfe den Pool und seine Laufwerke.", "Check the pool and its drives.",
-                                       "Vérifiez le pool et ses disques.", "Comprueba el pool y sus unidades."))
-            }
-            let session = Session(tools: tools, record: record)
-            try session.note("mount", "running")
-            do {
-                try session.connect(manualStartup: send)
-                try session.note("mount", "done")
-            } catch {
-                session.noteFailure(error)
-                throw error
+            guard expected.guid == params[1] else { throw PoolFailure("OpenZFS – mount request") }
+            try withManualMount(expected, endpointHelper: tools.poolHelper, currentRecord: { try tools.record(pool) }) {
+                let session = Session(tools: tools, record: expected)
+                try session.note("mount", "running")
+                do {
+                    try session.connect(manualStartup: send)
+                    try session.note("mount", "done")
+                } catch {
+                    session.noteFailure(error)
+                    throw error
+                }
             }
         } catch {
             send(.failed(error.localizedDescription))
             throw error
         }
+    }
+
+    static func withManualMount(_ record: PoolRecord, endpointHelper: URL, scheme: String = "zfs",
+                                currentRecord: () throws -> PoolRecord, catalog: () throws -> Catalog = { try Catalog.scan() },
+                                connect: () throws -> Void) throws {
+        try Catalog.prepare()
+        let lock = try lockPool(record.pool)
+        defer { close(lock) }
+        let failure = PoolFailure(word("Prüfe den Pool und seine Laufwerke.", "Check the pool and its drives.",
+                                       "Vérifiez le pool et ses disques.", "Comprueba el pool y sus unidades."))
+        let current = try catalog()
+        guard try currentRecord() == record, let row = current.rows.first(where: { $0.pool == record.pool }),
+              BootPlan.eligible(row, record: record, pending: current.pending[record.pool], reconnecting: true) else {
+            throw failure
+        }
+        if let volume = row.mount {
+            try Tools.withIdleEndpoint(endpointHelper) {
+                let mounts = try Mounted.all(scheme: scheme)
+                guard try currentRecord() == record, mounts == [volume],
+                      Catalog.interruptedMount(record, mounts: mounts) else { throw failure }
+                try volume.ejectInterrupted()
+                guard try Mounted.all(scheme: scheme).isEmpty else { throw failure }
+            }
+        }
+        guard try Mounted.all(scheme: scheme).isEmpty else { throw failure }
+        try connect()
     }
 
     static func run(_ args: [String]) throws {

@@ -52,7 +52,13 @@ class SyncFixture(Fixture):
 
     def start_mount(self, read_only=False, log_name=None):
         self.require_absent()
-        require(not os.path.lexists(self.endpoint), "The Lab pool service socket must be idle.")
+        stale = self.bound_socket if self.crashed and read_only else None
+        if stale is None:
+            require(not os.path.lexists(self.endpoint), "The Lab pool service socket must be idle.")
+        else:
+            current = self.endpoint.lstat()
+            require(os.path.samestat(current, stale) and stat.S_ISSOCK(current.st_mode),
+                    "Read-only recovery must start with the crashed writer's socket still present.")
         operation = "serve-ro" if read_only else "serve"
         log = self.logs[read_only] if log_name is None else self.work / log_name
         self.safe_to_remove = False
@@ -65,6 +71,9 @@ class SyncFixture(Fixture):
         self.bound_socket = self.endpoint.lstat()
         require(stat.S_ISSOCK(self.bound_socket.st_mode) and self.bound_socket.st_uid == os.geteuid(),
                 "Expected an owned Lab pool service socket.")
+        if stale is not None:
+            require(not os.path.samestat(self.bound_socket, stale),
+                    "The read-only service did not replace the crashed writer's socket.")
         self.require_absent()
         target = command(self.host, "mount", self.url, *(["ro"] if read_only else [])).removesuffix(b"\n")
         require(re.fullmatch(rb"/Volumes/fskit_smoke_[0-9a-f]{24}", target)
@@ -93,16 +102,15 @@ class SyncFixture(Fixture):
                             and current.owner == mount.owner,
                             "The dead test mount changed identity before diskutil unmount.")
                     command("/usr/sbin/diskutil", "unmount", "force", os.fsdecode(mount.target))
-            if os.path.lexists(self.endpoint):
-                current = self.endpoint.lstat()
-                require(os.path.samestat(current, self.bound_socket) and stat.S_ISSOCK(current.st_mode),
-                        "The Lab socket changed identity after the test writer crashed.")
-                self.endpoint.unlink()
+            current = self.endpoint.lstat()
+            require(os.path.samestat(current, self.bound_socket) and stat.S_ISSOCK(current.st_mode),
+                    "The Lab socket changed identity after the test writer crashed.")
         else:
             self.mounts.unmount(mount, self.pool)
             require_owned(self.service, args)
             self.service.terminate()
             require(self.service.wait(timeout=TIMEOUT) == 0, "The test service did not exit cleanly.")
+            require(not os.path.lexists(self.endpoint), "The clean shutdown left a Lab socket.")
         self.require_absent()
         self.service = None
         self.safe_to_remove = True

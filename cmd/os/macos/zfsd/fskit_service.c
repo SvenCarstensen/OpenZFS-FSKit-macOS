@@ -23,6 +23,7 @@
 #include <zfs_namecheck.h>
 #include "fskit_pool.h"
 #include "fskit_disks.h"
+#include "fskit_endpoint.h"
 #include "fskit_rpc.h"
 #include "fskit_extension_peer.h"
 #include "fskit_macl_probe.h"
@@ -846,6 +847,8 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy,
 			p.value[3] = q.flags;
 		}
 	}
+	if (!p.error && q.op == FSR_OPEN)
+		p.error = fsr_set_volume_timeouts(fd);
 	if (fsr_send(fd, &p, sizeof (p)) || p.error || q.op != FSR_OPEN)
 		return (-1);
 	/* Probes and rejected connections must not affect the active peer. */
@@ -1088,26 +1091,51 @@ report_disk_health(const char *pool, uint64_t guid)
 }
 
 static int
-serve(const char *pool, uint64_t guid, const char *const *paths)
+prepare_endpoint(fskit_endpoint_t *endpoint, enum fskit_endpoint_mode mode)
 {
 	struct sockaddr_un un;
-	int err = fsr_address(&un);
+	bool managed;
+	int err = fsr_server_address(&un, &managed);
 	if (err)
 		return (err);
-	int server = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (server < 0)
-		return (errno);
-	/* Never unlink a pre-existing endpoint. */
-	if (bind(server, (struct sockaddr *)&un, sizeof (un))) {
-		err = errno;
-		close(server);
+	if (!managed && mode != FSKIT_ENDPOINT_SERVE)
+		return (EINVAL);
+	return (fskit_endpoint_open(endpoint, &un, managed, mode));
+}
+
+static int
+endpoint_idle(bool hold)
+{
+	struct stat input;
+	if (hold && (fstat(STDIN_FILENO, &input) || !S_ISFIFO(input.st_mode)))
+		return (EINVAL);
+	fskit_endpoint_t endpoint;
+	int err = prepare_endpoint(&endpoint, hold ? FSKIT_ENDPOINT_HOLD :
+	    FSKIT_ENDPOINT_CHECK);
+	if (err)
 		return (err);
+	if (hold) {
+		if (puts("idle") == EOF || fflush(stdout)) {
+			err = errno;
+		} else {
+			/* The caller keeps its pipe open for the operation. */
+			char unused;
+			ssize_t n;
+			do {
+				n = read(STDIN_FILENO, &unused, 1);
+			} while (n < 0 && errno == EINTR);
+			if (n != 0)
+				err = n < 0 ? errno : EINVAL;
+		}
 	}
-	struct stat bound, current;
-	if (lstat(un.sun_path, &bound) || !S_ISSOCK(bound.st_mode)) {
-		close(server);
-		return (EIO);
-	}
+	fskit_endpoint_close(&endpoint);
+	return (err);
+}
+
+static int
+serve(const char *pool, uint64_t guid, const char *const *paths,
+    fskit_endpoint_t *endpoint)
+{
 	struct live_control control = { paths, dispatch_group_create(),
 	    dispatch_semaphore_create(2), dispatch_semaphore_create(1) };
 	struct io_window window = { .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -1117,12 +1145,12 @@ serve(const char *pool, uint64_t guid, const char *const *paths)
 	if (data)
 		for (unsigned i = 0; i < IO_DEPTH; i++)
 			window.jobs[i].data = data + i * slot_size;
-	struct pollfd fds[2] = { {server, POLLIN, 0}, {-1, POLLIN, 0} };
+	struct pollfd fds[2] = { {-1, POLLIN, 0}, {-1, POLLIN, 0} };
 	avl_tree_t handles;
-	if (!data || listen(server, 4)) {
-		err = data ? errno : ENOMEM;
+	int err = data ? fskit_endpoint_listen(endpoint) : ENOMEM;
+	if (err)
 		goto out;
-	}
+	fds[0].fd = endpoint->listener;
 	printf("Serving zfs://localhost/%s\n", pool);
 	fflush(stdout);
 	bool monitor = disk_fds && !read_only;
@@ -1135,8 +1163,8 @@ serve(const char *pool, uint64_t guid, const char *const *paths)
 	 * A stop request closes admission before exporting the pool. */
 	while (!stopping || fds[1].fd >= 0) {
 		if (stopping && fds[0].fd >= 0) {
-			close(server);
-			server = fds[0].fd = -1;
+			fskit_endpoint_stop(endpoint);
+			fds[0].fd = -1;
 		}
 		if (monitor && gethrtime() - last_report >= 10LL * NANOSEC) {
 			report_disk_health(pool, guid);
@@ -1157,7 +1185,7 @@ serve(const char *pool, uint64_t guid, const char *const *paths)
 				break;
 		}
 		if (fds[0].revents && !stopping) {
-			int fd = accept(server, NULL, NULL);
+			int fd = accept(fds[0].fd, NULL, NULL);
 			if (fd < 0) {
 				if (errno == EINTR)
 					continue;
@@ -1197,11 +1225,7 @@ out:
 		if (!err)
 			err = close_err;
 	}
-	if (server >= 0)
-		close(server);
-	if (!lstat(un.sun_path, &current) && S_ISSOCK(current.st_mode) &&
-	    current.st_dev == bound.st_dev && current.st_ino == bound.st_ino)
-		unlink(un.sun_path);
+	fskit_endpoint_stop(endpoint);
 	free(data);
 	return (err);
 }
@@ -1283,7 +1307,7 @@ show_vdev(nvlist_t *node, int level)
 static int
 run(const char *op, const char *pool, const char *const *paths, char **extra,
     uint64_t bytes, uint64_t expected_guid, const char *create_layout,
-    bool report_created_guid)
+    bool report_created_guid, fskit_endpoint_t *endpoint)
 {
 	int err;
 	uint64_t guid;
@@ -1346,8 +1370,8 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 	if (err)
 		return (err);
 	err = fskit_pool_guid(pool, &guid);
-	if (!err && !strcmp(op, "serve")) {
-		err = serve(pool, guid, paths);
+	if (!err && endpoint) {
+		err = serve(pool, guid, paths, endpoint);
 	} else if (!err && !strcmp(op, "status")) {
 		nvlist_t *config = NULL, *root;
 		err = fskit_pool_status(pool, &config);
@@ -1496,11 +1520,15 @@ disk_request(int argc, char **argv)
 		paths[i] = set[i].unused ? "." :
 		    set[i].omitted ? NULL : set[i].path;
 	}
+	fskit_endpoint_t endpoint = FSKIT_ENDPOINT_INITIALIZER;
 	if (serving) {
 		struct sigaction sa = { .sa_handler = terminate_service };
 		sigemptyset(&sa.sa_mask);
 		if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL))
 			return (errno);
+		err = prepare_endpoint(&endpoint, FSKIT_ENDPOINT_SERVE);
+		if (err)
+			return (err);
 	}
 	err = fskit_disk_claim(set);
 	if (!err) {
@@ -1547,7 +1575,7 @@ disk_request(int argc, char **argv)
 			disk_fds = fds;
 			err = run(operation, argv[3], paths, argv + 12,
 			    0, expected_guid, create ? create->layout : NULL,
-			    report_created_guid);
+			    report_created_guid, serving ? &endpoint : NULL);
 			disk_fds = NULL;
 		}
 		fskit_pool_fini();
@@ -1559,6 +1587,7 @@ disk_request(int argc, char **argv)
 			if (fds[i] >= 0)
 				close(fds[i]);
 		fskit_disk_release();
+		fskit_endpoint_close(&endpoint);
 	}
 	if (!err && plan)
 		printf("Rebuild plan verified for %s (slot %u)\n", argv[3],
@@ -1654,6 +1683,13 @@ main(int argc, char **argv)
 		return (1);
 	}
 	const char *op = argc > 1 ? argv[1] : "";
+	if (!strcmp(op, "endpoint-idle")) {
+		bool hold = argc == 3 && !strcmp(argv[2], "--hold");
+		int rc = argc == 2 || hold ? endpoint_idle(hold) : EINVAL;
+		if (rc)
+			fprintf(stderr, "%s: %s (%d)\n", op, strerror(rc), rc);
+		return (rc ? 1 : 0);
+	}
 	if (argc == 4 && (!strcmp(op, "live-status") || !strcmp(op, "live-scrub"))) {
 		int rc = live_client(argv[2], argv[3], !strcmp(op, "live-scrub"));
 		if (rc)
@@ -1701,18 +1737,28 @@ main(int argc, char **argv)
 		    argv[0]);
 		return (2);
 	}
-	if (!strcmp(op, "serve")) {
+	bool serving = strcmp(op, "serve") == 0;
+	fskit_endpoint_t endpoint = FSKIT_ENDPOINT_INITIALIZER;
+	int err;
+	if (serving) {
 		struct sigaction sa = { .sa_handler = terminate_service };
 		sigemptyset(&sa.sa_mask);
 		if (sigaction(SIGTERM, &sa, NULL) || sigaction(SIGINT, &sa, NULL))
 			return (1);
+		err = prepare_endpoint(&endpoint, FSKIT_ENDPOINT_SERVE);
+		if (err)
+			goto out;
 	}
-	int err = fskit_pool_init();
+	err = fskit_pool_init();
 	if (!err) {
-		err = run(op, argv[2], (const char *const *)&argv[3], argv + 7,
-		    bytes, 0, NULL, false);
+		err = stopping ? EINTR : run(op, argv[2],
+		    (const char *const *)&argv[3], argv + 7, bytes, 0, NULL, false,
+		    serving ? &endpoint : NULL);
 		fskit_pool_fini();
 	}
+out:
+	if (!export_unconfirmed)
+		fskit_endpoint_close(&endpoint);
 	if (err)
 		fprintf(stderr, "%s: %s (%d)\n", argv[1], strerror(err), err);
 	return (err ? 1 : 0);

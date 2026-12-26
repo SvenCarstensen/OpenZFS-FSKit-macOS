@@ -53,7 +53,9 @@ typedef struct fsr_reply {
 
 bool fsr_name_matches(const char *, const char *);
 int fsr_address(struct sockaddr_un *);
+int fsr_server_address(struct sockaddr_un *, bool *);
 int fsr_check_peer(int);
+int fsr_set_volume_timeouts(int);
 int fsr_send(int, const void *, size_t);
 int fsr_send_frame(int, const void *, size_t, const void *, size_t);
 int fsr_recv(int, void *, size_t);

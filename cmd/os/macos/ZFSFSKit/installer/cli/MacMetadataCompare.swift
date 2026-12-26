@@ -642,3 +642,114 @@ final class MacMetadataCompare {
                 Entry(file: second, info: right, parent: destinationParent, name: name), at: path)
     }
 }
+
+// Inspect the original before copying it to an FSKit volume. A reported count
+// is a count of directory entries, including each name of a hard-linked inode.
+extension MacMetadataCompare {
+    struct CopyAssessment: Encodable {
+        var entries = 0
+        var specialModes = 0
+        var limitedFlags = 0
+        var largeExtendedAttributes = 0
+        var nativeACLs = 0
+        var largeResourceForks = 0
+        var differentOwners = 0
+        var unchecked = 0
+        let ownershipEnabled: Bool
+        let aclReadable: Bool
+    }
+
+    static func assessCopy(_ path: String, gui: Bool, isOpenZFS: (statfs) -> Bool) throws -> Int32 {
+        let root = try CompareRoot(path, isOpenZFS: isOpenZFS)
+        errno = 0
+        let aclSupport = fpathconf(root.file.fd, _PC_EXTENDED_SECURITY_NP)
+        let aclReadable = aclSupport == 1 && root.aclUnavailable == nil
+        var report = CopyAssessment(ownershipEnabled: root.ownershipEnabled, aclReadable: aclReadable)
+        var ancestors = Set<CompareIdentity>()
+        func issue(_ name: Data, _ detail: String) {
+            if !gui { print("\(name.isEmpty ? "\".\"" : displayName(name))\t\(detail)") }
+        }
+        func scan(_ entry: Entry, path: Data) throws {
+            report.entries += 1
+            if root.ownershipEnabled && (entry.info.st_uid != geteuid() || entry.info.st_gid != getegid()) {
+                report.differentOwners += 1
+                issue(path, "owner or group differs from the mounting user")
+            }
+            let specialMode = entry.info.st_mode & (entry.kind == S_IFDIR ? 0o6000 : 0o7000)
+            if specialMode != 0 {
+                report.specialModes += 1
+                issue(path, "special permission bits " + String(specialMode, radix: 8))
+            }
+            // Immutable and append-only flags need a separate final operation.
+            let ordinaryFlags = UInt32(UF_HIDDEN | UF_NODUMP)
+            if entry.info.st_flags & ~ordinaryFlags != 0 {
+                report.limitedFlags += 1
+                issue(path, "BSD flags require deferred restoration or are unsupported on the mount")
+            }
+            for key in try entry.file.xattrNames() where key != resourceFork {
+                guard let count = try entry.file.xattrSize(key) else { throw CompareReadError.changed("extended attribute") }
+                if count > 65536 {
+                    report.largeExtendedAttributes += 1
+                    issue(path, "extended attribute " + displayName(key) + " exceeds 64 KiB")
+                }
+            }
+            if aclReadable, try entry.file.acl() != nil {
+                report.nativeACLs += 1
+                issue(path, "native ACL")
+            }
+            if entry.kind == S_IFREG, let fork = try entry.resourceFork(), fork.length >= 262144 {
+                report.largeResourceForks += 1
+                issue(path, "resource fork of \(fork.length) bytes")
+            }
+            if entry.kind == S_IFDIR {
+                let identity = CompareIdentity(entry.info)
+                guard ancestors.insert(identity).inserted else { throw CompareReadError.changed("directory cycle") }
+                defer { ancestors.remove(identity) }
+                for name in try entry.file.names() {
+                    let childPath = path.isEmpty ? name : path + Data([47]) + name
+                    do {
+                        let info = try entry.file.attributes(of: name)
+                        guard info.st_dev == root.info.st_dev else { throw CompareReadError.unsupported("nested mount") }
+                        let flags: Int32
+                        switch info.st_mode & S_IFMT {
+                        case S_IFDIR: flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
+                        case S_IFREG: flags = O_EVTONLY | O_NOFOLLOW | O_NONBLOCK
+                        case S_IFLNK: flags = O_EVTONLY | O_SYMLINK
+                        default: throw CompareReadError.unsupported("special file")
+                        }
+                        let file = try entry.file.child(name, flags: flags, matching: info)
+                        try scan(Entry(file: file, info: info, parent: entry.file, name: name), path: childPath)
+                    } catch {
+                        report.unchecked += 1
+                        issue(childPath, "unchecked entry or subtree: \(readFailure(error).detail)")
+                    }
+                }
+            }
+            guard unchanged(entry.info, try entry.file.attributes()) else { throw CompareReadError.changed("scan") }
+            if let parent = entry.parent, !sameEntry(entry.info, try parent.attributes(of: entry.name)) {
+                throw CompareReadError.changed("directory entry")
+            }
+        }
+        do {
+            try scan(Entry(file: root.file, info: root.info, parent: nil, name: Data()), path: Data())
+            guard sameEntry(root.info, try CompareRoot(path, isOpenZFS: isOpenZFS).info) else {
+                throw CompareReadError.changed("selected root")
+            }
+        } catch {
+            report.unchecked += 1
+            issue(Data(), "unchecked entry or subtree: \(readFailure(error).detail)")
+        }
+        if gui {
+            FileHandle.standardOutput.write(try JSONEncoder().encode(report))
+            return 0
+        }
+        print("Scanned \(report.entries) entries; native ACLs \(report.nativeACLs), large resource forks \(report.largeResourceForks), different owners/groups \(report.differentOwners), special modes \(report.specialModes), entries with restricted BSD flags \(report.limitedFlags), large extended attributes \(report.largeExtendedAttributes), unchecked entries or subtrees \(report.unchecked).")
+        if !aclReadable { print("Native ACLs could not be assessed on this source volume.") }
+        if !root.ownershipEnabled { print("macOS is ignoring ownership on this source volume.") }
+        let clear = aclReadable && root.ownershipEnabled && report.nativeACLs == 0 &&
+            report.largeResourceForks == 0 && report.differentOwners == 0 && report.specialModes == 0 &&
+            report.limitedFlags == 0 && report.largeExtendedAttributes == 0 && report.unchecked == 0
+        if !clear { print("For a faithful backup, use archive create on the ownership-enabled original and verify a restore on APFS.") }
+        return clear ? 0 : 1
+    }
+}

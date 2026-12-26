@@ -371,6 +371,28 @@ private struct PoolStore {
         try directory(".menu", under: baseDirectory(), create: create, privateMode: true)
     }
 
+    func lockManualService(_ name: String) throws -> (directory: Descriptor, lock: Descriptor) {
+        let directory = try activityDirectory(create: true)
+        let path = name + ".lock"
+        let flags = O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let lock = try Descriptor(openat(directory.fd, path, flags, 0o600), path: path)
+        try check(lock, name: path, file: true, privateMode: 0o600)
+        guard flock(lock.fd, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { throw CLIError("Für \(name) läuft bereits eine Pool-Operation.") }
+            throw FileError(path)
+        }
+        return (directory, lock)
+    }
+
+    func markExportPending(_ record: PoolRecord, in directory: Descriptor) throws {
+        try write(record.guid, to: "export-\(record.guid).pending", in: directory, exclusively: false, durable: true)
+    }
+
+    func clearExportPending(_ record: PoolRecord, in directory: Descriptor) throws {
+        let path = "export-\(record.guid).pending"
+        guard unlinkat(directory.fd, path, 0) == 0, fsync(directory.fd) == 0 else { throw FileError(path) }
+    }
+
     func lockStartup() throws -> Descriptor {
         let directory = try activityDirectory(create: true)
         let name = ".startup.lock"
@@ -1608,6 +1630,9 @@ private struct Commands {
         }
 
         let termination = ServiceTermination()
+        // The menu worker already holds this lock and owns its export marker.
+        let session = gui ? nil : try store.lockManualService(name)
+        defer { withExtendedLifetime(session) {} }
         let poolFD = try store.lockReplacement(name, shared: true)
         defer { withExtendedLifetime(poolFD) {} }
         let record = try store.read(name, in: poolFD)
@@ -1633,8 +1658,10 @@ private struct Commands {
             throw CLIError("Zum Verbinden müssen die angegebenen Mitglieder mit erwarteter Größe und ONLINE ohne Gerätefehler vorliegen.")
         }
         try checkManualStartup(record, in: poolFD)
+        if !readOnly, let session { try store.markExportPending(record, in: session.directory) }
         _ = try broker(readOnly ? "serve-ro-checked" : "serve-checked", pool: name, members: members, extra: [record.guid],
                        capture: false, termination: termination)
+        if !readOnly, let session { try store.clearExportPending(record, in: session.directory) }
     }
 
     private func checkManualStartup(_ record: PoolRecord, in poolFD: Descriptor) throws {
@@ -1796,6 +1823,7 @@ ZFSFSKit-Kommandozeile für ZFS-Pools auf GPT-Partitionen
   zfs-fskit mount POOL       Registrierten FSKit-Pool verbinden
   zfs-fskit unmount POOL     Verbundenes FSKit-Volume auswerfen
   zfs-fskit mount-instructions POOL
+  zfs-fskit archive check-source QUELLORDNER
   zfs-fskit archive create QUELLORDNER NEUES_ARCHIV
   zfs-fskit archive restore VERTRAUENSWÜRDIGES_ARCHIV NEUER_ORDNER
   zfs-fskit compare QUELLORDNER ZIELORDNER   Baum und macOS-Metadaten vergleichen
@@ -1906,6 +1934,10 @@ private func runCLI() throws -> Int32 {
         args.removeFirst(2)
     }
     if executable == "zfs-fskit", args.first == "archive" {
+        if args.dropFirst().first == "check-source" {
+            guard args.count == 3 else { throw CLIError("Usage: zfs-fskit archive check-source SOURCE_DIR", status: 2) }
+            return try MacMetadataCompare.assessCopy(args[2], gui: gui) { mountFromStatFS($0).isOpenZFS }
+        }
         let fullFlush = try MacArchive.run(Array(args.dropFirst())) { mountFromStatFS($0).isOpenZFS }
         if gui { print(fullFlush ? "OpenZFS-Archive-DeviceFlush" : "OpenZFS-Archive-FileSync") }
         return 0

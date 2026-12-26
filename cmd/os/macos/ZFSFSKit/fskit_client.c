@@ -229,6 +229,8 @@ begin(const char *pool, uint64_t *guid, zfs_fskit_remote_t **out, bool *read_onl
 		err = EPROTO;
 	if (!err && (!p.value[0] || (out && *guid != p.value[0])))
 		err = ESTALE;
+	if (!err && out)
+		err = fsr_set_volume_timeouts(r->fd);
 	if (!err) {
 		*guid = p.value[0];
 		r->read_only = p.value[1] != 0;

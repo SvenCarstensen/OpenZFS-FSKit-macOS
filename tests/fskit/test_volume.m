@@ -262,11 +262,48 @@ test_finder_names(ZFSVolume *volume, FSItem *root, NSData *payload)
 - (NSInteger)effectiveUserID { return ((NSInteger)geteuid() + 1); }
 @end
 
+@interface CopyServiceTestContext : TestContext
+@end
+@implementation CopyServiceTestContext
+- (NSInteger)effectiveUserID { return (0); }
+- (NSInteger)effectiveGroupID { return (0); }
+@end
+
 static void
 test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
 {
 	FSContext *context = (FSContext *)[TestContext new];
 	FSContext *foreign = (FSContext *)[ForeignTestContext new];
+	FSContext *copyService = (FSContext *)[CopyServiceTestContext new];
+	FSFileName *copyName = [FSFileName nameWithCString:"delegated-copy"];
+	FSItemSetAttributesRequest *copy = [FSItemSetAttributesRequest new];
+	copy.mode = 0640;
+	copy.uid = geteuid();
+	copy.gid = getegid();
+	[volume createItemNamed:copyName type:FSItemTypeFile inDirectory:root
+	    attributes:copy context:foreign
+	    replyHandler:^(FSCreateItemResult *result, NSError *error) {
+		CHECK(!result && error.code == EPERM);
+	}];
+	copy.uid = 0;
+	[volume createItemNamed:copyName type:FSItemTypeFile inDirectory:root
+	    attributes:copy context:copyService
+	    replyHandler:^(FSCreateItemResult *result, NSError *error) {
+		CHECK(!result && error.code == EPERM);
+	}];
+	copy.uid = geteuid();
+	[volume createItemNamed:copyName type:FSItemTypeFile inDirectory:root
+	    attributes:copy context:copyService
+	    replyHandler:^(FSCreateItemResult *result, NSError *error) {
+		CHECK(result && !error && copy.consumedAttributes ==
+		    (FSItemAttributeMode | FSItemAttributeUID | FSItemAttributeGID));
+	}];
+	[volume lookupItemNamed:copyName inDirectory:root
+	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
+		CHECK(item && !error);
+		[volume removeItem:item named:used fromDirectory:root
+		    replyHandler:^(NSError *removeError) { CHECK(!removeError); }];
+	}];
 	FSItemSetAttributesRequest *attrs = [FSItemSetAttributesRequest new];
 	attrs.mode = S_ISVTX | 0750;
 	attrs.uid = geteuid();

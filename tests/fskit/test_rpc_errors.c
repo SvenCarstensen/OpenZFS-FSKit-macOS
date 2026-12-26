@@ -486,6 +486,36 @@ test_xattr_replies(void)
 #include "test_compact.inc"
 
 static void
+test_stalled_volume(void)
+{
+	struct fixture f = fixture_open();
+	CHECK(fsr_set_volume_timeouts(f.remote->fd) == 0);
+	int options[] = { SO_SNDTIMEO, SO_RCVTIMEO };
+	for (size_t i = 0; i < sizeof (options) / sizeof (options[0]); i++) {
+		struct timeval timeout;
+		socklen_t size = sizeof (timeout);
+		CHECK(getsockopt(f.remote->fd, SOL_SOCKET, options[i], &timeout,
+		    &size) == 0 && timeout.tv_sec == 300);
+	}
+
+	/* Shorten the actual socket timer for the permanently stalled case. */
+	struct timeval short_wait = { .tv_usec = 100000 };
+	CHECK(setsockopt(f.remote->fd, SOL_SOCKET, SO_RCVTIMEO, &short_wait,
+	    sizeof (short_wait)) == 0);
+	size_t actual = 1;
+	uint8_t byte = 0;
+	CHECK(zfs_fskit_remote_write(f.remote, 1, 0, 1, &byte, &actual) != 0);
+	CHECK(actual == 0 && zfs_fskit_remote_failed(f.remote));
+	fsr_request_t request;
+	CHECK(fsr_recv(f.peer, &request, sizeof (request)) == 0 &&
+	    request.op == FSR_WRITE && request.length == 1);
+	CHECK(fsr_recv(f.peer, &byte, 1) == 0);
+	CHECK(recv(f.peer, &byte, 1, 0) == 0);
+	close(f.peer);
+	zfs_fskit_remote_close(f.remote);
+}
+
+static void
 timed_out(int signum)
 {
 	(void) signum;
@@ -499,6 +529,7 @@ main(void)
 {
 	CHECK(signal(SIGALRM, timed_out) != SIG_ERR);
 	alarm(15);
+	test_stalled_volume();
 	test_pipelined_reads(false);
 	test_pipelined_reads(true);
 	test_write_stream(0, 2 * FSR_MAX_WRITE + 16, false);

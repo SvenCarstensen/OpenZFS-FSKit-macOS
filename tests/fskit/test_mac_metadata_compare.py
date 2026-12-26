@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: CDDL-1.0
 """Exercise the local metadata comparison with independent, disposable APFS trees."""
 
+import json
 import ctypes
 import os
 from pathlib import Path
@@ -82,6 +83,40 @@ def exercise(cli, work):
     tree(source, native)
     tree(destination, native)
     expected = compare(cli, source, destination, 0)
+    report = subprocess.run([cli, "--gui", "archive", "check-source", source],
+                            capture_output=True, check=True, timeout=30)
+    summary = json.loads(report.stdout)
+    assert summary["ownershipEnabled"] and summary["aclReadable"], summary
+    assert summary["nativeACLs"] == 2 and summary["largeResourceForks"] == 1, summary
+    assert summary["unchecked"] == 0, summary
+    direct = subprocess.run([cli, "archive", "check-source", source], capture_output=True, text=True)
+    assert direct.returncode == 1 and '"file"\tnative ACL' in direct.stdout, direct
+    clean = work / "plain"
+    clean.mkdir()
+    (clean / "only-data").write_bytes(b"copy")
+    subprocess.run([cli, "archive", "check-source", clean], check=True, timeout=30)
+    for length in (262143, 262144):
+        native.set_xattr(clean / "only-data", RESOURCE_FORK, b"r" * length)
+        result = subprocess.run([cli, "archive", "check-source", clean], capture_output=True, text=True)
+        assert result.returncode == int(length == 262144), (length, result)
+    (clean / "external-link").symlink_to(source)
+    limited = subprocess.run([cli, "--gui", "archive", "check-source", clean],
+                             capture_output=True, check=True, timeout=30)
+    summary = json.loads(limited.stdout)
+    assert summary["entries"] == 3 and summary["nativeACLs"] == 0, summary
+    entry = clean / "only-data"
+    entry.chmod(0o4755)
+    os.chflags(entry, stat.UF_OPAQUE)
+    native.set_xattr(entry, b"com.apple.metadata:kMDItemFinderComment", b"x" * 65537)
+    result = subprocess.run([cli, "--gui", "archive", "check-source", clean],
+                            capture_output=True, check=True, timeout=30)
+    summary = json.loads(result.stdout)
+    assert (summary["specialModes"], summary["limitedFlags"], summary["largeExtendedAttributes"]) == (1, 1, 1), summary
+    clean.chmod(0o000)
+    try:
+        assert subprocess.run([cli, "archive", "check-source", clean], capture_output=True).returncode != 0
+    finally:
+        clean.chmod(0o700)
     assert "0 issue(s)" in expected, expected
 
     # Compare corresponding aliases even when the link count on each path is unchanged.

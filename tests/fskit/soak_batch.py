@@ -35,7 +35,7 @@ def run_command(args, env, timeout=30):
 
 
 @contextmanager
-def serve(args, env, socket, log):
+def serve(args, env, socket, log, *, files_tool=None):
     socket = Path(socket)
     log = Path(log)
     if env.get("ZFS_FSKIT_SOCKET") != str(socket):
@@ -51,7 +51,8 @@ def serve(args, env, socket, log):
         server = subprocess.Popen(args, env=env, stdout=output, stderr=output)
         try:
             deadline = time.monotonic() + 30
-            ready = f"Serving zfs://localhost/{args[2]}".encode("ascii")
+            ready = {f"Serving {scheme}://localhost/{args[2]}".encode("ascii")
+                     for scheme in ("zfs", "zfslab")}
             while True:
                 if server.poll() is not None:
                     raise BatchError(f"{args[1]} exited before opening its socket")
@@ -62,15 +63,16 @@ def serve(args, env, socket, log):
                 if endpoint is not None:
                     if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != os.geteuid():
                         raise BatchError(f"unexpected file at the service socket: {socket}")
-                    if ready in log.read_bytes().split(b"\n"):
+                    if ready.intersection(log.read_bytes().splitlines()):
                         break
                 if time.monotonic() >= deadline:
                     raise BatchError(f"{args[1]} timed out opening its socket")
                 time.sleep(0.05)
             # The native client validates peer credentials, protocol version,
             # pool name, and matching GUID across its probe/open handshake.
-            files_tool = Path(args[0]).with_name("zfs-fskit-files")
-            run_command([str(files_tool.resolve()), "ls", args[2]], env)
+            if files_tool is None:
+                files_tool = Path(args[0]).with_name("zfs-fskit-files")
+            run_command([files_tool.resolve(), "ls", args[2]], env)
             yield
         finally:
             if server.poll() is None:

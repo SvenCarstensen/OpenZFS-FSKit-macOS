@@ -476,45 +476,65 @@ struct VolumeUsage: Equatable, Sendable {
 }
 
 struct Mounted: Equatable, Sendable {
-    let pool: String
-    let path: String
-    let id: [Int32]
-    let readOnly: Bool
-    let usage: VolumeUsage?
+    struct Identity: Codable, Equatable, Sendable {
+        let pool: String
+        let path: String
+        let id: [Int32]
+        let readOnly: Bool
+        let filesystem: String
+        let source: String
+        let owner: uid_t
+    }
 
-    init(pool: String, path: String, id: [Int32], readOnly: Bool, usage: VolumeUsage? = nil) {
-        self.pool = pool
-        self.path = path
-        self.id = id
-        self.readOnly = readOnly
+    let identity: Identity
+    let usage: VolumeUsage?
+    var pool: String { identity.pool }
+    var path: String { identity.path }
+    var id: [Int32] { identity.id }
+    var readOnly: Bool { identity.readOnly }
+    private var scheme: String { identity.source.components(separatedBy: "://")[0] }
+
+    init(pool: String, path: String, id: [Int32], readOnly: Bool, usage: VolumeUsage? = nil,
+         filesystem: String = "zfs", source: String? = nil, owner: uid_t = 0) {
+        self.identity = Identity(pool: pool, path: path, id: id, readOnly: readOnly,
+                                 filesystem: filesystem, source: source ?? "\(filesystem)://localhost/\(pool)", owner: owner)
         self.usage = usage
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.pool == rhs.pool && lhs.path == rhs.path && lhs.id == rhs.id && lhs.readOnly == rhs.readOnly
+        lhs.identity == rhs.identity
     }
 
-    static func all() throws -> [Mounted] {
+    private static func mountTable<T>(_ read: (UnsafeBufferPointer<statfs>) -> T) throws -> T {
         var entries: UnsafeMutablePointer<statfs>?
         let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
         guard count > 0, let entries else { throw PoolFailure("getmntinfo") }
         defer { free(entries) }
-        return UnsafeBufferPointer(start: entries, count: Int(count)).compactMap(observed)
+        return read(UnsafeBufferPointer(start: entries, count: Int(count)))
     }
 
-    private static func observed(_ v: statfs) -> Mounted? {
-        func field<T>(_ value: T) -> String {
-            withUnsafeBytes(of: value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        }
+    static func all(scheme: String = "zfs") throws -> [Mounted] {
+        try mountTable { $0.compactMap { observed($0, scheme: scheme) } }
+    }
+
+    private static func field<T>(_ value: T) -> String {
+        withUnsafeBytes(of: value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    private static func observed(_ v: statfs, scheme: String = "zfs") -> Mounted? {
         let source = field(v.f_mntfromname)
-        let prefix = "zfs://localhost/"
+        let filesystem = field(v.f_fstypename)
+        let prefix = "\(scheme)://localhost/"
         guard v.f_flags_ext & UInt32(MNT_EXT_FSKIT) != 0, v.f_flags & UInt32(MNT_ROOTFS) == 0,
-              field(v.f_fstypename) == "zfs", source.hasPrefix(prefix) else { return nil }
+              filesystem == "zfs", source.hasPrefix(prefix) else { return nil }
         let pool = String(source.dropFirst(prefix.count))
         let path = field(v.f_mntonname)
-        guard nameOK(pool), path.hasPrefix("/Volumes/"), path.split(separator: "/").count == 2 else { return nil }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard nameOK(pool), components.count == 3, components[0].isEmpty, components[1] == "Volumes",
+              !components[2].isEmpty, components[2] != ".", components[2] != ".." else { return nil }
         return Mounted(pool: pool, path: path, id: [v.f_fsid.val.0, v.f_fsid.val.1],
-                       readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0, usage: VolumeUsage.from(v))
+                       readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0, usage: VolumeUsage.from(v),
+                       filesystem: filesystem, source: source, owner: v.f_owner)
     }
 
     static func validLabel(_ label: String) -> Bool {
@@ -597,10 +617,27 @@ struct Mounted: Equatable, Sendable {
     }
 
     func eject() throws {
-        guard try Self.all().contains(self) else { throw PoolFailure("Mount changed") }
+        guard try Self.all(scheme: scheme).contains(self) else { throw PoolFailure("Mount changed") }
         if Darwin.unmount(path, 0) == 0 { return }
         guard errno == EPERM || errno == EACCES else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        guard try Self.all().contains(self) else { throw PoolFailure("Mount changed") }
+        guard try Self.all(scheme: scheme).contains(self) else { throw PoolFailure("Mount changed") }
+        _ = try capture(URL(fileURLWithPath: "/usr/sbin/diskutil"), ["unmount", path])
+    }
+
+    func ejectInterrupted() throws {
+        func checkPoint() throws {
+            let matches = try Self.mountTable { entries in
+                entries.filter { Self.field($0.f_mntonname) == path ||
+                    [$0.f_fsid.val.0, $0.f_fsid.val.1] == id || Self.field($0.f_mntfromname) == identity.source }
+            }
+            guard matches.count == 1, Self.observed(matches[0], scheme: scheme) == self else {
+                throw PoolFailure("Mount changed")
+            }
+        }
+        try checkPoint()
+        if Darwin.unmount(path, MNT_NOFOLLOW | MNT_NOBLOCK) == 0 { return }
+        guard errno == EPERM || errno == EACCES else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try checkPoint()
         _ = try capture(URL(fileURLWithPath: "/usr/sbin/diskutil"), ["unmount", path])
     }
 }
@@ -608,7 +645,7 @@ struct Mounted: Equatable, Sendable {
 extension Activity {
     var active: Bool {
         (state == "running" || (operation == "export" && state == "waiting")) &&
-            pid > 1 && kill(pid, 0) == 0
+            processIsCurrent
     }
 
     var exportUnconfirmed: Bool {
@@ -647,10 +684,11 @@ struct Row: Sendable {
     let devices: [String: String]
     let suspect: Set<String>
     let pendingRename: PoolRenameJournal?
+    let interruptedMount: Bool
 
     init(pool: String, record: PoolRecord?, mount: Mounted?, missing: [String], mismatch: Bool,
          activity: Activity?, unregistered: Bool, devices: [String: String] = [:], suspect: Set<String> = [],
-         pendingRename: PoolRenameJournal? = nil) {
+         pendingRename: PoolRenameJournal? = nil, interruptedMount: Bool = false) {
         self.pool = pool
         self.record = record
         self.mount = mount
@@ -661,7 +699,10 @@ struct Row: Sendable {
         self.devices = devices
         self.suspect = suspect
         self.pendingRename = pendingRename
+        self.interruptedMount = interruptedMount
     }
+
+    var availableMount: Mounted? { interruptedMount ? nil : mount }
 
     var renameRecoveryReady: Bool {
         guard let original = pendingRename?.original else { return false }
@@ -671,7 +712,7 @@ struct Row: Sendable {
     }
 
     var compression: CompressionStats? {
-        guard let record, record.pool == pool, mount?.pool == pool, mount?.readOnly == false,
+        guard let record, record.pool == pool, availableMount?.pool == pool, availableMount?.readOnly == false,
               !unregistered, !mismatch, missing.isEmpty, suspect.isEmpty else { return nil }
         return activity?.liveCompression(guid: record.guid)
     }
@@ -679,7 +720,7 @@ struct Row: Sendable {
     private var memberCount: Int { record?.members.count ?? 4 }
 
     var warning: Bool {
-        if pendingRename != nil { return true }
+        if pendingRename != nil || interruptedMount { return true }
         if mismatch || (record == nil && !unregistered) { return true }
         if !missing.isEmpty && (missing.count < memberCount || mount != nil) { return true }
         guard let activity else { return false }
@@ -687,7 +728,7 @@ struct Row: Sendable {
         if activity.state == "ALERT" || activity.state == "failed" { return true }
         return mount != nil && (activity.state == "UNKNOWN" ||
                 (activity.operation == "mount" && activity.state == "ONLINE" &&
-                 (activity.pid <= 1 || kill(activity.pid, 0) != 0 ||
+                 (!activity.processIsCurrent ||
                     Date().timeIntervalSince(activity.timestamp) > 45)))
     }
 
@@ -697,6 +738,9 @@ struct Row: Sendable {
             return word("Umbenennung offen", "Rename pending", "Renommage en attente", "Cambio de nombre pendiente")
         }
         if record == nil && !unregistered { return word("Konfiguration prüfen", "Check configuration", "Vérifier la configuration", "Revisar configuración") }
+        if interruptedMount {
+            return word("Verbindung unterbrochen", "Connection interrupted", "Connexion interrompue", "Conexión interrumpida")
+        }
         if activity?.active == true {
             switch activity?.operation {
             case "replace": return word("Laufwerk wird wiederaufgebaut", "Rebuilding drive", "Reconstruction du disque", "Reconstruyendo unidad")

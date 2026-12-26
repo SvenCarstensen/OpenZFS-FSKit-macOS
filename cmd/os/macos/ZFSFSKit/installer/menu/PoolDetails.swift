@@ -18,7 +18,7 @@ struct PoolDetails: View {
     }
     @State private var reading: Reading?
     private var live: LivePoolStatus? {
-        guard let reading, reading.guid == record.guid, reading.volume == row.mount,
+        guard let reading, reading.guid == record.guid, reading.volume == row.availableMount,
               !outdated, (0...45).contains(Date().timeIntervalSince(reading.when)) else { return nil }
         return reading.report
     }
@@ -54,7 +54,7 @@ struct PoolDetails: View {
     private var busy: Bool { row.activity?.active == true }
     private var inconsistent: Bool { row.mismatch || !row.suspect.isEmpty }
     private var canOpenFinder: Bool {
-        row.mount != nil && !inconsistent && !row.warning && !busy && !outdated && pending == nil
+        row.availableMount != nil && !inconsistent && !row.warning && !busy && !outdated && pending == nil
     }
     private var online: Bool {
         guard let activity = row.activity, activity.operation == "mount", activity.state == "ONLINE" else { return false }
@@ -76,6 +76,7 @@ struct PoolDetails: View {
             return Status(title: word("Austausch offen", "Replacement pending", "Remplacement en attente", "Sustitución pendiente"),
                           icon: "arrow.triangle.2.circlepath", color: .orange)
         }
+        if row.interruptedMount { return Status(title: row.status, icon: "exclamationmark.triangle.fill", color: .orange) }
         if row.warning || live?.healthy == false { return Status(title: word("Prüfung erforderlich", "Check required", "Vérification nécessaire", "Se necesita revisión"), icon: "exclamationmark.triangle.fill", color: .orange) }
         if row.mount?.readOnly == true { return Status(title: row.status, icon: "lock.fill", color: .orange) }
         if online {
@@ -95,7 +96,7 @@ struct PoolDetails: View {
                     header
                     storage
                     PoolCompression(stats: outdated ? nil : row.compression)
-                    if row.mount != nil { scanStatus }
+                    if row.availableMount != nil { scanStatus }
                     drives
                     technicalDetails
                 }
@@ -108,7 +109,7 @@ struct PoolDetails: View {
         .frame(width: 570, height: 610)
         .background(Color(nsColor: .windowBackgroundColor))
         .task(id: refreshed) {
-            guard let volume = row.mount, !row.mismatch else { reading = nil; return }
+            guard let volume = row.availableMount, !row.mismatch else { reading = nil; return }
             let selected = record
             let result = await Task.detached(priority: .utility) {
                 let tools = Tools.installed
@@ -214,7 +215,7 @@ struct PoolDetails: View {
     }
 
     private var storage: some View {
-        let usage = row.mount?.usage
+        let usage = row.availableMount?.usage
         let used = usage.map { Double($0.used) }
         let available = usage.map { Double($0.available) }
         let total: Double? = if let used, let available, used >= 0, available >= 0 {

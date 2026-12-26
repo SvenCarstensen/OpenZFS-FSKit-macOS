@@ -658,7 +658,7 @@ private func testRows(_ record: PoolRecord) throws {
     let degraded = row(missing: [members[0]], record: record)
     try require(degraded.warning && degraded.status == word("1 von 4 fehlen", "1 of 4 missing", "1 sur 4 absents", "Faltan 1 de 4"),
                 "one missing member is a degraded pool")
-    let activeRebuild = Activity(guid: guid, operation: "replace", pid: getpid(), timestamp: time, state: "running")
+    let activeRebuild = Activity(guid: guid, operation: "replace", pid: getpid(), timestamp: Date(), state: "running")
     let rebuilding = row(missing: [members[0]], record: record, activity: activeRebuild)
     try require(rebuilding.status == word("Laufwerk wird wiederaufgebaut", "Rebuilding drive",
                                           "Reconstruction du disque", "Reconstruyendo unidad"),
@@ -701,6 +701,56 @@ private func testRows(_ record: PoolRecord) throws {
     let matching = "FSKIT_HEALTH \(pool) \(guid) UNKNOWN\nFSKIT_HEALTH \(pool) \(guid) ONLINE\n"
     try require(Activity.parseHealth(matching + foreign, record: record) == "ONLINE",
                 "read the latest health correctly attributed to the pool")
+}
+
+private func testInterruptedMount(_ record: PoolRecord) throws {
+    let boot = try MountReceipt.bootID()
+    guard let worker = ProcessIdentity.current else { throw TestFailure(message: "current process identity") }
+    let previous = ProcessIdentity(pid: worker.pid, uid: worker.uid, seconds: worker.seconds - 1,
+                                   microseconds: worker.microseconds)
+    let now = Date()
+    for (started, current) in [(worker, true), (previous, false)] {
+        let activity = Activity(guid: guid, operation: "mount", pid: worker.pid, timestamp: now,
+                                state: "running", process: started)
+        let decoded = try JSONDecoder().decode(Activity.self, from: JSONEncoder().encode(activity))
+        try require(decoded.active == current, "a running note needs the same PID and process start time")
+    }
+    let legacy = Activity(guid: guid, operation: "mount", pid: worker.pid, timestamp: previous.started, state: "running")
+    try require(!legacy.active, "a legacy note predating its claimed owner cannot retain the busy state")
+
+    let volume = Mounted(pool: record.pool, path: "/Volumes/menu-test", id: [42, 64], readOnly: false)
+    let receipt = MountReceipt(record: record, boot: boot, worker: previous, mount: volume.identity)
+    try require(receipt.interrupted(record, mounts: [volume], boot: boot), "detect a mount left by a reused PID")
+    try require(receipt.interrupted(record, mounts: [volume], boot: boot, observe: { _ in .gone }),
+                "detect a mount left by an exited worker")
+    try require(!receipt.interrupted(record, mounts: [volume], boot: boot, observe: { _ in .running(previous) }) &&
+                !receipt.interrupted(record, mounts: [volume], boot: boot, observe: { _ in .unavailable }),
+                "a live or unverifiable worker prevents recovery")
+    let other = Mounted(pool: "other", path: "/Volumes/other", id: [30, 50], readOnly: false)
+    let changed = [
+        Mounted(pool: volume.pool, path: volume.path + "-1", id: volume.id, readOnly: false),
+        Mounted(pool: volume.pool, path: volume.path, id: [42, 65], readOnly: false),
+        Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: true),
+        Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: false, filesystem: "zfslab"),
+        Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: false, source: volume.pool),
+        Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: false, owner: worker.uid),
+    ]
+    try require(changed.allSatisfy { !receipt.interrupted(record, mounts: [$0], boot: boot) },
+                "a different path, filesystem ID, mode, scheme, source or owner prevents recovery")
+    let differentPool = PoolRecord(pool: record.pool, members: record.members, sizes: record.sizes, guid: "91")
+    try require(!receipt.interrupted(differentPool, mounts: [volume], boot: boot) &&
+                !receipt.interrupted(record, mounts: [volume], boot: UUID()) &&
+                !receipt.interrupted(record, mounts: [volume, other], boot: boot),
+                "a different registration, boot or additional mount prevents recovery")
+
+    let devices = Dictionary(uniqueKeysWithValues: record.members.enumerated().map { ($0.element, "disk\($0.offset)s1") })
+    let row = Row(pool: record.pool, record: record, mount: volume, missing: [], mismatch: false,
+                  activity: nil, unregistered: false, devices: devices, interruptedMount: true)
+    try require(row.warning && row.availableMount == nil &&
+                row.status == word("Verbindung unterbrochen", "Connection interrupted", "Connexion interrompue", "Conexión interrumpida") &&
+                BootPlan.eligible(row, record: record, pending: nil, reconnecting: true) &&
+                BootPlan.mountCheck(row, record: record, pending: nil) == .blocked,
+                "show the interrupted mount and allow only an explicit reconnect")
 }
 
 private func testCompression(_ record: PoolRecord) throws {
@@ -1047,7 +1097,7 @@ private func testBootEligibility(_ record: PoolRecord) throws {
     let mounted = Mounted(pool: pool, path: "/Volumes/menu-test", id: [42, 64], readOnly: false)
     let pending = Pending(original: record, target: replacement, slot: 3)
     func activity(_ state: String, pid: pid_t) -> Activity {
-        Activity(guid: guid, operation: "mount", pid: pid, timestamp: Date(timeIntervalSince1970: 0), state: state)
+        Activity(guid: guid, operation: "mount", pid: pid, timestamp: Date(), state: state)
     }
     func row(registered: PoolRecord? = nil, mount: Mounted? = nil, missing: [String] = [],
              suspect: Set<String> = [], mismatch: Bool = false, activity: Activity? = nil,
@@ -1608,8 +1658,29 @@ private func testBootImportReservation(_ mode: String) throws {
         try require(try Catalog.exportPending(plan.record), "an unconfirmed export survives worker exit")
         let sameName = PoolRecord(pool: pool, members: members, sizes: plan.record.sizes, guid: "91")
         try require(try !Catalog.exportPending(sameName), "an export marker belongs to its pool GUID")
-        try Catalog.clearExportPending(plan.record)
-        try require(try !Catalog.exportPending(plan.record), "clearing the export marker reopens startup")
+        let session = Session(tools: .installed, record: plan.record)
+        let attached = Mounted(pool: pool, path: "/Volumes/menu-test", id: [42, 64], readOnly: false)
+        let mountedPool = Mounted(pool: pool, path: attached.path + "-1", id: [43, 64], readOnly: false)
+        let sameID = Mounted(pool: "other-pool", path: "/Volumes/other-pool", id: attached.id, readOnly: false)
+        let unrelated = Mounted(pool: "other-pool", path: sameID.path, id: [44, 64], readOnly: false)
+        let receipt = Catalog.activityDir.appendingPathComponent(pool + ".mount.json")
+        try Catalog.rememberMount(plan.record, volume: attached)
+        let unverified: [() throws -> [Mounted]] = [
+            { [mountedPool] }, { [sameID] }, { throw PoolFailure("getmntinfo") },
+        ]
+        for listMounts in unverified {
+            do {
+                try session.completeExport(attached: attached, listMounts: listMounts)
+                throw TestFailure(message: "an unverified unmount must prevent export confirmation")
+            } catch is Session.UnconfirmedExport {}
+            try require(try Catalog.exportPending(plan.record) && FileManager.default.fileExists(atPath: receipt.path),
+                        "both recovery records must survive an unverified unmount")
+        }
+        try session.completeExport(attached: attached) { [unrelated] }
+        let done = try Catalog.read(Catalog.statusFile(pool), as: Activity.self)
+        try require(try !Catalog.exportPending(plan.record) && !FileManager.default.fileExists(atPath: receipt.path) &&
+                    done.operation == "export" && done.state == "done",
+                    "a confirmed export of the unmounted pool clears both recovery records")
     case "preflight":
         let finished = DispatchSemaphore(value: 0)
         let module = BootPlan.ModuleProbe(check: {
@@ -1899,6 +1970,7 @@ struct MenuTests {
         try testStartupInventory(record)
         try testVolumeUsage()
         try testRows(record)
+        try testInterruptedMount(record)
         try testCompression(record)
         try testRenameOffer(record)
         try testVolumeLabels()

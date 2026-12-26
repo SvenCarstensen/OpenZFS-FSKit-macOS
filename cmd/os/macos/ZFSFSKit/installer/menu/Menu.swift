@@ -147,7 +147,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 let (snapshot, sidebar) = try await Task.detached(priority: .utility) {
                     let snapshot = try Catalog.scan()
-                    let sidebar = snapshot.rows.compactMap(\.mount).first.map { ($0, try? $0.displayName()) }
+                    let sidebar = snapshot.rows.compactMap(\.availableMount).first.map { ($0, try? $0.displayName()) }
                     return (snapshot, sidebar)
                 }.value
                 catalog = snapshot
@@ -239,7 +239,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let view = PoolDetails(row: row, record: record, pending: catalog?.pending[pool],
                                refreshed: lastScan, openFinder: { [weak self] in
-            guard let self, let volume = row.mount, !self.performingJob else { return }
+            guard let self, let volume = row.availableMount, !self.performingJob else { return }
             self.performingJob = true
             Task {
                 defer { self.performingJob = false }
@@ -336,6 +336,16 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(archives, ArchiveAction.restore.title + "…", "arrow.uturn.backward") { [weak self] in
             try await self?.runArchive(.restore)
         }
+        add(archives, CopyAssessmentView.title + "…", "doc.text.magnifyingglass") { [weak self] in
+            guard let source = CopyAssessmentView.selectFolder() else { return }
+            let data = try await Task.detached(priority: .userInitiated) {
+                let tools = Tools.installed
+                try tools.verify()
+                return try tools.runGUICLI(["--gui", "archive", "check-source", source.path])
+            }.value
+            let report = try JSONDecoder().decode(CopyAssessmentView.self, from: data)
+            self?.show(CopyAssessmentView.title, source.path + "\n\n" + report.description)
+        }
         archives.addItem(.separator())
         add(archives, ArchiveAction.metadataTitle + "…", "info.circle") { [weak self] in
             self?.show(ArchiveAction.metadataTitle, ArchiveAction.metadataDetail)
@@ -343,7 +353,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func runArchive(_ action: ArchiveAction) async throws {
-        let mounts = catalog?.rows.compactMap(\.mount).filter { action == .restore || !$0.readOnly } ?? []
+        let mounts = catalog?.rows.compactMap(\.availableMount).filter { action == .restore || !$0.readOnly } ?? []
         let pool = mounts.count == 1 ? URL(fileURLWithPath: mounts[0].path, isDirectory: true) : nil
         guard let paths = action.selectPaths(pool: pool) else { return }
         archiveInProgress = action
@@ -813,7 +823,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func populate(_ sub: NSMenu, _ row: Row, _ pending: Pending?) {
         let name = row.pool
-        if let volume = row.mount {
+        if let volume = row.availableMount {
             add(sub,word("Im Finder öffnen","Open in Finder","Afficher dans le Finder","Abrir en Finder"),"folder") { [weak self] in
                 try await self?.reveal(volume)
             }
@@ -849,8 +859,9 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let all = idle && row.missing.isEmpty && pending == nil
         let plan = BootPlan(record)
         let configured = plan.installed
-        if row.mount == nil {
-            add(sub,word("Verbinden…","Mount…","Monter…","Montar…"),"externaldrive.badge.plus",enabled:all && !bootSetup) { [weak self] in
+        if row.availableMount == nil {
+            let ready = BootPlan.eligible(row, record: record, pending: pending, reconnecting: true) && !bootSetup
+            add(sub,word("Verbinden…","Mount…","Monter…","Montar…"),"externaldrive.badge.plus",enabled:ready) { [weak self] in
                 try await self?.mount(record, usingStartup: configured)
             }
         }
@@ -872,15 +883,15 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in try await self?.renamePool(record) }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
-            "checkmark.shield", enabled: all || (row.mount != nil && !row.mismatch)) { [weak self] in
-                if row.mount != nil {
+            "checkmark.shield", enabled: all || (row.availableMount != nil && !row.mismatch)) { [weak self] in
+                if row.availableMount != nil {
                     self?.updateDetails(name)
                     self?.detailsWindow?.makeKeyAndOrderFront(nil)
                 } else { try await self?.maintenance(["status",name], expecting: record) }
             }
         add(sub,word("Daten prüfen (Scrub)…","Scrub pool…","Vérifier les données (scrub)…","Verificar datos (scrub)…"),
-            "stethoscope", enabled: all || (row.mount?.readOnly == false && !row.mismatch && pending == nil)) { [weak self] in
-                if let volume = row.mount {
+            "stethoscope", enabled: all || (row.availableMount?.readOnly == false && !row.mismatch && pending == nil)) { [weak self] in
+                if let volume = row.availableMount {
                     try await Task.detached(priority: .userInitiated) {
                         try Tools.installed.startLiveScrub(record, volume: volume)
                     }.value
@@ -906,7 +917,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                      "Reconstruir en una unidad de repuesto…"),"arrow.triangle.2.circlepath",enabled:idle && !configured && row.missing.count == 1) { [weak self] in
                 try await self?.replace(row, record, pending)
         }
-        if row.mount != nil {
+        if row.availableMount != nil {
             add(sub,word("Für Wartung zuerst auswerfen","Eject before maintenance","Éjecter avant la maintenance","Expulsar antes del mantenimiento"))
         }
         sub.addItem(.separator())

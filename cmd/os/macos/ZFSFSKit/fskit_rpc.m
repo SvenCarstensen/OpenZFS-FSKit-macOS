@@ -34,8 +34,8 @@ fsr_name_matches(const char *requested, const char *stored)
 }
 
 /* Neither the host nor the path in a mount URL can select the endpoint. */
-int
-fsr_address(struct sockaddr_un *un)
+static int
+resolve_address(struct sockaddr_un *un, bool *managed)
 {
 	@autoreleasepool {
 		if (geteuid() == 0 || getuid() != geteuid())
@@ -44,9 +44,11 @@ fsr_address(struct sockaddr_un *un)
 #ifndef FSKIT_EXTENSION
 		/* Non-sandboxed integration tests with an isolated endpoint. */
 		const char *test = getenv("ZFS_FSKIT_SOCKET");
-		if (test)
+		if (test) {
+			if (managed)
+				*managed = false;
 			path = [NSString stringWithUTF8String:test];
-		else
+		} else
 #endif
 		{
 			NSURL *group = [[NSFileManager defaultManager]
@@ -55,8 +57,11 @@ fsr_address(struct sockaddr_un *un)
 			if (!group)
 				return (EACCES);
 			NSString *dir = [group.path stringByAppendingPathComponent:@"zfs"];
+			if (managed)
+				*managed = true;
 #ifndef FSKIT_EXTENSION
-			if (mkdir(dir.fileSystemRepresentation, 0700) && errno != EEXIST)
+			if (!managed && mkdir(dir.fileSystemRepresentation, 0700) &&
+			    errno != EEXIST)
 				return (errno);
 #endif
 			path = [dir stringByAppendingPathComponent:@"s"];
@@ -69,15 +74,29 @@ fsr_address(struct sockaddr_un *un)
 		if (strlcpy(un->sun_path, path.fileSystemRepresentation,
 		    sizeof (un->sun_path)) >= sizeof (un->sun_path))
 			return (ENAMETOOLONG);
-		const char *dir = path.stringByDeletingLastPathComponent.fileSystemRepresentation;
-		struct stat st;
-		if (lstat(dir, &st) != 0)
-			return (errno);
-		if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
-		    (st.st_mode & 077))
-			return (EACCES);
+		if (!managed) {
+			const char *dir = path.stringByDeletingLastPathComponent.fileSystemRepresentation;
+			struct stat st;
+			if (lstat(dir, &st) != 0)
+				return (errno);
+			if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+			    (st.st_mode & 077))
+				return (EACCES);
+		}
 		return (0);
 	}
+}
+
+int
+fsr_address(struct sockaddr_un *un)
+{
+	return (resolve_address(un, NULL));
+}
+
+int
+fsr_server_address(struct sockaddr_un *un, bool *managed)
+{
+	return (resolve_address(un, managed));
 }
 
 /* macOS local streams can default to 8 KiB. Give both directions more
@@ -93,19 +112,38 @@ tune_stream(int fd, int option)
 		(void) setsockopt(fd, SOL_SOCKET, option, &target, sizeof (target));
 }
 
+/* These socket limits apply to an interval with no I/O progress. Keep
+ * control and OPEN handshakes short. An established volume also waits for
+ * queued operations, transaction group commits, and peer backpressure. */
+static int
+set_timeouts(int fd, time_t seconds)
+{
+	struct timeval timeout = { .tv_sec = seconds };
+	if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout)) ||
+	    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout)))
+		return (errno);
+	return (0);
+}
+
+int
+fsr_set_volume_timeouts(int fd)
+{
+	return (set_timeouts(fd, 300));
+}
+
 int
 fsr_check_peer(int fd)
 {
 	uid_t uid;
 	gid_t gid;
 	int on = 1;
-	struct timeval timeout = { .tv_sec = 30 };
 	if (getpeereid(fd, &uid, &gid) != 0 || !uid || uid != geteuid())
 		return (EPERM);
-	if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof (on)) ||
-	    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof (timeout)) ||
-	    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof (timeout)))
+	if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof (on)))
 		return (errno);
+	int err = set_timeouts(fd, 30);
+	if (err)
+		return (err);
 	tune_stream(fd, SO_SNDBUF);
 	tune_stream(fd, SO_RCVBUF);
 	return (0);

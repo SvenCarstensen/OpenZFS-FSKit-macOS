@@ -15,7 +15,7 @@ if BUILD_FSKIT
 noinst_PROGRAMS += ZFSFSKit ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks
 check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-volume-test fskit-frontend-test fskit-activator-test fskit-disk-pool-test \
-	fskit-rpc-write-stream-test fskit-taskq-test
+	fskit-rpc-write-stream-test fskit-taskq-test fskit-endpoint-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h \
 	%D%/DirectoryRemainder.h \
@@ -83,7 +83,8 @@ FSKitPeerTask.$(OBJEXT): cmd/os/macos/zfsd/FSKitPeerTask.swift
 	$(AM_V_GEN)xcrun --sdk macosx swiftc -parse-as-library -O -swift-version 6 \
 	    $(fskit_swift_target) -emit-object -o $@ "$<"
 
-zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) cmd/os/macos/zfsd/fskit_service.c \
+fskit_endpoint = cmd/os/macos/zfsd/fskit_endpoint.c cmd/os/macos/zfsd/fskit_endpoint.h
+zfs_fskit_pool_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) $(fskit_endpoint) cmd/os/macos/zfsd/fskit_service.c \
 	cmd/os/macos/zfsd/fskit_extension_peer.h cmd/os/macos/zfsd/fskit_macl_probe.h
 zfs_fskit_pool_CPPFLAGS = $(fskit_flags) $(fskit_group)
 zfs_fskit_pool_CFLAGS = $(AM_CFLAGS) -fblocks
@@ -92,13 +93,17 @@ zfs_fskit_pool_LDADD = FSKitPeerTask.$(OBJEXT) $(ZFSFSKit_LDADD) -lbsm
 zfs_fskit_pool_LDFLAGS = -L"$(fskit_swift_sdk)/usr/lib/swift" -framework Foundation $(zfs_fskit_disks_LDFLAGS)
 
 # The receiver fixture includes the service with a synthetic write backend.
-fskit_rpc_write_stream_test_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) \
+fskit_rpc_write_stream_test_SOURCES = $(fskit_disks) $(fskit_pool) $(fskit_common) $(fskit_endpoint) \
 	tests/fskit/test_rpc_write_stream.c
 fskit_rpc_write_stream_test_CPPFLAGS = $(fskit_flags)
 fskit_rpc_write_stream_test_CFLAGS = $(zfs_fskit_pool_CFLAGS)
 fskit_rpc_write_stream_test_OBJCFLAGS = -fobjc-arc
 fskit_rpc_write_stream_test_LDADD = $(zfs_fskit_pool_LDADD)
 fskit_rpc_write_stream_test_LDFLAGS = $(zfs_fskit_pool_LDFLAGS)
+
+fskit_endpoint_test_SOURCES = $(fskit_endpoint) tests/fskit/test_endpoint.c
+fskit_endpoint_test_CPPFLAGS = -I$(srcdir)/cmd/os/macos/zfsd
+fskit_endpoint_test_CFLAGS = -Wall -Wextra -std=gnu99
 
 fskit_taskq_test_SOURCES = tests/fskit/test_taskq.c
 fskit_taskq_test_LDADD = libspl.la
@@ -219,6 +224,9 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/README.md tests/fskit/DATA_INTEGRITY.md \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
 	tests/fskit/test_signed_archive.py tests/fskit/test_signed_volume_label.py \
+	tests/fskit/test_upstream_recovery.py tests/fskit/UPSTREAM_RECOVERY.md \
+	tests/fskit/test_signed_copy_workload.py \
+	tests/fskit/test_signed_menu_recovery.py tests/fskit/test_signed_menu_recovery.swift \
 	tests/fskit/test_signed_posix_sync.py tests/fskit/test_signed_live_scrub.py \
 	tests/fskit/test_mac_metadata.py tests/fskit/test_mac_restore.py \
 	tests/fskit/test_mac_archive.py tests/fskit/archive_sync_fault.c tests/fskit/test_mac_permissions.py \

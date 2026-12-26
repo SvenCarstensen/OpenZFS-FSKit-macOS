@@ -18,10 +18,10 @@ struct Tools: Sendable {
     let host: URL
     var cli: URL { host.appendingPathComponent("Contents/Helpers/FSKitCLI/zfs-fskit") }
     var broker: URL { host.appendingPathComponent("Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks") }
+    var poolHelper: URL { broker.deletingLastPathComponent().appendingPathComponent("zfs-fskit-pool") }
     var activator: URL { host.appendingPathComponent("Contents/MacOS/ZFSFSKitActivator") }
     func liveStatus(_ record: PoolRecord) throws -> LivePoolStatus {
-        let helper = broker.deletingLastPathComponent().appendingPathComponent("zfs-fskit-pool")
-        let data = try Self.runGUIProcess(helper, ["live-status", record.pool, record.guid])
+        let data = try Self.runGUIProcess(poolHelper, ["live-status", record.pool, record.guid])
         return try LivePoolStatus.checked(data, guid: record.guid, count: record.members.count)
     }
 
@@ -32,8 +32,7 @@ struct Tools: Sendable {
             throw PoolFailure(word("Volume hat sich geändert.", "Volume changed.",
                                    "Le volume a changé.", "El volumen ha cambiado."))
         }
-        let helper = broker.deletingLastPathComponent().appendingPathComponent("zfs-fskit-pool")
-        _ = try Self.runGUIProcess(helper, ["live-scrub", record.pool, record.guid])
+        _ = try Self.runGUIProcess(poolHelper, ["live-scrub", record.pool, record.guid])
     }
     static var installed: Tools {
         let parent = Bundle.main.bundleURL.deletingLastPathComponent()
@@ -163,6 +162,34 @@ struct Tools: Sendable {
                               reason: guiError(status: status, detail: text).reason)
     }
 
+    static func withIdleEndpoint(_ executable: URL, _ action: () throws -> Void) throws {
+        let process = Process(), lease = Pipe(), reply = Pipe()
+        process.executableURL = executable
+        process.arguments = ["endpoint-idle", "--hold"]
+        // The helper must inspect the same default App Group as the extension.
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        process.standardInput = lease
+        process.standardOutput = reply
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer {
+            try? lease.fileHandleForWriting.close()
+            process.waitUntilExit()
+        }
+        let descriptor = reply.fileHandleForReading
+        defer { try? descriptor.close() }
+        var event = pollfd(fd: descriptor.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&event, 1, 5000) == 1, event.revents & Int16(POLLIN) != 0,
+              try descriptor.read(upToCount: 5) == Data("idle\n".utf8), process.isRunning else {
+            if process.isRunning { process.terminate() }
+            throw PoolFailure(word("Der Pool-Dienst ist noch aktiv oder sein Zustand ist unklar.",
+                                   "The pool service is still active, or its state could not be verified.",
+                                   "Le service du pool est encore actif ou son état est incertain.",
+                                   "El servicio del pool sigue activo o no se pudo verificar su estado."))
+        }
+        try action()
+    }
+
     static func drainGUIOutput(_ file: FileHandle, limit: Int, keepTail: Bool,
                                onLine: (@Sendable (String) -> Void)? = nil) throws -> Data {
         defer { try? file.close() }
@@ -290,6 +317,34 @@ struct PoolRenameJournal: Decodable, Sendable, Equatable {
     }
 }
 
+struct MountReceipt: Codable, Sendable {
+    let record: PoolRecord
+    let boot: UUID
+    let worker: ProcessIdentity
+    let mount: Mounted.Identity
+
+    static func bootID() throws -> UUID {
+        var bytes = [CChar](repeating: 0, count: 37)
+        var size = bytes.count
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0, size == bytes.count,
+              let id = UUID(uuidString: String(decoding: bytes.prefix(36).map(UInt8.init(bitPattern:)), as: UTF8.self)) else {
+            throw PoolFailure("kern.bootsessionuuid")
+        }
+        return id
+    }
+
+    func interrupted(_ record: PoolRecord, mounts: [Mounted], boot: UUID,
+                     observe: (Int32) -> ProcessIdentity.Observation = ProcessIdentity.observe) -> Bool {
+        guard self.record == record, self.boot == boot, worker.uid == getuid(), worker.pid > 1,
+              mounts.count == 1, mounts[0].identity == mount, mount.pool == record.pool, !mount.readOnly else { return false }
+        switch observe(worker.pid) {
+        case .running(let current): return current != worker
+        case .gone: return true
+        case .unavailable: return false
+        }
+    }
+}
+
 struct Catalog: Sendable {
     let rows: [Row]
     let pending: [String:Pending]
@@ -332,6 +387,28 @@ struct Catalog: Sendable {
     }
 
     static func statusFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".json") }
+
+    private static func mountFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".mount.json") }
+
+    static func rememberMount(_ record: PoolRecord, volume: Mounted) throws {
+        guard volume.pool == record.pool, !volume.readOnly, let worker = ProcessIdentity.current else {
+            throw PoolFailure("OpenZFS – mount receipt")
+        }
+        let receipt = MountReceipt(record: record, boot: try MountReceipt.bootID(), worker: worker, mount: volume.identity)
+        try JSONEncoder().encode(receipt).write(to: mountFile(record.pool), options: .atomic)
+    }
+
+    static func interruptedMount(_ record: PoolRecord, mounts: [Mounted]) -> Bool {
+        guard mounts.count == 1, mounts[0].pool == record.pool,
+              (try? exportPending(record)) == true,
+              let receipt = try? read(mountFile(record.pool), as: MountReceipt.self),
+              let boot = try? MountReceipt.bootID() else { return false }
+        return receipt.interrupted(record, mounts: mounts, boot: boot)
+    }
+
+    static func clearMountReceipt(_ record: PoolRecord) {
+        _ = unlink(mountFile(record.pool).path)
+    }
 
     private static func exportFile(_ record: PoolRecord) -> URL {
         activityDir.appendingPathComponent("export-" + record.guid + ".pending")
@@ -455,7 +532,8 @@ struct Catalog: Sendable {
             return Row(pool: pool, record: rename == nil ? record : nil, mount: matches.first, missing: members?.missing ?? [],
                        mismatch: mismatch, activity: state,
                        unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path),
-                       devices: members?.devices ?? [:], suspect: members?.suspect ?? [], pendingRename: rename)
+                       devices: members?.devices ?? [:], suspect: members?.suspect ?? [], pendingRename: rename,
+                       interruptedMount: record.map { interruptedMount($0, mounts: mounts) } ?? false)
         }
         return Catalog(rows: rows, pending: pending, options: drives.available(excluding: used),
                        createRecoveries: createRecoveries)
@@ -495,7 +573,7 @@ struct Session {
     func note(_ operation: String, _ state: String, compression: CompressionStats? = nil,
               timestamp: Date = Date()) throws {
         let activity = Activity(guid: record.guid, operation: operation, pid: getpid(),
-                                timestamp: timestamp, state: state, compression: compression)
+                                timestamp: timestamp, state: state, compression: compression, process: ProcessIdentity.current)
         try JSONEncoder().encode(activity).write(to: Catalog.statusFile(pool), options: .atomic)
     }
 
@@ -515,6 +593,21 @@ struct Session {
         } else {
             try? note("mount", "failed")
         }
+    }
+
+    func completeExport(attached: Mounted?, listMounts: () throws -> [Mounted] = { try Mounted.all() }) throws {
+        let mounts: [Mounted]
+        do { mounts = try listMounts() }
+        catch { throw UnconfirmedExport(detail: error.localizedDescription) }
+        guard !mounts.contains(where: { $0.pool == pool || $0.id == attached?.id }) else {
+            throw UnconfirmedExport(detail: word("Der Pool steht noch in der Mount-Tabelle.",
+                                                "The pool is still listed in the mount table.",
+                                                "Le pool figure encore dans la table des montages.",
+                                                "El pool sigue en la tabla de montajes."))
+        }
+        try Catalog.clearExportPending(record)
+        Catalog.clearMountReceipt(record)
+        try? note("export", "done")
     }
 
     private func checkAbsent() throws {
@@ -749,6 +842,7 @@ struct Session {
             }
             attached.withLock { $0 = volume }
             if stopping.withLock({ $0 }) { try? volume.eject(); try checkStopping() }
+            try Catalog.rememberMount(record, volume: volume)
             if background != nil {
                 // Timestamp the successful mount before the separate launchd
                 // query, which may race with login or take time to return.
@@ -816,8 +910,7 @@ struct Session {
         }
         guard service.isRunning else {
             if serving && service.terminationReason == .exit && service.terminationStatus == 0 {
-                try Catalog.clearExportPending(record)
-                try? note("export", "done")
+                try completeExport(attached: attached.withLock { $0 })
                 if let problem { throw problem }
                 return
             }
@@ -861,8 +954,7 @@ struct Session {
             }
             throw UnconfirmedExport(detail: context)
         }
-        try Catalog.clearExportPending(record)
-        try? note("export", "done")
+        try completeExport(attached: attached.withLock { $0 })
         bootLog?.notice("Pool export completed")
         if let problem { throw problem }
         // Never ask about a rename while requests are in flight. A local

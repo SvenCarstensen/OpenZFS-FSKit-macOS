@@ -21,6 +21,48 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2451
+
+A signed arm64 lab build exercised the menu's Connect recovery on a separate
+four-file RAIDZ1 pool. The test stopped the writer immediately after a file
+sync and left its socket and mount in place. The normal recovery path checked
+the saved pool and mount identities, held the endpoint lease, detached the
+old mount, and checked the pool read-only before starting the new writer.
+It rejected a live endpoint, a held pool lock and a mismatched mount ID.
+The reconnected volume accepted another file write. After clean export and
+read-only reimport both confirmed files matched. Mounted volumes created
+by earlier builds lack the identity receipt required for automatic stale
+mount cleanup. [Signed menu recovery](test_signed_menu_recovery.py)
+
+The signed Finder and rsync test uses ordinary files on private vdevs.
+Finder's system copy helper can request file creation for the mounting UID
+and GID. Established volume RPCs have a five-minute socket inactivity timeout
+to accommodate slow I/O and commits. New connections and administrative
+queries retain their 30-second timeout. A transport failure never replays
+a mutation. The test pauses only its writer for 35 seconds while a write
+and sync are pending. It checks the Finder copy, a restarted rsync, a
+checksum-based incremental update and a read-only reimport. The generated
+data manifest accounts separately for Finder's desktop metadata and
+AppleDouble companions. [Signed copy workload](test_signed_copy_workload.py)
+
+On this Mac the signed Lab Finder run copied one 8 GiB file and 8,192
+small files in 472.8 seconds. The interrupted rsync transfer completed on
+its next run. A subsequent checksum-based update detected a change halfway
+through the large file with its original size and modification time. The
+original Finder tree and updated rsync tree both matched their SHA-256
+manifests after read-only reimport. This run used file vdevs on the external
+development volume. The 1.48 TB, 2.4-million-object workload on physical
+pool members has separate capacity and validation requirements.
+
+The source metadata check identifies native ACLs, ownership and mode
+limitations, BSD flags requiring special handling, oversize extended
+attributes, and incomplete scans before a direct copy. The signed
+archive test recovered an archive from a read-only checkpoint and verified
+its restoration on ownership-enabled APFS. The independent recovery
+test used a released Linux OpenZFS kernel and userspace in an isolated VM.
+[Signed archive test](test_signed_archive.py) and
+[Linux recovery results](UPSTREAM_RECOVERY.md)
+
 ## Development build 2450
 
 A signed, separate FSKit extension ran on arm64 macOS 27.2.1 using fresh

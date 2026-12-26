@@ -129,3 +129,52 @@ enum ArchiveAction: String, Sendable {
         return (source, destination)
     }
 }
+
+struct CopyAssessmentView: Decodable {
+    let entries, nativeACLs, largeResourceForks, differentOwners, unchecked: Int
+    let specialModes, limitedFlags, largeExtendedAttributes: Int
+    let ownershipEnabled, aclReadable: Bool
+
+    static var title: String {
+        word("Kopierbarkeit von Berechtigungen prüfen", "Check permissions before copying",
+             "Vérifier les permissions avant la copie", "Comprobar los permisos antes de copiar")
+    }
+
+    @MainActor static func selectFolder() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.resolvesAliases = false
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    var description: String {
+        var lines = [
+            word("\(entries) Einträge geprüft", "\(entries) entries inspected", "\(entries) entrées examinées", "\(entries) entradas examinadas"),
+            word("Mit nativer ACL", "With native ACLs", "Avec ACL native", "Con ACL nativas") + "  \(nativeACLs)",
+            word("Resource Forks ab 256 KiB", "Resource forks of 256 KiB or more", "Branches de ressources de 256 Kio ou plus", "Bifurcaciones de recursos de 256 KiB o más") + "  \(largeResourceForks)",
+            word("Abweichende Eigentümer oder Gruppen", "Different owners or groups", "Propriétaires ou groupes différents", "Propietarios o grupos diferentes") + "  \(differentOwners)",
+            word("Mit besonderen Modusbits", "With special permission bits", "Avec bits de permission spéciaux", "Con bits de permiso especiales") + "  \(specialModes)",
+            word("Mit eingeschränkt kopierbaren BSD-Flags", "With BSD flags requiring special handling", "Avec indicateurs BSD nécessitant un traitement particulier", "Con indicadores BSD que requieren tratamiento especial") + "  \(limitedFlags)",
+            word("Weitere erweiterte Attribute über 64 KiB", "Other extended attributes over 64 KiB", "Autres attributs étendus de plus de 64 Kio", "Otros atributos extendidos de más de 64 KiB") + "  \(largeExtendedAttributes)",
+            word("Ungeprüfte Einträge oder Teilbäume", "Unchecked entries or subtrees", "Entrées ou sous-arbres non vérifiés", "Entradas o subárboles sin comprobar") + "  \(unchecked)"
+        ]
+        if !ownershipEnabled {
+            lines.append(word("Das Quellvolume ignoriert Eigentümer.", "The source volume ignores ownership.",
+                              "Le volume source ignore les propriétaires.", "El volumen de origen ignora la propiedad."))
+        }
+        if !aclReadable {
+            lines.append(word("Native ACLs der Quelle sind nicht prüfbar.", "Native ACLs could not be assessed on this source.",
+                              "Les ACL natives de cette source ne sont pas vérifiables.", "No se pudieron comprobar las ACL nativas del origen."))
+        }
+        if [nativeACLs, largeResourceForks, differentOwners, specialModes, limitedFlags,
+            largeExtendedAttributes, unchecked].contains(where: { $0 > 0 }) || !ownershipEnabled || !aclReadable {
+            lines.append(word("Für eine originalgetreue Sicherung archiviere den Originalordner mit aktivierter Eigentümerschaft und prüfe eine Wiederherstellung auf APFS.",
+                              "For a faithful backup, archive the original folder with ownership enabled and verify a restore on APFS.",
+                              "Pour une sauvegarde fidèle, archivez le dossier original avec gestion des propriétaires et vérifiez une restauration sur APFS.",
+                              "Para una copia fiel, archiva la carpeta original con la propiedad activada y verifica una restauración en APFS."))
+        }
+        return lines.joined(separator: "\n")
+    }
+}

@@ -2121,6 +2121,19 @@ may_set_permissions(FSContext *context, FSItemSetAttributesRequest *attrs)
 	    (!gid || (NSInteger)attrs.gid == context.effectiveGroupID));
 }
 
+/* Finder's copy service may create an item as root on behalf of the
+ * mounting user. Accept only that user's explicitly supplied identity;
+ * the usual create path still validates the mode, flags and parent. */
+static BOOL
+may_create_with_permissions(FSContext *context, FSItemSetAttributesRequest *attrs)
+{
+	if (may_set_permissions(context, attrs))
+		return (YES);
+	return (context != nil && context.effectiveUserID == 0 &&
+	    [attrs isValid:FSItemAttributeUID] && attrs.uid == geteuid() &&
+	    [attrs isValid:FSItemAttributeGID] && attrs.gid == getegid());
+}
+
 /* The core namespace methods complete synchronously under the volume
  * monitor. Build their results there, before a competing rename, unlink
  * or reclaim can change the identity or parent. Never replay a mutation
@@ -2188,7 +2201,7 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
                 context:(FSContext *)context
            replyHandler:(void (^)(FSCreateItemResult *, NSError *))reply
 {
-	if (!may_set_permissions(context, attrs)) {
+	if (!may_create_with_permissions(context, attrs)) {
 		attrs.consumedAttributes = 0;
 		reply(nil, posix_error(EPERM));
 		return;
@@ -2209,7 +2222,7 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
                    linkContents:(FSFileName *)contents context:(FSContext *)context
                    replyHandler:(void (^)(FSCreateSymlinkResult *, NSError *))reply
 {
-	if (!may_set_permissions(context, attrs)) {
+	if (!may_create_with_permissions(context, attrs)) {
 		attrs.consumedAttributes = 0;
 		reply(nil, posix_error(EPERM));
 		return;

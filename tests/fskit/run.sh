@@ -61,6 +61,7 @@ if [ "$mode" != handles ]; then
     "$work/macl-probe"
     ./fskit-rpc-write-stream-test
     ./fskit-taskq-test
+    ./fskit-endpoint-test
     if [ "$mode" != copy ]; then
         ./fskit-activator-test "$work"
         python3 "$suite/test_ssds.py"

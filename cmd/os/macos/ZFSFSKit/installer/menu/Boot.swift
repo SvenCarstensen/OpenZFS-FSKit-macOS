@@ -285,12 +285,7 @@ struct BootPlan: Sendable {
     }
 
     private func sessionID() throws -> String {
-        var bytes = [CChar](repeating: 0, count: 64)
-        var size = bytes.count
-        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0,
-              size == 37, let uuid = UUID(uuidString: String(decoding: bytes.prefix(36).map(UInt8.init(bitPattern:)), as: UTF8.self))
-        else { throw PoolFailure("kern.bootsessionuuid") }
-        return record.guid + "/" + uuid.uuidString
+        try record.guid + "/" + MountReceipt.bootID().uuidString
     }
 
     static func importReserved(at marker: URL, session: String) throws -> Bool {
@@ -324,9 +319,12 @@ struct BootPlan: Sendable {
         let recover = try {
             let fd = try openPoolLock()
             defer { close(fd) }
-            guard try Self.lockIfAvailable(fd), installed, try Mounted.all().isEmpty else {
+            guard try Self.lockIfAvailable(fd), installed else {
                 throw PoolFailure("OpenZFS – configuration")
             }
+            let mounts = try Mounted.all()
+            if Catalog.interruptedMount(record, mounts: mounts) { return true }
+            guard mounts.isEmpty else { throw PoolFailure("OpenZFS – configuration") }
             let activity = try? Catalog.read(Catalog.statusFile(record.pool), as: Activity.self)
             let requiresCheck = try Catalog.exportPending(record) ||
                 (activity?.guid == record.guid && activity?.exportUnconfirmed == true)
@@ -358,7 +356,9 @@ struct BootPlan: Sendable {
     func reconnectAndWait() throws -> Mounted {
         guard installed else { throw PoolFailure("OpenZFS – startup selection changed") }
         let requested = Date()
-        if let volume = try Mounted.all().first(where: { $0.pool == record.pool }) { return volume }
+        let mounts = try Mounted.all()
+        if let volume = mounts.first(where: { $0.pool == record.pool }),
+           !Catalog.interruptedMount(record, mounts: mounts) { return volume }
         try reconnect()
         // The login worker can wait for external drives for up to 210 seconds.
         let deadline = ProcessInfo.processInfo.systemUptime + 220
@@ -380,8 +380,8 @@ struct BootPlan: Sendable {
                                "No se pudo montar el pool. Comprueba FSKit y las unidades registradas."))
     }
 
-    static func eligible(_ row: Row, record: PoolRecord, pending: Pending?) -> Bool {
-        row.record == record && row.mount == nil && pending == nil && !row.mismatch &&
+    static func eligible(_ row: Row, record: PoolRecord, pending: Pending?, reconnecting: Bool = false) -> Bool {
+        row.record == record && (row.mount == nil || (reconnecting && row.interruptedMount)) && pending == nil && !row.mismatch &&
             row.missing.isEmpty && row.suspect.isEmpty && row.activity?.active != true &&
             row.devices.count == record.members.count && Set(row.devices.values).count == record.members.count &&
             record.members.allSatisfy { row.devices[$0] != nil }
@@ -392,6 +392,7 @@ struct BootPlan: Sendable {
     }
 
     static func mountCheck(_ row: Row?, record: PoolRecord, pending: Pending?) -> MountCheck {
+        if row?.interruptedMount == true { return .blocked }
         if row?.mount != nil { return .mounted }
         if pending != nil { return .blocked }
         guard let row else { return .retry }
@@ -483,7 +484,7 @@ struct BootPlan: Sendable {
         var waitingForModule = false
         attempts: repeat {
             if let mounts = try? Mounted.all(), !mounts.isEmpty {
-                if let volume = mounts.first(where: { $0.pool == name }) {
+                if let volume = mounts.first(where: { $0.pool == name }), !Catalog.interruptedMount(record, mounts: mounts) {
                     if early {
                         let ready = moduleReady(tools)
                         log.notice("Live check in background domain: FSKit ready=\(ready, privacy: .public)")
