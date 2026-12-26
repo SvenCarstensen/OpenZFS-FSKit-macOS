@@ -22,9 +22,8 @@ Move and mount an existing pool
    choose “Mount…”. The volume appears under Locations in Finder. You can also choose
    “Open in Finder” from the pool menu.
 
-Terminal may open for registration and maintenance. If prompted, authorize the
-action as a local Mac administrator and keep the window open until the operation
-completes successfully.
+Follow registration and maintenance in the OpenZFS menu. If macOS requests
+access to the drives, confirm in the system dialog.
 
 Close open files and eject the volume in Finder or choose “Eject…” in the pool menu.
 Wait for the pool to finish exporting before disconnecting the drives. Eject any
@@ -74,8 +73,7 @@ off the enclosure before swapping. Replace only the failed drive and leave the o
 disconnected. The replacement needs a blank GPT partition of type ZFS at least as
 large as the old one. Choose “Rebuild on replacement drive…” and select the replacement
 partition. “Check only” reads the drives. To begin the rebuild and subsequent scrub,
-choose “Rebuild…” and type the pool name to confirm. Keep the drives connected, the
-Mac powered on, and Terminal open until success is reported.
+choose “Rebuild…” and type the pool name to confirm. Keep the drives connected and the Mac powered on until OpenZFS reports completion.
 
 If a completed rebuild still shows “Replacement pending”, choose “Finalize replacement…”.
 This checks the pool in read-only mode and updates the registration only after confirming

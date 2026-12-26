@@ -21,8 +21,8 @@ Pool übernehmen und verbinden
    „Verbinden…“. Das Volume erscheint im Finder unter „Orte“. Du kannst im Poolmenü
    auch „Im Finder öffnen“ wählen.
 
-Bei der Übernahme und Wartung kann sich Terminal öffnen. Bestätige bei Bedarf die
-lokale Adminabfrage und lass das Fenster bis zum erfolgreichen Abschluss offen.
+Die Übernahme und Wartung laufen über das OpenZFS-Menü. Wenn macOS um Zugriff
+auf die Laufwerke bittet, bestätige die Freigabe im Systemdialog.
 
 Schließe offene Dateien und wirf das Volume im Finder oder über „Auswerfen…“ im
 Poolmenü aus. Warte vor dem Trennen der Laufwerke auf den vollständigen Export.
@@ -75,8 +75,8 @@ Ersetze nur das ausgefallene Laufwerk und lass das alte Laufwerk getrennt. Das
 Ersatzlaufwerk braucht eine leere GPT-Partition vom Typ ZFS, mindestens so groß
 wie die alte. Wähle „Auf Ersatzlaufwerk wiederaufbauen…“, dann die Ersatzpartition.
 „Nur prüfen“ liest die Geräte. „Wiederaufbauen…“ startet nach Bestätigung mit dem
-Poolnamen den Wiederaufbau und den anschließenden Scrub. Lass die Laufwerke
-angeschlossen, den Mac eingeschaltet und Terminal bis zum erfolgreichen Abschluss offen.
+Poolnamen den Wiederaufbau und den anschließenden Scrub. Lass die Laufwerke angeschlossen und den Mac eingeschaltet, bis OpenZFS den
+Abschluss meldet.
 
 Bleibt ein erfolgreicher Austausch als „Austausch offen“ markiert, wähle
 „Wiederaufbau abschließen…“. Das prüft den Pool lesend und übernimmt die neue Belegung

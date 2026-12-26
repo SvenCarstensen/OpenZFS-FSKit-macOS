@@ -23,6 +23,8 @@ export TERRACLI_TEST_REBUILD_STATE="$fixture/rebuild-state"
 export TERRACLI_TEST_RENAME_STATE="$fixture/rename-state"
 export TERRACLI_TEST_GUI_LOG="$fixture/gui-calls"
 export TERRACLI_TEST_GUI_BROKER="$fixture/mock-gui-broker"
+export TERRACLI_TEST_SERVICE_STATE="$fixture/gui-service-state"
+export TERRACLI_TEST_SERVICE_STUB="$fixture/mock-service.py"
 
 app="$fixture/Relocated ZFSFSKit.app"
 helpers="$app/Contents/Helpers"
@@ -157,10 +159,20 @@ set -eu
 (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_GUI_LOG"
 shift
 case "$1" in
-    status) [[ "${TERRACLI_TEST_GUI_CANCEL:-}" != status ]] || exit 125 ;;
-    --confirm-rename) [[ "${TERRACLI_TEST_GUI_CANCEL:-}" != rename ]] || exit 125 ;;
+    --confirm-rename) operation=rename ;;
+    status|scrub-checked|snapshot-checked|serve-checked|plan-rebuild|--confirm-replace|--confirm-destroy|--confirm-destroy-pool)
+        operation=$1 ;;
     *) exit 78 ;;
 esac
+[[ "${TERRACLI_TEST_GUI_CANCEL:-}" != "$operation" ]] || exit 125
+if [[ "$operation" == status && -n "${TERRACLI_TEST_GUI_BOOT_RACE:-}" ]]; then
+    /bin/cp "$TERRACLI_TEST_GUI_BOOT_RACE" "$TERRACLI_TEST_HOME/boot.plist"
+fi
+if [[ "$operation" == --confirm-destroy ]]; then
+    "$TERRACLI_TEST_BROKER" "$@"
+    printf 'OpenZFS-Created-GUID %s\n' "${TERRACLI_TEST_GUI_CREATED_GUID:-$TERRACLI_TEST_GUID}"
+    exit 0
+fi
 exec "$TERRACLI_TEST_BROKER" "$@"
 STUB
 
@@ -171,12 +183,39 @@ set -eu
 exec /bin/cat "$TERRACLI_TEST_INVENTORY"
 STUB
 
+cat > "$TERRACLI_TEST_SERVICE_STUB" <<'PYTHON'
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+state = Path(os.environ["TERRACLI_TEST_SERVICE_STATE"])
+
+def export(signum, frame):
+    time.sleep(0.25)
+    with state.open("a") as stream:
+        stream.write("exported\n")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, export)
+state.write_text(f"{os.getpid()}\n")
+print("Serving zfs://localhost/" + sys.argv[1], flush=True)
+while True:
+    signal.pause()
+PYTHON
+
 cat > "$TERRACLI_TEST_BROKER" <<'STUB'
 #!/bin/bash
 set -eu
 rebuild_state=
 if [[ -f "$TERRACLI_TEST_REBUILD_STATE" ]]; then rebuild_state=$(< "$TERRACLI_TEST_REBUILD_STATE"); fi
 case "${1:-}" in
+  serve-checked)
+    [[ "$#" == 7 && "${!#}" == "$TERRACLI_TEST_GUID" ]]
+    (IFS=$'\t'; printf '%s\n' "$*") >> "$TERRACLI_TEST_LOG"
+    exec python3 -B "$TERRACLI_TEST_SERVICE_STUB" "$2"
+    ;;
   status)
     [[ "$#" == 6 ]]
     printf '%s\t%s\t%s\t%s\t%s\t%s\t\n' "$1" "$2" "$3" "$4" "$5" "$6" >> "$TERRACLI_TEST_LOG"
@@ -233,6 +272,10 @@ case "${1:-}" in
           *) exit 79 ;;
         esac
         [[ "$TERRACLI_TEST_MODE" != failed-create ]] || exit 8
+        if [[ "${TERRACLI_TEST_GUI_CREATE_OBSTRUCT:-}" == yes ]]; then
+            /bin/mkdir -m 700 "$TERRACLI_TEST_HOME/Library/Application Support/OpenZFS-FSKit/$3"
+            /bin/mkdir -m 700 "$TERRACLI_TEST_HOME/Library/Application Support/OpenZFS-FSKit/$3/pool.json"
+        fi
         ;;
       --confirm-destroy-pool)
         [[ "$#" == 8 && "$2" == destroy ]]
@@ -1257,5 +1300,268 @@ printf '%s\t%s\n' "$gui_new" gui_final >> "$fixture/gui-original-mutations"
 cmp "$fixture/gui-original-mutations" "$TERRACLI_TEST_RENAME_STATE"
 missing "$base/$gui_new"
 missing "$base/gui_final/rename-pending.json"
+
+gui=(zfs-fskit --gui)
+gui_selected="$(zfs-fskit inspect gui_final)"
+gui_bound=("${gui[@]}" --expect-record "$gui_selected")
+cp "$base/gui_final/pool.json" "$fixture/gui-selected.json"
+changed=CCCCCCCC-0000-0000-0000-000000000006
+/usr/bin/sed "s/$first/$changed/" "$fixture/gui-selected.json" > "$base/gui_final/pool.json"
+members=("$changed" "$second")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+: > "$TERRACLI_TEST_GUI_LOG"
+rejected 1 "${gui_bound[@]}" zpool status gui_final < /dev/null
+rejected 1 "${gui_bound[@]}" zpool scrub gui_final < /dev/null
+rejected 1 "${gui_bound[@]}" zfs snapshot gui_final@nightly < /dev/null
+rejected 1 "${gui_bound[@]}" zpool destroy gui_final --confirm-destroy-pool "$TERRACLI_TEST_GUID" < /dev/null
+rejected 1 "${gui_bound[@]}" zpool rename gui_final gui_stale --gui-confirm-rename "$TERRACLI_TEST_GUID" < /dev/null
+rejected 1 "${gui_bound[@]}" serve-registered gui_final "$TERRACLI_TEST_GUID" < /dev/null
+[[ ! -s "$TERRACLI_TEST_GUI_LOG" ]] || fail 'A stale GUI record with an unchanged GUID reached the device broker'
+match "$changed" "$base/gui_final/pool.json"
+missing "$base/gui_final/rename-pending.json"
+/bin/cat "$fixture/gui-selected.json" > "$base/gui_final/pool.json"
+members=("$first" "$second")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+rejected 2 "${gui[@]}" disks status gui_final
+rejected 2 "${gui[@]}" zpool scrub gui_final --unchecked
+rejected 2 "${gui[@]}" serve-registered gui_final 0
+rejected 1 "${gui[@]}" serve-registered gui_final 42
+[[ ! -s "$TERRACLI_TEST_GUI_LOG" ]] || fail 'Unregistered GUI requests must fail before authorization'
+
+TERRACLI_TEST_GUI_CANCEL=status rejected 125 "${gui[@]}" zpool status gui_final < /dev/null
+[[ "$(cut -f 2-3 "$TERRACLI_TEST_GUI_LOG")" == $'status\tgui_final' ]] || fail 'GUI status must return authorization cancellation'
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui[@]}" zpool status gui_final < /dev/null > "$out"
+match "gui_final guid=$TERRACLI_TEST_GUID MIRROR" "$out"
+[[ "$(cut -f 2-3 "$TERRACLI_TEST_GUI_LOG")" == $'status\tgui_final' ]] || fail 'GUI status must use only a read broker'
+
+: > "$TERRACLI_TEST_LOG"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=scrub-checked rejected 125 "${gui[@]}" zpool scrub gui_final < /dev/null
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Cancelled GUI scrub must not write'
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\nscrub-checked' ]] || fail 'GUI scrub requires checked preflight'
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui[@]}" zpool scrub gui_final < /dev/null > "$out"
+"${gui[@]}" zfs snapshot gui_final@nightly < /dev/null > "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\nscrub-checked\nstatus\nsnapshot-checked' ]] || fail 'GUI maintenance must verify on-disk status and write once'
+match "$(printf '%s\tscrub-checked\tgui_final\t%s\t%s\t.\t.\t%s' --gui "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_GUI_LOG"
+match "$(printf '%s\tsnapshot-checked\tgui_final\t%s\t%s\t.\t.\tnightly\t%s' --gui "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_GUI_LOG"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=status rejected 125 "${gui[@]}" serve-registered gui_final "$TERRACLI_TEST_GUID" < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'An unauthorized GUI mount must not start a service'
+missing "$TERRACLI_TEST_SERVICE_STATE"
+
+gui_serve=("${gui[@]}" serve-registered gui_final "$TERRACLI_TEST_GUID")
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_MOUNTS='[{"source":"zfs://localhost/gui_final","type":"zfs","path":"/Volumes/test","flags":0,"extendedFlags":2}]' \
+    rejected 1 "${gui_serve[@]}" < /dev/null
+gui_alias="$base/gui_claimant"
+mkdir -m 700 "$gui_alias"
+/usr/bin/sed 's/"gui_final"/"gui_claimant"/' "$base/gui_final/pool.json" > "$gui_alias/pool.json"
+chmod 600 "$gui_alias/pool.json"
+rejected 1 "${gui_serve[@]}" < /dev/null
+/bin/unlink "$gui_alias/pool.json"
+rmdir "$gui_alias"
+
+gui_staged="$base/gui_final/rename-pending.json"
+python3 -B - "$base/gui_final/pool.json" "$gui_staged" <<'PYTHON'
+import json
+import os
+import sys
+
+with open(sys.argv[1]) as source:
+    record = json.load(source)
+with os.fdopen(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as journal:
+    json.dump(dict(original=record, newName="gui_blocked_target"), journal)
+PYTHON
+rejected 1 "${gui_serve[@]}" < /dev/null
+match 'offene Pool-Umbenennung' "$err"
+mv "$base/gui_final" "$base/gui_blocked_target"
+rejected 1 "${gui[@]}" serve-registered gui_blocked_target "$TERRACLI_TEST_GUID" < /dev/null
+match 'offene Pool-Umbenennung' "$err"
+mv "$base/gui_blocked_target" "$base/gui_final"
+/bin/unlink "$gui_staged"
+
+gui_boot_fixture="$fixture/gui-boot.plist"
+printf '<plist version="1.0"><dict><key>ProgramArguments</key><array><string>broker</string><string>--boot-listener</string><string>%s</string><string>some_other_pool</string><string>3</string><string>%s</string><string>%s</string><string>.</string><string>.</string></array></dict></plist>\n' \
+    "$(id -u)" "$first" "$second" > "$gui_boot_fixture"
+/bin/cp "$gui_boot_fixture" "$TERRACLI_TEST_HOME/boot.plist"
+rejected 1 "${gui_serve[@]}" < /dev/null
+/bin/unlink "$TERRACLI_TEST_HOME/boot.plist"
+[[ ! -s "$TERRACLI_TEST_GUI_LOG" ]] || fail 'Unsafe GUI mount requests reached authorization'
+
+TERRACLI_TEST_GUI_BOOT_RACE="$gui_boot_fixture" rejected 1 "${gui_serve[@]}" < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'GUI mount must recheck boot registration after preflight'
+/bin/unlink "$TERRACLI_TEST_HOME/boot.plist"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_REPORTED_GUID=42 rejected 1 "${gui_serve[@]}" < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'A different on-disk GUID must prevent GUI service startup'
+missing "$TERRACLI_TEST_SERVICE_STATE"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+python3 -B - "$cli" "$TERRACLI_TEST_GUID" "$TERRACLI_TEST_SERVICE_STATE" <<'PYTHON'
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+
+cli, guid, state_path = sys.argv[1:]
+state = Path(state_path)
+command = [cli, "--gui", "serve-registered", "gui_final", guid]
+with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                      start_new_session=True) as worker:
+    try:
+        if not select.select([worker.stdout], [], [], 15)[0] or \
+                os.read(worker.stdout.fileno(), 4096) != b"Serving zfs://localhost/gui_final\n":
+            raise SystemExit("The detached registered service did not become ready")
+        destroy = [cli, "--gui", "zpool", "destroy", "gui_final", "--confirm-destroy-pool", guid]
+        contender = subprocess.run(destroy, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        if contender.returncode != 1:
+            raise SystemExit(f"Destruction of the active registered pool reached the broker: {contender.returncode}")
+        worker.send_signal(signal.SIGTERM)
+        if worker.wait(timeout=10) != 0 or state.read_text().splitlines()[-1] != "exported":
+            raise SystemExit("The registered service exited before its graceful export")
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+        if state.exists() and state.read_text().splitlines()[-1] != "exported":
+            pid = int(state.read_text().splitlines()[0])
+            child = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="],
+                                   capture_output=True, text=True, timeout=5)
+            if child.stdout.strip().endswith(os.environ["TERRACLI_TEST_SERVICE_STUB"] + " gui_final"):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+PYTHON
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\nserve-checked' ]] || fail 'The registered service requires verified status and an exclusive maintenance hold until export'
+match "$(printf '%s\tserve-checked\tgui_final\t%s\t%s\t.\t.\t%s' --gui "$first" "$second" "$TERRACLI_TEST_GUID")" "$TERRACLI_TEST_GUI_LOG"
+
+members=(DDDDDDDD-0000-0000-0000-000000000001 DDDDDDDD-0000-0000-0000-000000000002)
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+gui_created="$base/gui_created/pool.json"
+gui_create=("${gui[@]}" zpool create gui_created mirror "${members[@]}" --confirm-create)
+: > "$TERRACLI_TEST_LOG"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=--confirm-destroy rejected 125 "${gui_create[@]}" < /dev/null
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Cancelled GUI create reached a write broker'
+[[ ! -s "$out" ]] || fail 'Cancelled GUI create must not emit a recovery record before any write'
+missing "$gui_created"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui_create[@]}" < /dev/null > "$out"
+match 'gui_created wurde angelegt und lokal registriert' "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'--confirm-destroy\nstatus' ]] || fail 'GUI create requires exactly one write and verified status'
+match "$(printf '%s\t%s\tcreate-mirror\tgui_created\t%s\t%s\t.\t.' --gui --confirm-destroy "${members[@]}")" "$TERRACLI_TEST_GUI_LOG"
+
+gui_destroy=("${gui[@]}" zpool destroy gui_created --confirm-destroy-pool "$TERRACLI_TEST_GUID")
+cp "$gui_created" "$fixture/gui-before-destroy.json"
+: > "$TERRACLI_TEST_LOG"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=--confirm-destroy-pool rejected 125 "${gui_destroy[@]}" < /dev/null
+cmp "$fixture/gui-before-destroy.json" "$gui_created"
+[[ "$(cut -f 1 "$TERRACLI_TEST_LOG")" == status ]] || fail 'Cancelled GUI destroy must leave the registered pool intact'
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui_destroy[@]}" < /dev/null > "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\n--confirm-destroy-pool' ]] || fail 'GUI destroy requires verified status and exactly one write'
+missing "$gui_created"
+cmp "$fixture/gui-before-destroy.json" "$base/gui_created"/pool.destroyed-*.json
+
+gui_import="$fixture/Configuration O'Reilly & \$HOME.json"
+/usr/bin/sed 's/"gui_created"/"gui_import"/' "$fixture/gui-before-destroy.json" > "$gui_import"
+: > "$TERRACLI_TEST_LOG"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=status rejected 125 "${gui[@]}" register-config "$gui_import" < /dev/null
+[[ ! -s "$TERRACLI_TEST_LOG" ]] || fail 'Cancelled GUI registration reached the read broker'
+missing "$base/gui_import/pool.json"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui[@]}" register-config "$gui_import" < /dev/null > "$out"
+match 'gui_import wurde lokal registriert' "$out"
+[[ "$(cut -f 2-3 "$TERRACLI_TEST_GUI_LOG")" == $'status\tgui_import' ]] || fail 'GUI config import must verify the literal file path and use a read broker'
+missing "$base/gui_import/OpenZFS.command"
+
+old=${members[0]}
+survivor=${members[1]}
+replacement=DDDDDDDD-0000-0000-0000-000000000003
+members=("$replacement" "$survivor")
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+gui_replace=("${gui[@]}" zpool replace gui_import "$old" "$replacement")
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui_replace[@]}" < /dev/null > "$out"
+match 'Austauschplan für gui_import geprüft' "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\nplan-rebuild' ]] || fail 'GUI replacement planning must be read-only'
+missing "$base/gui_import/replace-pending.json"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_MODE=interrupted rejected 7 "${gui_replace[@]}" --confirm-replace < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'status\nplan-rebuild\n--confirm-replace' ]] || fail 'GUI replacement must run the checked mutation once'
+match "$replacement" "$base/gui_import/replace-pending.json"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=status rejected 125 "${gui_replace[@]}" --confirm-replace < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'GUI replacement retry must stop on cancelled authorization'
+match "$replacement" "$base/gui_import/replace-pending.json"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui_replace[@]}" --finalize < /dev/null > "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'GUI replacement finalize must only verify and publish registration'
+match "$replacement" "$base/gui_import/pool.json"
+missing "$base/gui_import/replace-pending.json"
+
+members=(EEEEEEEE-0000-0000-0000-000000000001 EEEEEEEE-0000-0000-0000-000000000002)
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+gui_recovery="$base/gui_recovery/pool.json"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CREATE_OBSTRUCT=yes rejected 126 "${gui[@]}" zpool create gui_recovery mirror "${members[@]}" --confirm-create < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'--confirm-destroy\nstatus' ]] || fail 'Create recovery must follow one successful disk create and verified status'
+gui_created_record=$(/usr/bin/sed -n 's/^OpenZFS-Create-Recovery //p' "$out")
+[[ -n "$gui_created_record" && -d "$gui_recovery" ]] || fail 'Failed local publication must report a verified create recovery record'
+rmdir "$gui_recovery"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_REPORTED_GUID=42 rejected 1 "${gui[@]}" --expect-record "$gui_created_record" register-created < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'Create recovery must check the expected GUID without writing'
+missing "$gui_recovery"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui[@]}" --expect-record "$gui_created_record" register-created < /dev/null > "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'Create recovery must register the existing pool without re-creating it'
+match "$TERRACLI_TEST_GUID" "$gui_recovery"
+cp "$gui_recovery" "$fixture/gui-recovered-create.json"
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui[@]}" --expect-record "$gui_created_record" register-created < /dev/null > "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'A retry may only verify the already registered pool'
+cmp "$fixture/gui-recovered-create.json" "$gui_recovery"
+
+members=(FFFFFFFF-0000-0000-0000-000000000001 FFFFFFFF-0000-0000-0000-000000000002)
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+gui_unverified="$base/gui_unverified/pool.json"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CANCEL=status rejected 126 "${gui[@]}" zpool create gui_unverified mirror "${members[@]}" --confirm-create < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == $'--confirm-destroy\nstatus' ]] || fail 'Create recovery after canceled verification must follow one completed disk create'
+gui_created_record=$(/usr/bin/sed -n 's/^OpenZFS-Create-Recovery //p' "$out")
+[[ -n "$gui_created_record" ]] || fail 'Canceled verification must preserve the exported pool identity for recovery'
+missing "$gui_unverified"
+
+: > "$TERRACLI_TEST_GUI_LOG"
+"${gui[@]}" --expect-record "$gui_created_record" register-created < /dev/null > "$out"
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == status ]] || fail 'Recovery after canceled verification must only read the disks'
+match "$TERRACLI_TEST_GUID" "$gui_unverified"
+
+members=(FAFAFAFA-0000-0000-0000-000000000001 FAFAFAFA-0000-0000-0000-000000000002)
+inventory 67108864 > "$TERRACLI_TEST_INVENTORY"
+: > "$TERRACLI_TEST_GUI_LOG"
+TERRACLI_TEST_GUI_CREATED_GUID=0 rejected 1 "${gui[@]}" zpool create gui_bad_marker mirror "${members[@]}" --confirm-create < /dev/null
+[[ "$(cut -f 2 "$TERRACLI_TEST_GUI_LOG")" == --confirm-destroy && ! -s "$out" ]] ||
+    fail 'Unverified create evidence must prevent registration and recovery'
+missing "$base/gui_bad_marker/pool.json"
 
 printf 'FSKit installer CLI synthetic tests passed.\n'

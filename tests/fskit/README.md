@@ -462,6 +462,12 @@ Run `tests/fskit/test_menu.sh` for the menu's inventory, status and request
 logic using synthetic inputs. These tests run without launching the menu,
 executing its pool commands or accessing real devices or status files.
 
+The menu and installer tests exercise actions with redirected input and
+check the compiled apps for a Terminal launcher. GUI command tests cover
+canceled device authorization, selection changes, and a background session
+that holds its pool lock until its helper finishes exporting. The optional
+interactive CLI has its own foreground-terminal tests.
+
 The host action tests cover a running or stopped host with a mounted,
 unmounted or unknown volume state and an idle or busy session. Opening a
 running host by URL through Launch Services previously caused PlugInKit

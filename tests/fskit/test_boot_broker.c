@@ -15,6 +15,7 @@
 static char fixture_paths[FSKIT_DISKS][64];
 static bool media_changed;
 static dev_t denied_device;
+static bool media_resolution_forbidden;
 
 static void
 check_acl(int fd)
@@ -43,6 +44,7 @@ fixture_resolve(char *const *refs, bool image, bool opened, bool readonly,
     const uuid_t absent, fskit_disk_t *disks)
 {
 	(void) readonly;
+	assert(!media_resolution_forbidden);
 	assert(!image && !absent);
 	int members = fskit_disk_member_count(refs);
 	assert(members);
@@ -237,6 +239,45 @@ check_rename_syntax(void)
 	assert(fskit_disk_parse_rename("test", "1", name, &guid) == 0);
 }
 
+static void
+check_gui_syntax(void)
+{
+#define	GUI_BROKER	"zfs-fskit-disks", "--gui"
+#define	GUI_MEMBERS	"test", "11111111-1111-1111-1111-111111111111", \
+	"22222222-2222-2222-2222-222222222222", ".", "."
+	char *denied[][12] = {
+		{GUI_BROKER, "--virtual", "status", GUI_MEMBERS},
+		{GUI_BROKER, "--socket", "/tmp/test-socket", "serve-checked",
+		    GUI_MEMBERS, "1"},
+		{GUI_BROKER, "serve", GUI_MEMBERS},
+		{GUI_BROKER, "serve-ro", GUI_MEMBERS},
+		{GUI_BROKER, "scrub", GUI_MEMBERS},
+		{GUI_BROKER, "snapshot", GUI_MEMBERS, "daily"},
+		{GUI_BROKER, "create-mirror", GUI_MEMBERS},
+		{GUI_BROKER, "destroy", GUI_MEMBERS, "1"},
+		{GUI_BROKER, "rename", GUI_MEMBERS, "1", "new_name"},
+		{GUI_BROKER, "serve-checked", GUI_MEMBERS, "0"},
+	};
+#undef GUI_MEMBERS
+#undef GUI_BROKER
+
+	for (size_t i = 0; i < sizeof (denied) / sizeof (denied[0]); i++) {
+		pid_t child = fork();
+		assert(child >= 0);
+		if (child == 0) {
+			media_resolution_forbidden = true;
+			assert(freopen("/dev/null", "w", stderr));
+			int argc = 0;
+			while (denied[i][argc])
+				argc++;
+			_exit(broker_main(argc, denied[i]));
+		}
+		int status;
+		assert(waitpid(child, &status, 0) == child);
+		assert(WIFEXITED(status) && WEXITSTATUS(status) == 2);
+	}
+}
+
 int
 main(void)
 {
@@ -247,6 +288,7 @@ main(void)
 	assert(!boot_uid("99999999999999999999999999"));
 	check_create_syntax();
 	check_rename_syntax();
+	check_gui_syntax();
 	char *args[] = {"test", "18446744073709551615",
 	    "11111111-1111-1111-1111-111111111111",
 	    "22222222-2222-2222-2222-222222222222",

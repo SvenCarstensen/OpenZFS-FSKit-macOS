@@ -54,9 +54,9 @@ usage(void)
 	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
 	    "       zfs-fskit-disks [--virtual] --confirm-rename rename "
 	    "OLD UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID NEW\n"
-	    "       zfs-fskit-disks --gui status POOL UUID1 UUID2 UUID3 UUID4\n"
-	    "       zfs-fskit-disks --gui --confirm-rename rename "
-	    "OLD UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID NEW\n"
+	    "       zfs-fskit-disks --gui <physical disk command>\n"
+	    "Graphical authorization uses physical disks and checked serve, "
+	    "scrub and snapshot commands.\n"
 	    "       zfs-fskit-disks --boot status|serve "
 	    "POOL GUID UUID1 UUID2 UUID3 UUID4\n"
 	    "Pad trailing unused member positions with the literal '.'.\n"
@@ -847,7 +847,8 @@ main(int argc, char **argv)
 	    snapshot || destroy || checked;
 	int members = fskit_disk_member_count(refs);
 	if (argc != pos + 6 + extras || !members ||
-	    (gui && (image || socket || (!status && !rename))) ||
+	    (gui && (image || socket || !(status || checked || plan ||
+	    create || rebuild || destroy || rename))) ||
 	    (create && members < create->minimum_members) ||
 	    (create != NULL) != confirm_destroy || rebuild != confirm_replace ||
 	    destroy != confirm_destroy_pool || rename != confirm_rename ||
@@ -881,10 +882,6 @@ main(int argc, char **argv)
 		errx(1, "the old partition UUID is still present in the IORegistry");
 	if (rc)
 		errc(1, rc, "cannot select the requested idle, distinct ZFS partitions");
-	if (gui)
-		for (int i = 0; i < members; i++)
-			if (before[i].omitted)
-				usage();
 	AuthorizationExternalForm authorization;
 	bool has_authorization = false;
 	char inherited[FSKIT_DISKS][24];
@@ -928,11 +925,11 @@ main(int argc, char **argv)
 		    fskit_disk_check(&after[i], before[i].fd, readonly))
 			errx(1, "media changed after opening");
 
-	if (gui && rename && (rc = fskit_disk_protect_write()))
+	if (gui && !readonly && !serving && (rc = fskit_disk_protect_write()))
 		errc(1, rc, "protect %s from interruption", op);
 	if (gui)
 		for (int i = 0; i < members; i++)
-			if (fcntl(before[i].fd, F_SETFD, 0))
+			if (before[i].fd >= 0 && fcntl(before[i].fd, F_SETFD, 0))
 				err(1, "inherit checked device descriptor");
 
 	char executable[PATH_MAX], path[PATH_MAX], endpoint[PATH_MAX];
@@ -957,7 +954,8 @@ main(int argc, char **argv)
 		service_op = "destroy-confirmed";
 	if (rename)
 		service_op = "rename-confirmed";
-	char *args[] = {path, image ? "--virtual-fds" : "--disk-fds",
+	char *args[] = {path, gui && create ? "--gui-create-fds" :
+	    image ? "--virtual-fds" : "--disk-fds",
 	    (char *)service_op, pool,
 	    refs[0], refs[1], refs[2], refs[3], inherited[0], inherited[1],
 	    inherited[2], inherited[3], extras ? refs[4] : NULL,

@@ -17,8 +17,8 @@ enum UIString {
     case heroDetail
     case finderFeature
     case finderFeatureDetail
-    case terminalFeature
-    case terminalFeatureDetail
+    case menuFeature
+    case menuFeatureDetail
     case experimental
     case backupAndFormatting
     case requirementsIntro
@@ -192,10 +192,10 @@ enum UIString {
             )
         case .heroDetail:
             (
-                "Install OpenZFS FSKit and optional Terminal tools.",
-                "Installiere OpenZFS FSKit und auf Wunsch die Werkzeuge fürs Terminal.",
-                "Installez OpenZFS FSKit et, si vous le souhaitez, les outils pour le Terminal.",
-                "Instala OpenZFS FSKit y, si lo deseas, las herramientas para Terminal."
+                "Manage pools from the menu bar and open their files in Finder.",
+                "Verwalte Pools über die Menüleiste und öffne ihre Dateien im Finder.",
+                "Gérez vos pools depuis la barre des menus et ouvrez leurs fichiers dans le Finder.",
+                "Gestiona tus pools desde la barra de menús y abre sus archivos en Finder."
             )
         case .finderFeature:
             (
@@ -211,19 +211,19 @@ enum UIString {
                 "Affichez les pools comme volumes sous « Emplacements ».",
                 "Muestra los pools como volúmenes en «Ubicaciones»."
             )
-        case .terminalFeature:
+        case .menuFeature:
             (
-                "Use Terminal",
-                "Im Terminal arbeiten",
-                "Dans le Terminal",
-                "Usa Terminal"
+                "Manage pools",
+                "Pools verwalten",
+                "Gérer les pools",
+                "Gestiona pools"
             )
-        case .terminalFeatureDetail:
+        case .menuFeatureDetail:
             (
-                "Manage pools, drives and files with commands.",
-                "Befehle für Pools, Laufwerke und Dateien nutzen.",
-                "Gérez les pools, les disques et les fichiers en ligne de commande.",
-                "Gestiona pools, discos y archivos mediante comandos."
+                "Create pools and check drive health from the menu bar.",
+                "Über die Menüleiste Pools anlegen und den Laufwerkszustand prüfen.",
+                "Créez des pools et vérifiez les disques depuis la barre des menus.",
+                "Crea pools y comprueba las unidades desde la barra de menús."
             )
         case .experimental:
             (
@@ -297,10 +297,10 @@ enum UIString {
             )
         case .chooseComponentsDetail:
             (
-                "Install Finder integration and choose which Terminal features you need.",
-                "Installiere die Finder-Integration und entscheide, welche Terminal-Funktionen du dazu benötigst.",
-                "Installez l’intégration au Finder et choisissez les fonctionnalités dont vous avez besoin dans le Terminal.",
-                "Instala la integración con Finder y elige las funciones que necesitas en Terminal."
+                "Install the app and choose whether to add the command-line tools.",
+                "Installiere die App und bei Bedarf die Kommandozeilenwerkzeuge.",
+                "Installez l’app et choisissez si vous souhaitez ajouter les outils en ligne de commande.",
+                "Instala la app y elige si quieres añadir las herramientas de línea de comandos."
             )
         case .appDetail:
             (
@@ -339,10 +339,10 @@ enum UIString {
             )
         case .pathDetail:
             (
-                "Adds the tools folder to the PATH in ~/.zprofile. Open a new Terminal window afterward.",
-                "Ergänzt den Werkzeugordner in ~/.zprofile. Öffne danach ein neues Terminalfenster.",
-                "Ajoute le dossier des outils au PATH dans ~/.zprofile. Ouvrez ensuite une nouvelle fenêtre du Terminal.",
-                "Añade la carpeta de herramientas al PATH en ~/.zprofile. Abre después una ventana nueva de Terminal."
+                "Adds the tools folder to PATH in ~/.zprofile for future shell sessions.",
+                "Ergänzt den Werkzeugordner im PATH in ~/.zprofile für künftige Shell-Sitzungen.",
+                "Ajoute le dossier des outils au PATH dans ~/.zprofile pour les futures sessions du shell.",
+                "Añade la carpeta de herramientas al PATH en ~/.zprofile para las próximas sesiones de shell."
             )
         case .ready:
             (

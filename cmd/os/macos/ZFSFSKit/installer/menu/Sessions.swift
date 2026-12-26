@@ -7,6 +7,13 @@ import OSLog
 import Security
 import Synchronization
 
+struct GUIProcessError: LocalizedError, Sendable {
+    let status: Int32?
+    let output: Data
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
 struct Tools: Sendable {
     let host: URL
     var cli: URL { host.appendingPathComponent("Contents/Helpers/FSKitCLI/zfs-fskit") }
@@ -110,33 +117,92 @@ struct Tools: Sendable {
         return result.output
     }
 
-    func runRenameCLI(_ arguments: [String]) throws {
-        let process = Process(), diagnostics = Pipe()
-        process.executableURL = cli
+    func runGUICLI(_ arguments: [String], onDiagnostic: (@Sendable (String) -> Void)? = nil) throws -> Data {
+        try Self.runGUIProcess(cli, arguments, onDiagnostic: onDiagnostic)
+    }
+
+    static func runGUIProcess(_ executable: URL, _ arguments: [String],
+                              onDiagnostic: (@Sendable (String) -> Void)? = nil) throws -> Data {
+        let process = Process(), report = Pipe(), diagnostics = Pipe()
+        process.executableURL = executable
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = report
         process.standardError = diagnostics
         try process.run()
-        let data = diagnostics.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            let summary: String
-            if process.terminationReason == .exit, process.terminationStatus == 125 {
-                summary = word("Die Datenträgerfreigabe ist fehlgeschlagen oder wurde abgebrochen.",
-                               "Drive authorization failed or was canceled.",
-                               "L’autorisation d’accès aux disques a échoué ou a été annulée.",
-                               "La autorización de acceso a las unidades falló o se canceló.")
-            } else {
-                summary = word("Die Pool-Umbenennung wurde nicht abgeschlossen.",
-                               "The pool rename could not be completed.",
-                               "Le changement de nom du pool n’a pas abouti.",
-                               "No se pudo completar el cambio de nombre del pool.")
-            }
-            let detail = String(decoding: data.suffix(4096), as: UTF8.self)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw PoolFailure(detail.isEmpty ? summary : summary + "\n\n" + detail)
+        let detail = Mutex(Data())
+        let readDiagnostics = DispatchWorkItem {
+            let data = (try? drainGUIOutput(diagnostics.fileHandleForReading, limit: 4096,
+                                           keepTail: true, onLine: onDiagnostic)) ?? Data()
+            detail.withLock { $0 = data }
         }
+        DispatchQueue.global(qos: .userInitiated).async(execute: readDiagnostics)
+        let output = Result { try drainGUIOutput(report.fileHandleForReading, limit: 65536, keepTail: false) }
+        process.waitUntilExit()
+        readDiagnostics.wait()
+        if process.terminationReason == .exit, process.terminationStatus == 0 { return try output.get() }
+        let status = process.terminationReason == .exit ? process.terminationStatus : nil
+        let text = detail.withLock { String(decoding: $0, as: UTF8.self) }
+        throw GUIProcessError(status: status, output: (try? output.get()) ?? Data(),
+                              reason: guiError(status: status, detail: text).reason)
+    }
+
+    static func drainGUIOutput(_ file: FileHandle, limit: Int, keepTail: Bool,
+                               onLine: (@Sendable (String) -> Void)? = nil) throws -> Data {
+        defer { try? file.close() }
+        var stored = Data()
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { Darwin.read(file.fileDescriptor, $0.baseAddress, $0.count) }
+            if count == 0 { return stored }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let chunk = Data(buffer.prefix(count))
+            if let onLine {
+                let offset = stored.lastIndex(of: 10).map { $0 + 1 } ?? stored.startIndex
+                let lines = (stored[offset...] + chunk).split(separator: 10, omittingEmptySubsequences: false)
+                for line in lines.dropLast() where line.count < 512 {
+                    if let text = String(bytes: line, encoding: .utf8) { onLine(text) }
+                }
+            }
+            if keepTail {
+                stored = Data((stored + chunk).suffix(limit))
+            } else {
+                stored.append(contentsOf: chunk.prefix(limit - stored.count))
+            }
+        }
+    }
+
+    static func guiError(status: Int32?, detail: String) -> PoolFailure {
+        let summary: String
+        if status == 125 {
+            summary = word("Die Datenträgerfreigabe ist fehlgeschlagen oder wurde abgebrochen.",
+                           "Drive authorization failed or was canceled.",
+                           "L’autorisation d’accès aux disques a échoué ou a été annulée.",
+                           "La autorización de acceso a las unidades falló o se canceló.")
+        } else {
+            summary = word("Der Vorgang konnte nicht abgeschlossen werden.",
+                           "The operation could not be completed.",
+                           "L’opération n’a pas abouti.",
+                           "No se pudo completar la operación.")
+        }
+        let report = status == 2 ? "" : guiDiagnosticDetail(detail)
+        return PoolFailure(report.isEmpty ? summary : summary + "\n\n" + report)
+    }
+
+    static func guiDiagnosticDetail(_ detail: String) -> String {
+        let invocations = #"\b(?:zpool|zfs)\s+(?:rename|replace|create|destroy|status|scrub|list|snapshot)\b|\bzfs-fskit(?:-disks)?\s+(?:\[?--|register|mount-instructions|serve-registered|status)|\bsudo\s+(?:--|/)|--[a-z][a-z-]+\b"#
+        return detail.split(whereSeparator: \.isNewline).compactMap { line in
+            let text = line.trimmingCharacters(in: .whitespaces)
+            let body = text.hasPrefix("zfs-fskit: ") ? String(text.dropFirst("zfs-fskit: ".count)) : text
+            let lower = body.lowercased()
+            guard !body.isEmpty, !lower.hasPrefix("usage:"), !lower.hasPrefix("verwendung:"),
+                  !lower.hasPrefix("verwende zfs-fskit"),
+                  lower.range(of: invocations, options: .regularExpression) == nil else { return nil }
+            return body
+        }.joined(separator: "\n")
     }
 
     // Finder may still be reconciling its sidebar when FSKit reports
@@ -144,6 +210,26 @@ struct Tools: Sendable {
     func refreshFinder(_ volume: Mounted) {
         guard (try? Mounted.all().contains(volume)) == true else { return }
         _ = try? capture(activator, ["refresh-finder", volume.pool, volume.path])
+    }
+}
+
+struct PoolScanProgress: Equatable, Sendable {
+    let resilvering: Bool
+    let examined: UInt64
+    let total: UInt64
+
+    static func parse(_ line: String, pool: String) -> PoolScanProgress? {
+        let prefix = pool + ": "
+        guard line.hasPrefix(prefix) else { return nil }
+        let fields = line.dropFirst(prefix.count).split(separator: " ")
+        guard fields.count == 9, fields[2] == "of", fields[4] == "bytes", fields[5] == "examined,",
+              fields[7] == "bytes", let examined = UInt64(fields[1]), let total = UInt64(fields[3]),
+              total > 0, examined <= total, UInt64(fields[6]) != nil else { return nil }
+        switch (fields[0], fields[8]) {
+        case ("resilver:", "resilvered"): return PoolScanProgress(resilvering: true, examined: examined, total: total)
+        case ("scrub:", "repaired"): return PoolScanProgress(resilvering: false, examined: examined, total: total)
+        default: return nil
+        }
     }
 }
 
@@ -195,9 +281,17 @@ struct Catalog: Sendable {
     let rows: [Row]
     let pending: [String:Pending]
     let options: [Partition]
+    let createRecoveries: [PoolRecord]
     static let base = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
         .appendingPathComponent("Library/Application Support/OpenZFS-FSKit")
     static let activityDir = base.appendingPathComponent(".menu")
+
+    init(rows: [Row], pending: [String: Pending], options: [Partition], createRecoveries: [PoolRecord] = []) {
+        self.rows = rows
+        self.pending = pending
+        self.options = options
+        self.createRecoveries = createRecoveries
+    }
 
     static func prepare() throws {
         for dir in [base,activityDir] {
@@ -226,6 +320,21 @@ struct Catalog: Sendable {
 
     static func statusFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".json") }
 
+    static func createRecoveryFile(_ pool: String) -> URL {
+        activityDir.appendingPathComponent(pool + ".create-recovery.json")
+    }
+
+    static func creationRecoveries() -> [PoolRecord] {
+        let suffix = ".create-recovery.json"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: activityDir.path)) ?? []
+        return names.sorted().compactMap { name in
+            guard name.hasSuffix(suffix) else { return nil }
+            let pool = String(name.dropLast(suffix.count))
+            guard nameOK(pool) else { return nil }
+            return try? read(createRecoveryFile(pool), as: PoolRecord.self).checked(pool)
+        }
+    }
+
     static func scan(choose: Bool = false, retryFor: String? = nil, startupFor: PoolRecord? = nil) throws -> Self {
         let drives: Inventory
         if let startupFor {
@@ -245,7 +354,8 @@ struct Catalog: Sendable {
                 else if errno != ENOENT { throw PoolFailure("pool.json") }
             }
         }
-        var used = Set<String>(), pending = [String:Pending]()
+        let createRecoveries = creationRecoveries()
+        var used = Set(createRecoveries.flatMap(\.members)), pending = [String:Pending]()
         let rows: [Row] = pools.sorted().map { pool in
             let folder = base.appendingPathComponent(pool)
             let path = folder.appendingPathComponent("pool.json")
@@ -294,7 +404,8 @@ struct Catalog: Sendable {
                        unregistered: !matches.isEmpty && !fm.fileExists(atPath: path.path),
                        devices: members?.devices ?? [:], suspect: members?.suspect ?? [], pendingRename: rename)
         }
-        return Catalog(rows: rows, pending: pending, options: drives.available(excluding: used))
+        return Catalog(rows: rows, pending: pending, options: drives.available(excluding: used),
+                       createRecoveries: createRecoveries)
     }
 
     static func checkRename(_ record: PoolRecord, to new: String, recovery: PoolRenameJournal?, finalize: Bool) throws {
@@ -379,31 +490,37 @@ struct Session {
         return service
     }
 
-    func connect(background: BootPlan? = nil) throws {
+    func connect(background: BootPlan? = nil, manualStartup: ((MountStartup) -> Void)? = nil) throws {
+        let manual = manualStartup != nil
         let bootLog = background.map { _ in Logger(subsystem: "org.openzfsonosx.fskit.boot", category: "session") }
         try checkAbsent()
         let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
-        let report: Data
-        if let background {
-            bootLog?.notice("Boot session checking pool status early=\(background.early, privacy: .public)")
-            guard background.record == record, background.installed else { throw PoolFailure("OpenZFS – configuration") }
-            report = try capture(BootPlan.broker, background.command("status"))
-            bootLog?.notice("Read-only pool status returned")
-        } else {
-            let authorization = try runForeground(sudo.path, ["-v"], capture: false)
-            guard authorization.status == 0 else { throw PoolFailure("sudo") }
-            report = try tools.runCLI(["zpool","status",pool], capture: true)
+        if !manual {
+            let report: Data
+            if let background {
+                bootLog?.notice("Boot session checking pool status early=\(background.early, privacy: .public)")
+                guard background.record == record, background.installed else { throw PoolFailure("OpenZFS – configuration") }
+                report = try capture(BootPlan.broker, background.command("status"))
+                bootLog?.notice("Read-only pool status returned")
+            } else {
+                let authorization = try runForeground(sudo.path, ["-v"], capture: false)
+                guard authorization.status == 0 else { throw PoolFailure("sudo") }
+                report = try tools.runCLI(["zpool","status",pool], capture: true)
+            }
+            let status = String(decoding: report, as: UTF8.self)
+            guard status.hasPrefix("\(pool) guid=\(record.guid) \(record.kind.rawValue)\nroot  ONLINE read=0 write=0 checksum=0\n"),
+                  status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == record.members.count,
+                  try tools.record(pool) == record else { throw PoolFailure(status) }
         }
-        let status = String(decoding: report, as: UTF8.self)
-        guard status.hasPrefix("\(pool) guid=\(record.guid) \(record.kind.rawValue)\nroot  ONLINE read=0 write=0 checksum=0\n"),
-              status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == record.members.count,
-              try tools.record(pool) == record else { throw PoolFailure(status) }
         try checkAbsent()
         let logURL = Catalog.activityDir.appendingPathComponent(UUID().uuidString + ".log")
         let fd = open(logURL.path, O_RDWR | O_EXCL | O_CREAT | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw PoolFailure("OpenZFS log") }
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? output.close(); try? FileManager.default.removeItem(at: logURL) }
+        // The worker retains the descriptor for diagnostics even if the menu
+        // exits. An interrupted one-time session leaves no named log behind.
+        if manual, unlink(logURL.path) != 0 { throw PoolFailure("OpenZFS log") }
         func recent(after offset: off_t = 0) -> String {
             var st = stat()
             guard fstat(fd,&st) == 0 else { return "" }
@@ -418,9 +535,14 @@ struct Session {
         }
         let priorLabel = tools.label(record)
         let service = Self.poolService()
-        service.executableURL = background == nil ? sudo : BootPlan.broker
-        service.arguments = background?.command("serve") ??
-            (["-n","--",tools.broker.path,"serve-checked",pool] + record.slots + [record.guid])
+        if manual {
+            service.executableURL = tools.cli
+            service.arguments = try Request.guiMountCommand(record: record)
+        } else {
+            service.executableURL = background == nil ? sudo : BootPlan.broker
+            service.arguments = background?.command("serve") ??
+                (["-n","--",tools.broker.path,"serve-checked",pool] + record.slots + [record.guid])
+        }
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
         service.standardError = output
@@ -442,15 +564,46 @@ struct Session {
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
         bootLog?.notice("Pool service started")
+        let stopping = Mutex(false)
+        let attached = Mutex<Mounted?>(nil)
+        let stop: DispatchSourceSignal?
+        if background != nil || manual {
+            let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+            source.setEventHandler {
+                stopping.withLock { $0 = true }
+                if let volume = attached.withLock({ $0 }),
+                   let current = (try? Mounted.all())?.first(where: { $0.pool == pool && $0.id == volume.id }) {
+                    try? current.eject()
+                }
+            }
+            source.resume()
+            stop = source
+        } else {
+            stop = nil
+        }
+        defer { stop?.cancel() }
+        func checkStopping() throws {
+            guard !stopping.withLock({ $0 }) else {
+                throw PoolFailure(word("Das Verbinden wurde abgebrochen.", "Connecting was canceled.",
+                                       "La connexion a été annulée.", "Se canceló la conexión."))
+            }
+        }
         var serving = false
         var problem: Error?
         do {
             let deadline = ProcessInfo.processInfo.systemUptime + 120
             var attempt = 0
             while !recent().split(separator:"\n").contains("Serving zfs://localhost/\(pool)") {
+                try checkStopping()
                 let running = service.isRunning
-                guard running, ProcessInfo.processInfo.systemUptime < deadline else {
+                // The system can wait for an administrator in one-time mode.
+                // Its CLI exits on authorization failure or cancellation.
+                guard running, manual || ProcessInfo.processInfo.systemUptime < deadline else {
                     if running { bootLog?.error("Timed out waiting for pool service to report Serving") }
+                    if manual {
+                        let status = service.terminationReason == .exit ? service.terminationStatus : nil
+                        throw Tools.guiError(status: status, detail: recent())
+                    }
                     throw PoolFailure("OpenZFS: " + recent())
                 }
                 Thread.sleep(forTimeInterval: Self.startupPollDelay(attempt: attempt))
@@ -462,6 +615,7 @@ struct Session {
             let healthDeadline = ProcessInfo.processInfo.systemUptime + 10
             attempt = 0
             while Activity.parseHealth(context, record: record) != "ONLINE", service.isRunning {
+                try checkStopping()
                 let remaining = healthDeadline - ProcessInfo.processInfo.systemUptime
                 guard remaining > 0 else { break }
                 Thread.sleep(forTimeInterval: min(Self.startupPollDelay(attempt: attempt), remaining))
@@ -473,24 +627,29 @@ struct Session {
                 throw PoolFailure(context)
             }
             bootLog?.notice("Pool service reported ONLINE")
+            try checkStopping()
             try checkAbsent()
+            if manual, try tools.record(pool) != record { throw PoolFailure("OpenZFS – configuration") }
             let path: String
             do {
                 let mode = background == nil ? "mount" : "mount-startup"
+                let args = [mode, "zfs://localhost/\(pool)"]
                 bootLog?.notice("Requesting FSKit mount")
-                let data = try capture(tools.activator, [mode,"zfs://localhost/\(pool)"])
+                let data = manual ? try Tools.runGUIProcess(tools.activator, args) : try capture(tools.activator, args)
                 path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
             } catch {
                 bootLog?.error("FSKit mount command failed")
                 // A late FSKit completion may already have published the volume.
                 let current = try Mounted.all()
-                guard background != nil, current.count == 1, current[0].pool == pool else { throw error }
+                guard background != nil || manual, current.count == 1, current[0].pool == pool else { throw error }
                 path = current[0].path
             }
             guard let volume = try Mounted.all().first(where: { $0.pool == pool && $0.path == path }) else {
                 bootLog?.error("FSKit mount verification failed")
                 throw PoolFailure("FSKit mount verification")
             }
+            attached.withLock { $0 = volume }
+            if stopping.withLock({ $0 }) { try? volume.eject(); try checkStopping() }
             if background != nil {
                 // Timestamp the successful mount before the separate launchd
                 // query, which may race with login or take time to return.
@@ -500,26 +659,14 @@ struct Session {
                 } else {
                     bootLog?.notice("FSKit mount verified gui_domain_available=unknown")
                 }
-            } else {
+            } else if !manual {
                 print(word("Terminal geöffnet lassen. Vor dem Trennen auswerfen und den Export abwarten.",
                            "Keep Terminal open. Eject and wait for export before disconnecting.",
                            "Gardez le Terminal ouvert. Éjectez le volume et attendez la fin de l’export.",
                            "Mantén Terminal abierto. Expulsa y espera a que termine la exportación."), path)
                 _ = try? capture(URL(fileURLWithPath:"/usr/bin/open"), [volume.path])
             }
-            // launchd sends SIGTERM on shutdown. Only detach this exact mount,
-            // without forcing it. Keep serving until the filesystem lets go.
-            let stop = background.map { _ in
-                let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
-                source.setEventHandler {
-                    if let current = (try? Mounted.all())?.first(where: { $0.pool == pool && $0.id == volume.id }) {
-                        try? current.eject()
-                    }
-                }
-                source.resume()
-                return source
-            }
-            defer { stop?.cancel() }
+            manualStartup?(.mounted)
             let refreshAfter = ProcessInfo.processInfo.systemUptime + 3
             var refreshed = background?.early == true
             var lastSize: off_t = 0, lastUpdate = Date.distantPast
@@ -556,10 +703,13 @@ struct Session {
                 }
                 Thread.sleep(forTimeInterval: 0.5)
             }
-        } catch { problem = error }
+        } catch {
+            problem = error
+            manualStartup?(.failed(error.localizedDescription))
+        }
         // Never stop the service with a possibly live mount on an error path.
-        if problem != nil {
-            print(problem!.localizedDescription)
+        if let problem {
+            if !manual { print(problem.localizedDescription) }
             while service.isRunning {
                 if let mounts = try? Mounted.all(), !mounts.contains(where: { $0.pool == pool }) { break }
                 Thread.sleep(forTimeInterval: 1)
@@ -603,6 +753,8 @@ struct Session {
             let offer = RenameOffer(record: record, label: label, timestamp: Date())
             try? JSONEncoder().encode(offer).write(to: RenameOffer.path(pool), options: .atomic)
         }
-        print("✓ \(pool) " + word("wurde exportiert.", "exported.", "exporté.", "exportado."))
+        if !manual {
+            print("✓ \(pool) " + word("wurde exportiert.", "exported.", "exporté.", "exportado."))
+        }
     }
 }

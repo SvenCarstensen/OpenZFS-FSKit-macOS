@@ -29,10 +29,10 @@ Before removing originals, [verify the copy and test a restore](tests/fskit/DATA
 3. In the OpenZFS menu, register an exported pool using its private
    `pool.json`, or choose **Create pool…**. The drive list shows which
    members are available and which layouts they support.
-4. Choose **Connect at startup…** on an exported pool, or **Mount…** to
-   set up or resume the background connection. Finder lists the volume
+4. Choose **Mount…** to connect the exported pool now, or **Connect at startup…**
+   to enable automatic mounting. Finder lists the volume
    under **Locations**.
-   One administrator approval authorizes that pool and its specific drives.
+   For automatic mounting, one administrator approval authorizes the specified pool and drives.
    A launch daemon starts the pool worker in the account's background
    session. It can attempt a mount before the graphical login once macOS
    has unlocked the startup disk and made FSKit and all drives available.
@@ -85,8 +85,8 @@ the CLI, preview with `zpool rename OLD NEW` and confirm with
 
 The menu also supports scrubs, root dataset snapshots, drive replacement
 and pool destruction. Disable automatic startup before changing pool identity
-or membership, destroying the pool or updating the software. Manual sessions
-and maintenance may open Terminal for authorization and progress. The bundled
+or membership, destroying the pool or updating the software. Pool actions run in the background. The menu displays their status, and macOS
+handles requests for administrator approval. The bundled
 commands implement a [subset of OpenZFS operations](cmd/os/macos/ZFSFSKit/installer/README.md#terminal).
 
 ## Build and test

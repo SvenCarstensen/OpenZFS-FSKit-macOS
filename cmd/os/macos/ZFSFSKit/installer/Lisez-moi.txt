@@ -22,9 +22,8 @@ Transférer et monter un pool existant
    Le volume apparaît dans la rubrique « Emplacements » du Finder. Vous pouvez aussi
    choisir « Afficher dans le Finder » dans le menu du pool.
 
-Terminal peut s’ouvrir pour l’enregistrement et la maintenance. Si macOS le demande,
-autorisez l’action en tant qu’administrateur local et gardez cette fenêtre ouverte
-jusqu’à la confirmation de la réussite de l’opération.
+Suivez l’enregistrement et la maintenance dans le menu OpenZFS. Si macOS
+demande l’accès aux disques, confirmez dans la fenêtre du système.
 
 Fermez les fichiers ouverts et éjectez le volume dans le Finder ou via « Éjecter… » dans
 le menu du pool. Attendez la fin de l’export avant de débrancher les disques. Éjectez
@@ -80,8 +79,8 @@ GPT vide de type ZFS, au moins aussi grande que l’ancienne. Choisissez
 « Reconstruire sur un disque de remplacement… », puis sélectionnez la partition
 préparée. « Vérifier seulement » lit les disques. Pour
 lancer la reconstruction puis le scrub, choisissez « Reconstruire… » et saisissez le
-nom du pool pour confirmer. Gardez les disques branchés, le Mac allumé et Terminal
-ouvert jusqu’à la confirmation de réussite.
+nom du pool pour confirmer. Gardez les disques branchés et le Mac allumé jusqu’à ce qu’OpenZFS confirme la fin
+de la reconstruction.
 
 Si le menu indique toujours « Remplacement en attente » après une reconstruction réussie,
 choisissez « Finaliser le remplacement… ». Cette commande vérifie l’état du pool en lecture

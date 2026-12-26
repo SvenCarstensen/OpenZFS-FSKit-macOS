@@ -1054,7 +1054,8 @@ show_vdev(nvlist_t *node, int level)
 
 static int
 run(const char *op, const char *pool, const char *const *paths, char **extra,
-    uint64_t bytes, uint64_t expected_guid, const char *create_layout)
+    uint64_t bytes, uint64_t expected_guid, const char *create_layout,
+    bool report_created_guid)
 {
 	int err;
 	uint64_t guid;
@@ -1162,6 +1163,8 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 			err = fskit_pool_wait(pool, ZPOOL_WAIT_RESILVER);
 	}
 	int export_err = fskit_pool_export(pool);
+	if (!err && !export_err && report_created_guid)
+		printf("OpenZFS-Created-GUID %llu\n", (unsigned long long)guid);
 	return (err ? err : export_err);
 }
 
@@ -1171,6 +1174,7 @@ static int
 disk_request(int argc, char **argv)
 {
 	bool image = !strcmp(argv[1], "--virtual-fds");
+	bool report_created_guid = !strcmp(argv[1], "--gui-create-fds");
 	if (argc < 12)
 		return (EINVAL);
 	const char *op = argv[2];
@@ -1190,6 +1194,7 @@ disk_request(int argc, char **argv)
 	    snapshot || destroy || checked;
 	int members = fskit_disk_member_count(argv + 4);
 	if (argc != 12 + extras || !members ||
+	    (report_created_guid && !create) ||
 	    (create && members < create->minimum_members) ||
 	    (!serving && !create && !snapshot && !checked && !rebuild && !plan &&
 	    !destroy && !rename && strcmp(op, "status") && strcmp(op, "scrub")) ||
@@ -1306,7 +1311,8 @@ disk_request(int argc, char **argv)
 				operation = "snapshot";
 			disk_fds = fds;
 			err = run(operation, argv[3], paths, argv + 12,
-			    0, expected_guid, create ? create->layout : NULL);
+			    0, expected_guid, create ? create->layout : NULL,
+			    report_created_guid);
 			disk_fds = NULL;
 		}
 		fskit_pool_fini();
@@ -1337,7 +1343,8 @@ main(int argc, char **argv)
 		return (1);
 	}
 	const char *op = argc > 1 ? argv[1] : "";
-	if (!strcmp(op, "--disk-fds") || !strcmp(op, "--virtual-fds")) {
+	if (!strcmp(op, "--disk-fds") || !strcmp(op, "--virtual-fds") ||
+	    !strcmp(op, "--gui-create-fds")) {
 		int rc = disk_request(argc, argv);
 		if (rc)
 			fprintf(stderr, "disk pool: %s (%d)\n", strerror(rc), rc);
@@ -1386,7 +1393,7 @@ main(int argc, char **argv)
 	int err = fskit_pool_init();
 	if (!err) {
 		err = run(op, argv[2], (const char *const *)&argv[3], argv + 7,
-		    bytes, 0, NULL);
+		    bytes, 0, NULL, false);
 		fskit_pool_fini();
 	}
 	if (err)

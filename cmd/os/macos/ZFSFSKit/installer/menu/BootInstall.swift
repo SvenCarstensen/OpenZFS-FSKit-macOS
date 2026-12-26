@@ -82,7 +82,7 @@ extension BootPlan {
             let from = contents.appendingPathComponent(path)
             guard from.resolvingSymlinksInPath().path == from.path else { throw PoolFailure("OpenZFS – file") }
             let digest = SHA256.hash(data: try Data(contentsOf: from)).map { String(format:"%02x", $0) }.joined()
-            let source = Request.quote(from.path)
+            let source = Self.shellQuote(from.path)
             lines += [
                 "test -f \(source) && test ! -L \(source) || exit 1",
                 "/bin/cat < \(source) > payload/\(path)",
@@ -90,8 +90,8 @@ extension BootPlan {
             ]
         }
         let requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and identifier "
-        let service = Request.quote(requirement + "\"\(identifier).pool\"")
-        let disks = Request.quote(requirement + "\"\(identifier).pool.disks\"")
+        let service = Self.shellQuote(requirement + "\"\(identifier).pool\"")
+        let disks = Self.shellQuote(requirement + "\"\(identifier).pool.disks\"")
         lines.append("""
             /usr/sbin/chown -R root:wheel payload
             /bin/chmod -RN payload
@@ -116,6 +116,10 @@ extension BootPlan {
             published=no
             """)
         return lines.joined(separator: "\n")
+    }
+
+    private static func shellQuote(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private static func authorize(_ script: String) throws {

@@ -13,12 +13,16 @@ struct PoolProposal: Equatable, Sendable {
               Set(drives.map(\.uuid)).count == drives.count,
               Set(drives.map(\.parent)).count == drives.count,
               drives.allSatisfy(catalog.options.contains),
+              !catalog.createRecoveries.contains(where: {
+                  $0.pool.caseInsensitiveCompare(name) == .orderedSame
+              }),
               !catalog.rows.contains(where: {
                   $0.pool.caseInsensitiveCompare(name) == .orderedSame || $0.mismatch ||
                   ($0.record == nil && !$0.unregistered)
               }) else { return false }
         let taken = Set(catalog.rows.flatMap { $0.record?.members ?? [] } +
-                        catalog.pending.values.flatMap { $0.target.members })
+                        catalog.pending.values.flatMap { $0.target.members } +
+                        catalog.createRecoveries.flatMap(\.members))
         return taken.isDisjoint(with: drives.map(\.uuid))
     }
 }

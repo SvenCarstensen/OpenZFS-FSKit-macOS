@@ -255,10 +255,10 @@ enum EngineMessage: CaseIterable, Sendable {
             ("PATH in ~/.zprofile ergänzen …", "Updating PATH in ~/.zprofile…",
              "Mise à jour de PATH dans ~/.zprofile…", "Actualizando PATH en ~/.zprofile…")
         case .restartTerminal:
-            ("Öffne ein neues Terminal-Fenster, damit die PATH-Erweiterung wirksam wird.",
-             "Open a new Terminal window to use the updated PATH.",
-             "Ouvrez une nouvelle fenêtre de Terminal pour utiliser la variable PATH mise à jour.",
-             "Abre una ventana nueva de Terminal para usar la variable PATH actualizada.")
+            ("Der aktualisierte PATH gilt für neue Shell-Sitzungen.",
+             "New shell sessions use the updated PATH.",
+             "Les nouvelles sessions du shell utilisent le PATH mis à jour.",
+             "Las nuevas sesiones de shell usarán el PATH actualizado.")
         case .progressDone:
             ("Installation abgeschlossen.", "Installation complete.", "Installation terminée.", "Instalación completada.")
         case .incompleteRollback:

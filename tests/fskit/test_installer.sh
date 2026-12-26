@@ -9,8 +9,19 @@ tests/fskit/test_installer_cli.sh
 tests/fskit/test_menu.sh
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -target arm64-apple-macos27.0 -typecheck "$work"/menu/*.swift "$work/EngineStrings.swift" "$work/Foreground.swift" "$work/Compression.swift"
+fixture=$(mktemp -d /tmp/openzfs-installer-tests.XXXXXXXX)
+cleanup() {
+    if [ -f "$fixture/installer" ]; then /bin/unlink "$fixture/installer"; fi
+    rmdir "$fixture"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
-    -target arm64-apple-macos27.0 -typecheck "$work"/*.swift
+    -target arm64-apple-macos27.0 "$work"/*.swift -o "$fixture/installer"
+if /usr/bin/strings "$fixture/installer" | /usr/bin/grep -Eq 'com\.apple\.Terminal|/Terminal\.app(/|$)|^\.command$'; then
+    echo "The installer must launch GUI actions without Terminal or command scripts." >&2
+    exit 1
+fi
 python3 -B scripts/fskit-installer.py --help >/dev/null
 python3 -B - <<'PY'
 from pathlib import Path

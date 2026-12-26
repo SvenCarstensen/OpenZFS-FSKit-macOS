@@ -13,6 +13,7 @@ struct OpenZFSMenu {
             do {
                 switch arguments.first {
                 case "--action": try Request.run(Array(arguments.dropFirst()))
+                case "--mount-session": try Request.runManualMount(Array(arguments.dropFirst()))
                 case "--boot-mount": try BootPlan.run(Array(arguments.dropFirst()))
                 case "--list-registered-pools" where arguments.count == 1:
                     try Tools.installed.verify()
@@ -33,7 +34,7 @@ struct OpenZFSMenu {
                 }
                 exit(0)
             } catch {
-                FileHandle.standardError.write(Data(("✗ " + error.localizedDescription + "\n").utf8))
+                try? FileHandle.standardError.write(contentsOf: Data(("✗ " + error.localizedDescription + "\n").utf8))
                 exit(1)
             }
         }
@@ -64,6 +65,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastScan = Date.distantPast
     private var detailsWindow: NSWindow?
     private var creationWindow: NSWindow?
+    private var creationRecovery = [String: PoolRecord]()
     private var selectedPool: String?
     private var sidebarVolume: (mount: Mounted, label: String?)?
     private var bootSetup = false
@@ -71,7 +73,16 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var cancelTitle: String { word("Abbrechen","Cancel","Annuler","Cancelar") }
     private var nextTitle: String { word("Weiter","Continue","Continuer","Continuar") }
     private var warning: Bool {
-        failure != nil || catalog?.rows.contains(where: \.warning) == true || catalog?.pending.isEmpty == false
+        failure != nil || catalog?.rows.contains(where: \.warning) == true || catalog?.pending.isEmpty == false ||
+            catalog?.createRecoveries.isEmpty == false || !creationRecovery.isEmpty
+    }
+
+    private var pendingCreations: [PoolRecord] {
+        let saved = catalog?.createRecoveries ?? []
+        let unsaved = creationRecovery.values.filter { record in
+            !saved.contains { $0.pool.caseInsensitiveCompare(record.pool) == .orderedSame }
+        }
+        return (saved + unsaved).sorted { $0.pool < $1.pool }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -194,7 +205,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }.value
         tools.refreshFinder(volume)
         guard try Mounted.all().contains(volume),
-              NSWorkspace.shared.open(URL(fileURLWithPath: volume.path)) else {
+              NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: volume.path) else {
             throw PoolFailure(word("Volume nicht verfügbar.", "Volume unavailable.",
                                    "Volume indisponible.", "Volumen no disponible."))
         }
@@ -259,6 +270,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 entry.submenu = child
                 entry.isEnabled = true
                 populate(child,row,pending)
+            }
+            for record in pendingCreations {
+                let conflict = catalog.rows.contains {
+                    $0.pool.caseInsensitiveCompare(record.pool) == .orderedSame &&
+                        ($0.mount != nil || $0.pendingRename != nil || $0.record != record)
+                }
+                add(menu, word("\(record.pool) registrieren…", "Register \(record.pool)…",
+                               "Enregistrer \(record.pool)…", "Registrar \(record.pool)…"),
+                    "exclamationmark.triangle", enabled: !conflict && !bootSetup) { [weak self] in
+                    try await self?.recoverCreatedPool(record)
+                }
             }
         } else {
             add(menu, word("Laufwerke werden geprüft …","Checking drives…","Vérification des disques…","Comprobando discos…"))
@@ -339,13 +361,46 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bootSetup = true
         Task {
             defer { bootSetup = false; refresh() }
+            let progress = progressWindow(record.pool, text: disable ? word(
+                "Autostart wird deaktiviert…", "Disabling automatic startup…",
+                "Désactivation du démarrage automatique…", "Desactivando el inicio automático…") : word(
+                "Autostart wird eingerichtet…", "Setting up automatic startup…",
+                "Configuration du démarrage automatique…", "Configurando el inicio automático…"))
             do {
+                defer { progress.close() }
                 try await Task.detached(priority: .userInitiated) {
                     let plan = BootPlan(record)
                     if disable { try plan.disable() } else { try plan.enable() }
                 }.value
             } catch { show(record.pool, error.localizedDescription) }
         }
+    }
+
+    private func mount(_ record: PoolRecord, usingStartup configured: Bool) async throws {
+        let progress = progressWindow(record.pool, text: word("Pool wird verbunden…", "Connecting the pool…",
+                                      "Connexion du pool…", "Conectando el pool…"))
+        if configured {
+            defer { progress.close() }
+            try await Task.detached(priority: .userInitiated) { try BootPlan(record).reconnect() }.value
+            return
+        }
+        let outcome: MountStartup
+        let worker: ManualMount
+        do {
+            defer { progress.close() }
+            worker = try await Task.detached(priority: .userInitiated) { try ManualMount.start(record) }.value
+            outcome = await Task.detached(priority: .userInitiated) { worker.waitForStartup() }.value
+        }
+        Task { [weak self] in
+            let failure = await Task.detached(priority: .utility) { worker.waitForExport() }.value
+            guard let self else { return }
+            self.refresh()
+            if case .mounted = outcome, let failure {
+                NSApp.activate()
+                self.show(record.pool, failure.localizedDescription)
+            }
+        }
+        if case .failed(let reason) = outcome { throw PoolFailure(reason) }
     }
 
     private var renameTitle: String {
@@ -538,24 +593,136 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                    "Comprobando y finalizando el cambio de nombre…") :
             word("Pool wird geprüft und umbenannt…", "Checking and renaming the pool…",
                  "Vérification et changement de nom du pool…", "Comprobando y cambiando el nombre del pool…")
+        return progressWindow(target, text: text)
+    }
+
+    private func progressWindow(_ title: String, text: String, label: NSTextField? = nil) -> NSWindow {
         let spinner = NSProgressIndicator()
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.startAnimation(nil)
-        let stack = NSStackView(views: [spinner, NSTextField(labelWithString: text)])
+        let stack = NSStackView(views: [spinner, label ?? NSTextField(labelWithString: text)])
         stack.alignment = .centerY
         stack.spacing = 12
         let size = stack.fittingSize
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: size.width + 48, height: size.height + 40),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.title = target
+        window.title = title
         stack.setFrameOrigin(NSPoint(x: 24, y: 20))
         stack.setFrameSize(size)
         window.contentView?.addSubview(stack)
         window.center()
         window.makeKeyAndOrderFront(nil)
         return window
+    }
+
+    private static func showScanProgress(_ update: PoolScanProgress, in label: NSTextField, window: NSWindow) {
+        guard window.isVisible, let stack = label.superview as? NSStackView,
+              let examined = Int64(exactly: update.examined), let total = Int64(exactly: update.total) else { return }
+        let phase = update.resilvering ?
+            word("Wiederaufbau", "Rebuild", "Reconstruction", "Reconstrucción") :
+            word("Datenprüfung", "Scrub", "Vérification des données", "Verificación de datos")
+        let scannedSize = ByteCountFormatter.string(fromByteCount: examined, countStyle: .file)
+        let totalSize = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+        label.stringValue = "\(phase) · \(scannedSize) / \(totalSize)"
+        let size = stack.fittingSize
+        let width = max(window.contentView?.bounds.width ?? 0, size.width + 48)
+        window.setContentSize(NSSize(width: width, height: size.height + 40))
+        stack.setFrameSize(size)
+    }
+
+    private func maintenance(_ args: [String], expecting record: PoolRecord? = nil,
+                             recheck: (@Sendable () throws -> Void)? = nil) async throws {
+        let operation = args[0], pool = args[1]
+        let text: String
+        switch operation {
+        case "create": text = word("Pool wird angelegt…", "Creating the pool…", "Création du pool…", "Creando el pool…")
+        case "destroy": text = word("Pool wird gelöscht…", "Destroying the pool…", "Suppression du pool…", "Eliminando el pool…")
+        case "register-config", "register-created":
+            text = word("Pool wird registriert…", "Registering the pool…",
+                        "Enregistrement du pool…", "Registrando el pool…")
+        case "scrub": text = word("Datenprüfung läuft…", "Scrubbing the pool…", "Vérification des données…", "Verificando los datos…")
+        case "snapshot": text = word("Snapshot wird angelegt…", "Creating the snapshot…",
+                                     "Création de l’instantané…", "Creando la instantánea…")
+        case "replace": text = word("Laufwerk wird wiederaufgebaut…", "Rebuilding the drive…",
+                                    "Reconstruction du disque…", "Reconstruyendo la unidad…")
+        default: text = word("Pool und Laufwerke werden geprüft…", "Checking the pool and drives…",
+                             "Vérification du pool et des disques…", "Comprobando el pool y las unidades…")
+        }
+        let label = NSTextField(labelWithString: text)
+        let progress = progressWindow(pool, text: text, label: label)
+        let report: String
+        do {
+            defer { progress.close() }
+            report = try await Task.detached(priority: .userInitiated) {
+                try Request.runGUI(args, expecting: record, recheck: recheck, progress: { update in
+                    Task { @MainActor in Self.showScanProgress(update, in: label, window: progress) }
+                })
+            }.value
+        } catch {
+            if ["plan", "replace", "finalize"].contains(operation),
+               await Task.detached(priority: .utility, operation: {
+                   (try? Catalog.scan().pending[pool]) != nil
+               }).value {
+                let recovery = word("Der Austausch ist weiterhin offen. Nutze im Pool-Menü „Wiederaufbau abschließen…“ oder versuche den Wiederaufbau mit derselben Ersatzpartition erneut.",
+                                    "The replacement is still pending. Use Finalize replacement… in the pool menu or retry with the same replacement partition.",
+                                    "Le remplacement est toujours en attente. Choisissez « Finaliser le remplacement… » ou recommencez avec la même partition.",
+                                    "La sustitución sigue pendiente. Usa «Finalizar sustitución…» o vuelve a intentarlo con la misma partición.")
+                throw PoolFailure(error.localizedDescription + "\n\n" + recovery)
+            }
+            throw error
+        }
+        var result = word("Vorgang abgeschlossen.", "Completed.", "Opération terminée.", "Operación completada.")
+        if operation == "status" {
+            result = report
+        } else if operation == "register-config" || operation == "register-created" {
+            result = word("Der Pool wurde lokal registriert.", "The pool was registered on this Mac.",
+                          "Le pool a été enregistré sur ce Mac.", "El pool se ha registrado en este Mac.")
+        } else if operation == "plan" {
+            result = word("Der Austauschplan wurde geprüft.", "The replacement plan was checked.",
+                          "Le plan de remplacement a été vérifié.", "Se ha comprobado el plan de sustitución.")
+        } else if operation == "replace",
+                  await Task.detached(priority: .utility, operation: {
+                      (try? Catalog.scan().pending[pool]) != nil
+                  }).value {
+            result = word("Der Wiederaufbau wurde geprüft. Schließe die Registrierung mit „Wiederaufbau abschließen…“ ab.",
+                          "The rebuild was verified. Choose Finalize replacement… to complete registration.",
+                          "La reconstruction a été vérifiée. Choisissez « Finaliser le remplacement… » pour terminer l’enregistrement.",
+                          "Se ha comprobado la reconstrucción. Selecciona «Finalizar sustitución…» para completar el registro.")
+        }
+        show(pool, result)
+    }
+
+    private func recoverCreatedPool(_ record: PoolRecord, detail: String? = nil, saved: Bool = true) async throws {
+        let conflict = await Task.detached(priority: .utility) {
+            Catalog.creationRecoveries().contains {
+                $0.pool.caseInsensitiveCompare(record.pool) == .orderedSame && $0 != record
+            }
+        }.value
+        guard !conflict else {
+            throw PoolFailure(word("Für diesen Poolnamen wurde eine andere Wiederaufnahme gespeichert.",
+                                   "A different registration is awaiting recovery for this pool name.",
+                                   "Un autre enregistrement est en attente pour ce nom de pool.",
+                                   "Hay otro registro pendiente para este nombre de pool."))
+        }
+        let prompt = NSAlert()
+        prompt.messageText = record.pool
+        let next = word("Der Pool wurde angelegt. Prüfe seine Laufwerke erneut und schließe die lokale Registrierung ab.",
+                        "The pool was created. Verify its drives again and complete its local registration.",
+                        "Le pool a été créé. Vérifiez à nouveau ses disques et terminez l’enregistrement local.",
+                        "El pool se ha creado. Comprueba de nuevo las unidades y completa el registro local.")
+        let unsaved = word("Die Wiederaufnahme konnte nicht dauerhaft gespeichert werden. Sie steht bis zum Beenden des Menüs zur Verfügung.",
+                           "The recovery could not be saved. You can resume until you quit the menu.",
+                           "La reprise n’a pas pu être enregistrée. Elle reste possible jusqu’à la fermeture du menu.",
+                           "No se pudo guardar la recuperación. Puedes reanudarla hasta que cierres el menú.")
+        prompt.informativeText = [detail, next, "GUID \(record.guid)\n\n" + record.members.joined(separator: "\n"),
+                                  saved ? nil : unsaved].compactMap { $0 }.joined(separator: "\n\n")
+        prompt.addButton(withTitle: word("Registrieren", "Register", "Enregistrer", "Registrar"))
+        prompt.addButton(withTitle: cancelTitle)
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        try await maintenance(["register-created", record.pool], expecting: record)
+        creationRecovery.removeValue(forKey: record.pool)
     }
 
     private func populate(_ sub: NSMenu, _ row: Row, _ pending: Pending?) {
@@ -568,7 +735,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 try await self?.renameVolume(volume)
             }
             add(sub,word("Auswerfen…","Eject…","Éjecter…","Expulsar…"),"eject") { [weak self] in
-                try volume.eject()
+                try await Task.detached(priority: .userInitiated) { try volume.eject() }.value
                 self?.show(name,word("Der Pool wird exportiert. Trenne das Gehäuse erst, wenn im Menü „Ausgeworfen“ steht und keine Warnung angezeigt wird.",
                     "Exporting the pool. Wait for Unmounted with no warnings in the menu before unplugging.",
                     "Exportation en cours. Avant de débrancher, attendez que le menu affiche « Démonté » sans avertissement.",
@@ -598,8 +765,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let configured = plan.installed
         if row.mount == nil {
             add(sub,word("Verbinden…","Mount…","Monter…","Montar…"),"externaldrive.badge.plus",enabled:all && !bootSetup) { [weak self] in
-                if configured { try plan.reconnect() }
-                else { self?.startup(record) }
+                try await self?.mount(record, usingStartup: configured)
             }
         }
         let toggleTitle = configured ?
@@ -620,20 +786,20 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(sub, renameTitle, "pencil", enabled: all && !bootSetup) { [weak self] in try await self?.renamePool(record) }
         sub.addItem(.separator())
         add(sub,word("Status prüfen…","Check status…","Vérifier l’état…","Comprobar estado…"),
-            "checkmark.shield",enabled:all) { try await Request.launch(["status",name]) }
+            "checkmark.shield",enabled:all) { [weak self] in try await self?.maintenance(["status",name], expecting: record) }
         add(sub,word("Daten prüfen (Scrub)…","Scrub pool…","Vérifier les données (scrub)…","Verificar datos (scrub)…"),
-            "stethoscope",enabled:all) { try await Request.launch(["scrub",name]) }
+            "stethoscope",enabled:all) { [weak self] in try await self?.maintenance(["scrub",name], expecting: record) }
         add(sub,word("Snapshot anlegen…","Create snapshot…","Créer un instantané…","Crear instantánea…"),
             "camera",enabled:all) { [weak self] in
             if let label = self?.input("Snapshot · \(name)", "Snapshot", initial:"snapshot-\(Int(Date().timeIntervalSince1970))") {
-                try await Request.launch(["snapshot",name,label])
+                try await self?.maintenance(["snapshot",name,label], expecting: record)
             }
         }
         if let pending {
             let pair = [pending.original.members[pending.slot],pending.target.members[pending.slot]]
             add(sub,word("Wiederaufbau abschließen…","Finalize replacement…","Finaliser le remplacement…","Finalizar sustitución…"),
-                "checkmark.circle",enabled:idle) {
-                try await Request.launch(["finalize",name] + pair)
+                "checkmark.circle",enabled:idle) { [weak self] in
+                try await self?.maintenance(["finalize",name] + pair, expecting: record)
             }
         }
         add(sub,word("Auf Ersatzlaufwerk wiederaufbauen…","Rebuild on replacement drive…","Reconstruire sur un disque de remplacement…",
@@ -654,7 +820,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                "Les données et instantanés de ce pool seront perdus. Les tables de partition seront conservées.",
                                "Se perderán todos los datos y las instantáneas de este pool. Se conservan las tablas de particiones.")
             if self?.confirm(name,message + "\n\nGUID \(record.guid)\n" + record.members.joined(separator:"\n")) == true {
-                try await Request.launch(["destroy",name,record.guid])
+                try await self?.maintenance(["destroy",name,record.guid], expecting: record)
             }
         }
     }
@@ -750,7 +916,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         model.proceed = { [weak self, weak window, weak model] proposed in
             guard let self, let window, let model, window.isVisible, !self.performingJob else { return }
             self.performingJob = true
-            defer { self.performingJob = false }
+            defer { self.performingJob = false; self.refresh() }
+            guard !self.pendingCreations.contains(where: {
+                $0.pool.caseInsensitiveCompare(proposed.name) == .orderedSame ||
+                    !Set($0.members).isDisjoint(with: proposed.drives.map(\.uuid))
+            }) else {
+                self.show(proposed.name, word("Schließe zuerst die offene Pool-Registrierung ab.",
+                                               "Complete the pending pool registration first.",
+                                               "Terminez d’abord l’enregistrement du pool en attente.",
+                                               "Completa primero el registro pendiente del pool."))
+                return
+            }
             let message = word("Diese Laufwerke werden für den neuen Pool initialisiert. Vorhandene Daten können verloren gehen.",
                                "These drives will be initialized for the new pool. Existing data may be lost.",
                                "Ces disques seront initialisés pour le nouveau pool. Les données existantes risquent d’être perdues.",
@@ -761,16 +937,28 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 proposed.drives.map(\.description).joined(separator: "\n") + "\n\n" + message
             guard self.confirm(proposed.name, detail) else { return }
             do {
-                try await Request.launch(["create", proposed.name, proposed.layout.rawValue.lowercased()] +
-                                         proposed.drives.map(\.uuid)) {
-                    guard window.isVisible else { throw CancellationError() }
-                    guard proposed == model.proposal, proposed.matches(try Catalog.scan(choose:true)) else {
-                        throw PoolFailure(self.noCandidate)
+                guard window.isVisible, proposed == model.proposal else { return }
+                let unavailable = self.noCandidate
+                try await self.maintenance(["create", proposed.name, proposed.layout.rawValue.lowercased()] +
+                                           proposed.drives.map(\.uuid)) {
+                    guard proposed.matches(try Catalog.scan(choose: true)) else {
+                        throw PoolFailure(unavailable)
                     }
                 }
                 window.close()
             } catch {
-                if window.isVisible { self.show(proposed.name, error.localizedDescription) }
+                if let failure = error as? GUIProcessError,
+                   let record = Request.creationRecoveryRecord(failure, proposal: proposed) {
+                    self.creationRecovery[record.pool] = record
+                    let saved = await Task.detached(priority: .utility) {
+                        (try? Request.rememberCreateRecovery(record)) != nil
+                    }.value
+                    window.close()
+                    do { try await self.recoverCreatedPool(record, detail: failure.localizedDescription, saved: saved) }
+                    catch { self.show(record.pool, error.localizedDescription) }
+                } else {
+                    self.show(proposed.name, error.localizedDescription)
+                }
             }
         }
         creationWindow = window
@@ -782,16 +970,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard row.missing.count == 1, let old = row.missing.first, let i = record.members.firstIndex(of:old) else { return }
         let slot = i + 1
         let title = row.pool + " · " + word("Laufwerk \(slot)", "Drive \(slot)", "Disque \(slot)", "Unidad \(slot)")
-        func candidates() throws -> [Partition] {
+        let unavailable = noCandidate
+        let candidates: @Sendable () throws -> [Partition] = {
             let current = try Catalog.scan(choose: true, retryFor: row.pool)
             guard !BootPlan(record).installed, current.pending[row.pool] == pending,
                   current.rows.contains(where: {
                       $0.record == record && $0.mount == nil && $0.missing == [old] &&
                           !$0.mismatch && $0.activity?.active != true
-                  }) else { throw PoolFailure(noCandidate) }
+                  }) else { throw PoolFailure(unavailable) }
             return current.options.filter { $0.size >= record.sizes[i] }
         }
-        let options = try candidates()
+        let options = try await Task.detached(priority: .userInitiated, operation: candidates).value
         let replacement: Partition
         if let pending {
             guard pending.slot == i, pending.original == record, let target = options.first(where: {
@@ -803,15 +992,15 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             replacement = selected[0]
         }
         func launch(_ operation: String) async throws {
-            try await Request.launch([operation, row.pool, old, replacement.uuid]) {
-                guard try candidates().contains(replacement) else { throw PoolFailure(noCandidate) }
+            try await maintenance([operation, row.pool, old, replacement.uuid], expecting: record) {
+                guard try candidates().contains(replacement) else { throw PoolFailure(unavailable) }
             }
         }
         let new = replacement.uuid
-        let message = word("Die neue Partition wird nach erfolgreicher Prüfung überschrieben. Während des Wiederaufbaus weder Terminal schließen noch das Gehäuse trennen.",
-                           "The new partition will be overwritten after checks pass. Keep Terminal open and the enclosure connected during rebuild.",
-                           "La nouvelle partition sera écrasée après vérification. Gardez Terminal ouvert et le boîtier branché pendant la reconstruction.",
-                           "Se sobrescribirá la nueva partición tras verificarla. Mantén Terminal abierto y la caja conectada durante la reconstrucción.")
+        let message = word("Die neue Partition wird nach erfolgreicher Prüfung überschrieben. Halte den Mac eingeschaltet und das Gehäuse während des Wiederaufbaus verbunden.",
+                           "The new partition will be overwritten after checks pass. Keep the Mac powered on and the enclosure connected during rebuild.",
+                           "La nouvelle partition sera écrasée après vérification. Gardez le Mac allumé et le boîtier branché pendant la reconstruction.",
+                           "Se sobrescribirá la nueva partición tras verificarla. Mantén el Mac encendido y la caja conectada durante la reconstrucción.")
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = "\(old)\n→ \(new)\n\n" + message
@@ -853,7 +1042,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle:word("Übernehmen","Register","Enregistrer","Registrar"))
         alert.addButton(withTitle:cancelTitle)
         if alert.runModal() == .alertFirstButtonReturn {
-            try await Request.launch(["register-config",record.pool,url.path])
+            // Pass the exact registration shown in the confirmation even
+            // if the selected source file changes while an alert is open.
+            let staged = try await Task.detached(priority: .userInitiated) { try Request.stageConfig(data) }.value
+            defer { _ = unlink(staged.path) }
+            try await maintenance(["register-config", record.pool, staged.path])
         }
     }
 }

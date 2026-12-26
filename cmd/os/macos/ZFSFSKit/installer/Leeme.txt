@@ -22,9 +22,8 @@ Trasladar y montar un pool existente
    El volumen aparece bajo «Ubicaciones» en el Finder. También puedes elegir
    «Abrir en Finder» en el menú del pool.
 
-Terminal puede abrirse durante el registro y el mantenimiento. Si macOS lo solicita,
-autoriza la acción como administrador local y mantén abierta la ventana hasta que se
-confirme que la operación ha terminado correctamente.
+Sigue el registro y el mantenimiento en el menú de OpenZFS. Si macOS solicita
+acceso a las unidades, confírmalo en el diálogo del sistema.
 
 Cierra los archivos abiertos y expulsa el volumen en el Finder o con «Expulsar…» en el menú
 del pool. Espera a que termine la exportación antes de desconectar las unidades. Expulsa
@@ -77,8 +76,8 @@ vacía de tipo ZFS del mismo tamaño que la antigua o mayor. Elige
 «Reconstruir en una unidad de repuesto…» y selecciona la partición de repuesto.
 «Solo comprobar» lee las unidades. Para iniciar
 la reconstrucción y el scrub posterior, elige «Reconstruir…» y confirma con el nombre
-del pool. Mantén las unidades conectadas, el Mac encendido y Terminal abierto hasta
-que se confirme que la operación ha terminado correctamente.
+del pool. Mantén las unidades conectadas y el Mac encendido hasta que OpenZFS confirme
+que la reconstrucción ha terminado.
 
 Si el menú sigue mostrando «Sustitución pendiente» tras una reconstrucción satisfactoria,
 elige «Finalizar sustitución…». Esta acción verifica el pool en modo de solo lectura y

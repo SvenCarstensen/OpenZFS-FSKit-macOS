@@ -92,8 +92,9 @@ private func testLayouts() throws {
             let data = try JSONEncoder().encode(record)
             let decoded = try JSONDecoder().decode(PoolRecord.self, from: data).checked(pool)
             try require(decoded == record && decoded.kind == layout, "preserve \(argument) in the registration")
-            try require(try Request.command(request) == ["zpool", "create", pool, argument] + record.members + ["--confirm-create"],
-                        "pass explicit \(argument) and the ordered UUIDs to the CLI")
+            let arguments = ["zpool", "create", pool, argument] + record.members + ["--confirm-create"]
+            try require(try Request.command(request) == arguments && Request.guiCommand(request) == ["--gui"] + arguments,
+                        "pass explicit \(argument) and the ordered UUIDs to the verified CLI")
             let slots = record.members + Array(repeating: ".", count: 4 - count)
             let plan = BootPlan(record)
             try require(plan.listenerArguments == [BootPlan.broker.path, "--boot-listener", String(getuid()), pool, guid] + slots,
@@ -1206,12 +1207,12 @@ private func testBootMarkerFile() throws {
     }
 }
 
-private func testRequests() throws {
+private func testRequests(_ record: PoolRecord) throws {
     let ordered = [members[2], members[0], members[3], members[1]]
     let old = members[2]
     let replacement = "A0000000-0000-4000-8000-000000000005"
     let renamed = "New_pool.1"
-    let path = "/tmp/OpenZFS menu/O'Reilly & notes.json"
+    let path = #"/tmp/OpenZFS menu/O'Reilly & $HOME [archive] \notes.json"#
     let commands = [
         (["status", pool], ["zpool", "status", pool]),
         (["scrub", pool], ["zpool", "scrub", pool]),
@@ -1227,13 +1228,39 @@ private func testRequests() throws {
     ]
     for (request, expected) in commands {
         try require(try Request.command(request) == expected, "wrong command for \(request)")
+        let gui: [String]
+        switch request[0] {
+        case "rename": gui = ["zpool", "rename", pool, renamed, "--gui-confirm-rename", guid]
+        case "finish-rename": gui = ["zpool", "rename", pool, renamed, "--gui-finalize", guid]
+        default: gui = ["--gui"] + expected
+        }
+        try require(try Request.guiCommand(request) == gui,
+                    "the graphical operation must pass the validated arguments directly: \(request)")
     }
     for (finalize, flag) in [(false, "--gui-confirm-rename"), (true, "--gui-finalize")] {
         let command = try Request.renameCommand(old: pool, new: renamed, guid: guid, finalize: finalize)
         try require(command == ["zpool", "rename", pool, renamed, flag, guid], "wrong GUI rename command")
     }
     try Request.validate(["mount", pool])
-    try require((try? Request.command(["mount", pool])) == nil, "mount uses its own request handler")
+    try require((try? Request.command(["mount", pool])) == nil &&
+                (try? Request.guiCommand(["mount", pool])) == nil, "mount uses its own request handler")
+    let bound = [
+        (try Request.guiMountCommand(record: record), ["serve-registered", pool, guid]),
+        (try Request.guiCommand(["scrub", pool], expecting: record), ["zpool", "scrub", pool]),
+        (try Request.guiCommand(["status", pool], expecting: record), ["zpool", "status", pool]),
+        (try Request.guiCommand(["replace", pool, old, replacement], expecting: record),
+         ["zpool", "replace", pool, old, replacement, "--confirm-replace"]),
+        (try Request.guiCommand(["register-created", pool], expecting: record), ["register-created"]),
+    ]
+    for (command, operation) in bound {
+        try require(command.count == operation.count + 3 && Array(command.prefix(2)) == ["--gui", "--expect-record"] &&
+                    Array(command.dropFirst(3)) == operation, "bind the graphical command to the selected registration")
+        try require(try JSONDecoder().decode(PoolRecord.self, from: Data(command[2].utf8)) == record,
+                    "the graphical command must bind the full registration, including the UUIDs and sizes")
+    }
+    let invalidRecord = PoolRecord(pool: pool, members: members, sizes: record.sizes, guid: "0")
+    try require((try? Request.guiMountCommand(record: invalidRecord)) == nil,
+                "reject an invalid registration before launching a GUI mount")
 
     let metacharacters = "; echo menu-test"
     var invalid = [
@@ -1286,16 +1313,101 @@ private func testRequests() throws {
         ]
     }
     for request in invalid {
-        try require((try? Request.validate(request)) == nil && (try? Request.command(request)) == nil,
+        try require((try? Request.validate(request)) == nil && (try? Request.command(request)) == nil &&
+                    (try? Request.guiCommand(request)) == nil,
                     "invalid menu request accepted: \(request)")
     }
+}
 
-    try require(Request.quote("") == "''", "an empty value remains a single shell argument")
-    try require(Request.quote("a file.json") == "'a file.json'", "a space remains part of the argument")
-    try require(Request.quote(path) == #"'/tmp/OpenZFS menu/O'\''Reilly & notes.json'"#,
-                "an apostrophe and ampersand in a filename remain literal")
-    try require(Request.quote("$HOME [archive] \\notes") == #"'$HOME [archive] \notes'"#,
-                "a dollar sign, brackets and backslash remain literal")
+private let guiArguments = [#"literal $HOME ' & \notes.json"#, "", "line\nbreak"]
+
+private func guiProcessChild(_ arguments: [String]) throws {
+    try require(Array(arguments.dropFirst()) == guiArguments, "GUI process altered a literal argument")
+    try require(isatty(STDIN_FILENO) == 0 && isatty(STDOUT_FILENO) == 0 && isatty(STDERR_FILENO) == 0,
+                "GUI helper inherited a terminal descriptor")
+    var input = UInt8(0)
+    try require(read(STDIN_FILENO, &input, 1) == 0, "GUI stdin must be closed to interactive input")
+    FileHandle.standardError.write(Data(repeating: 68, count: 256 * 1024))
+    FileHandle.standardError.write(Data("\nsynthetic diagnostic\n".utf8))
+    switch arguments[0] {
+    case "ready":
+        FileHandle.standardOutput.write(Data(repeating: 65, count: 64 * 1024))
+        FileHandle.standardOutput.write(Data(repeating: 66, count: 256 * 1024))
+        exit(0)
+    case "denied": exit(125)
+    case "failed": exit(7)
+    default: throw TestFailure(message: "unknown GUI process test mode")
+    }
+}
+
+private func testGUIProcess() throws {
+    let executable = URL(fileURLWithPath: CommandLine.arguments[0])
+    func run(_ mode: String) throws -> Data {
+        try Tools.runGUIProcess(executable, ["--gui-process-child", mode] + guiArguments)
+    }
+    try require(try run("ready") == Data(repeating: 65, count: 64 * 1024),
+                "retain the start of the report while both GUI output streams fully drain")
+    let denied = word("Die Datenträgerfreigabe ist fehlgeschlagen oder wurde abgebrochen.",
+                      "Drive authorization failed or was canceled.",
+                      "L’autorisation d’accès aux disques a échoué ou a été annulée.",
+                      "La autorización de acceso a las unidades falló o se canceló.")
+    for (mode, authorization) in [("denied", true), ("failed", false)] {
+        do {
+            _ = try run(mode)
+            throw TestFailure(message: "GUI helper unexpectedly succeeded")
+        } catch let error as GUIProcessError {
+            try require(error.status == (authorization ? 125 : 7) && error.reason.hasPrefix(denied) == authorization &&
+                        error.reason.hasSuffix("synthetic diagnostic"),
+                        "preserve the correct graphical error and its diagnostic")
+        }
+    }
+}
+
+private func testCreateRecoveryReceipt() throws {
+    let drives = Array(creationDrives.prefix(2))
+    let proposal = PoolProposal(name: "recover-create", layout: .mirror, drives: drives)
+    let record = PoolRecord(pool: proposal.name, members: drives.map(\.uuid), sizes: drives.map(\.size),
+                            guid: guid, layout: .mirror)
+    func receipt(_ record: PoolRecord) throws -> String {
+        "OpenZFS-Create-Recovery " + String(decoding: try JSONEncoder().encode(record), as: UTF8.self) + "\n"
+    }
+    func status(_ status: Int32, _ message: String) -> GUIProcessError {
+        GUIProcessError(status: status, output: Data(message.utf8), reason: "Synthetic refusal")
+    }
+    let valid = try receipt(record)
+    try require(Request.creationRecoveryRecord(status(126, valid), proposal: proposal) == record,
+                "preserve the exact checked receipt for an already created pool")
+    try require(Request.creationRecoveryRecord(status(125, valid), proposal: proposal) == nil &&
+                Request.creationRecoveryRecord(status(126, valid + valid), proposal: proposal) == nil,
+                "reject cancellation without create evidence or multiple recovery receipts")
+    let invalid = [
+        PoolRecord(pool: "other-pool", members: record.members, sizes: record.sizes, guid: guid, layout: .mirror),
+        PoolRecord(pool: record.pool, members: Array(record.members.reversed()), sizes: record.sizes, guid: guid, layout: .mirror),
+        PoolRecord(pool: record.pool, members: record.members, sizes: [size, size], guid: guid, layout: .mirror),
+        PoolRecord(pool: record.pool, members: record.members, sizes: record.sizes, guid: guid, layout: .raidz1),
+        PoolRecord(pool: record.pool, members: record.members, sizes: record.sizes, guid: "0", layout: .mirror),
+    ]
+    for candidate in invalid {
+        try require(try Request.creationRecoveryRecord(status(126, receipt(candidate)), proposal: proposal) == nil,
+                    "reject a receipt whose pool identity or selected devices differ")
+    }
+}
+
+private func testGUIProgress() throws {
+    let resilver = PoolScanProgress(resilvering: true, examined: 10, total: 25)
+    let scrub = PoolScanProgress(resilvering: false, examined: 10, total: 25)
+    try require(PoolScanProgress.parse("\(pool): resilver: 10 of 25 bytes examined, 3 bytes resilvered",
+                                       pool: pool) == resilver, "retain a checked resilver progress update")
+    try require(PoolScanProgress.parse("\(pool): scrub: 10 of 25 bytes examined, 3 bytes repaired",
+                                       pool: pool) == scrub, "retain a checked scrub progress update")
+    for line in ["wrong-pool: scrub: 10 of 25 bytes examined, 3 bytes repaired",
+                 "\(pool): scrub: 10 of 25 bytes examined, 3 bytes resilvered",
+                 "\(pool): scrub: -1 of 25 bytes examined, 3 bytes repaired",
+                 "\(pool): scrub: 26 of 25 bytes examined, 3 bytes repaired",
+                 "\(pool): scrub: 0 of 0 bytes examined, 0 bytes repaired"] {
+        try require(PoolScanProgress.parse(line, pool: pool) == nil,
+                    "reject malformed or unrelated pool progress: \(line)")
+    }
 }
 
 private func testForeground() throws {
@@ -1364,6 +1476,81 @@ private func testBootImportReservation(_ mode: String) throws {
     }
 }
 
+private func testGUIActivity() throws {
+    let fm = FileManager.default
+    let home = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+    let support = home.appendingPathComponent("Library/Application Support/OpenZFS-FSKit")
+    let environment = ProcessInfo.processInfo.environment
+    try require(home.lastPathComponent.hasPrefix("openzfs-menu-reservation.") &&
+                environment["CFFIXED_USER_HOME"] == home.path && Catalog.base.path == support.path,
+                "GUI activity test requires its synthetic home")
+    let record = try testRecord()
+    let tools = Tools(host: home.appendingPathComponent("Synthetic.app", isDirectory: true))
+    let directory = tools.cli.deletingLastPathComponent()
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    try JSONEncoder().encode(record).write(to: directory.appendingPathComponent("record.json"))
+    let activityURL = Catalog.statusFile(pool)
+    try fm.createSymbolicLink(at: directory.appendingPathComponent("activity.json"),
+                              withDestinationURL: activityURL)
+    let script = #"""
+        #!/bin/sh
+        set -eu
+        directory=$(/usr/bin/dirname "$0")
+        if [ "$1" = inspect ]; then
+            exec /bin/cat "$directory/record.json"
+        fi
+        [ "$1" = --gui ] && [ "$2" = --expect-record ] || exit 78
+        printf '%s' "$3" > "$directory/received.json"
+        shift 2
+        if [ "$2" = register-created ]; then exit 0; fi
+        [ "$2" = zpool ]
+        /usr/bin/grep -Fq '"state":"running"' "$directory/activity.json"
+        case "$3" in
+            status) printf '%s guid=%s RAIDZ1\nroot  ONLINE read=0 write=0 checksum=0\n' "$4" "\#(guid)" ;;
+            scrub) exit 125 ;;
+            *) exit 77 ;;
+        esac
+        """#
+    try Data(script.utf8).write(to: tools.cli)
+    try require(chmod(tools.cli.path, 0o700) == 0, "could not prepare the test CLI")
+
+    let report = try Request.runGUI(["status", pool], expecting: record, tools: tools, verify: { _ in })
+    try require(report.hasPrefix("\(pool) guid=\(guid) RAIDZ1\n"), "capture the registered pool's GUI report")
+    let received = try Data(contentsOf: directory.appendingPathComponent("received.json"))
+    try require(try JSONDecoder().decode(PoolRecord.self, from: received) == record,
+                "deliver the selected registration to the CLI process")
+    let completed = try Catalog.read(activityURL, as: Activity.self)
+    try require(completed.guid == guid && completed.operation == "status" && completed.state == "done",
+                "successful registered activity must transition from running to done")
+    do {
+        _ = try Request.runGUI(["scrub", pool], expecting: record, tools: tools, verify: { _ in })
+        throw TestFailure(message: "a canceled GUI operation succeeded")
+    } catch let error as GUIProcessError where error.status == 125 {
+        let failed = try Catalog.read(activityURL, as: Activity.self)
+        try require(failed.guid == guid && failed.operation == "scrub" && failed.state == "failed" && !failed.active,
+                    "authorization cancellation must clear the registered operation's busy status")
+    }
+
+    let stale = PoolRecord(pool: pool, members: members, sizes: record.sizes, guid: "91")
+    try require((try? Request.runGUI(["status", pool], expecting: stale, tools: tools, verify: { _ in })) == nil,
+                "reject the operation when another registration has reused the pool name")
+    let unchanged = try Catalog.read(activityURL, as: Activity.self)
+    try require(unchanged.operation == "scrub" && unchanged.state == "failed",
+                "a rejected stale request must not overwrite the current operation")
+
+    let drives = Array(creationDrives.prefix(2))
+    let recovery = PoolRecord(pool: "recover-create", members: drives.map(\.uuid), sizes: drives.map(\.size),
+                              guid: guid, layout: .mirror)
+    try Request.rememberCreateRecovery(recovery)
+    try Request.rememberCreateRecovery(recovery)
+    try require(Catalog.creationRecoveries() == [recovery], "remember one private persistent recovery receipt")
+    let other = PoolRecord(pool: recovery.pool, members: recovery.members, sizes: recovery.sizes, guid: "91", layout: .mirror)
+    try require((try? Request.rememberCreateRecovery(other)) == nil && Catalog.creationRecoveries() == [recovery],
+                "a conflicting receipt must never overwrite the existing recovery")
+    _ = try Request.runGUI(["register-created", recovery.pool], expecting: recovery, tools: tools, verify: { _ in })
+    try require(Catalog.creationRecoveries().isEmpty, "successful recovery should remove the matching receipt")
+}
+
 @main
 struct MenuTests {
     @MainActor
@@ -1372,11 +1559,14 @@ struct MenuTests {
         case ["--test-foreground"]: return try testForeground()
         case let arguments where arguments.count == 2 && arguments[0] == "--test-import-reservation":
             return try testBootImportReservation(arguments[1])
+        case ["--test-gui-activity"]: return try testGUIActivity()
         case ["--test-service-qos"]:
             try require(qos_class_self().rawValue >= QOS_CLASS_USER_INITIATED.rawValue,
                         "the launched child must not fall back to utility QoS")
             return
         case ["--foreground-child"]: return try foregroundChild()
+        case let arguments where arguments.count == guiArguments.count + 2 && arguments[0] == "--gui-process-child":
+            return try guiProcessChild(Array(arguments.dropFirst()))
         default: break
         }
         let service = Session.poolService()
@@ -1409,7 +1599,10 @@ struct MenuTests {
         try testBootServicePolling()
         try testBootModuleReadiness()
         try testBootMarkerFile()
-        try testRequests()
+        try testRequests(record)
+        try testGUIProcess()
+        try testGUIProgress()
+        try testCreateRecoveryReceipt()
         print("FSKit menu state and request tests passed.")
     }
 }

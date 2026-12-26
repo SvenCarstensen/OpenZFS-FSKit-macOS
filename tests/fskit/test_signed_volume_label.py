@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from test_signed_archive import ScopedMountTable, require, signed_app
-from test_signed_mount import ATTR_BIT_MAP_COUNT, AttrList, Fixture, ROOT, TestError, command
+from test_signed_mount import ATTR_BIT_MAP_COUNT, AttrList, Fixture, MNT_RDONLY, ROOT, TestError, command
 
 
 ATTR_VOL_NAME = 0x00002000
@@ -54,6 +54,8 @@ class VolumeLabelFixture(Fixture):
         return name[:-1].decode("utf-8")
 
     def verify_payload(self, mount, read_only, payload):
+        require(bool(mount.flags & MNT_RDONLY) == read_only,
+                "The reported mount access differs from the requested access.")
         fd = os.open(mount.target, os.O_RDONLY | os.O_DIRECTORY | O_NOFOLLOW_ANY)
         try:
             self.mounts.check_descriptor(fd, mount, self.pool)

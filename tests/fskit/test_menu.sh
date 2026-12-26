@@ -72,7 +72,9 @@ with tempfile.TemporaryDirectory(prefix="openzfs-menu-reservation.", dir=build) 
         finally:
             if winner.poll() is None:
                 winner.kill()
+    subprocess.run([executable, "--test-gui-activity"], check=True, timeout=15, **options)
 print("FSKit menu concurrent import reservation test passed.")
+print("FSKit menu registered GUI activity test passed.")
 PY
 
 # Exercise the compiled LaunchAgent entry point in a private synthetic home.
@@ -84,6 +86,10 @@ xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
     -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" \
     "$installer"/menu/*.swift -o "$menu_worker"
+if /usr/bin/strings "$menu_worker" | /usr/bin/grep -Eq 'com\.apple\.Terminal|/Terminal\.app(/|$)|^\.command$'; then
+    echo "The menu must launch GUI work without Terminal or command scripts." >&2
+    exit 1
+fi
 xcrun clang -Wall -Wextra -Werror -target arm64-apple-macos27.0 -dynamiclib -framework Security \
     -x c - -o "$fixture/menu-signature-probe.dylib" <<'C'
 #include <Security/Security.h>
@@ -122,6 +128,7 @@ static const struct {
 };
 C
 python3 -B - "$fixture" "$menu_worker" <<'PY'
+import json
 from pathlib import Path
 import os
 import plistlib
@@ -139,10 +146,10 @@ home = fixture / "home"
     "CFBundleIdentifier": "org.example.fskit-test.menu",
     "CFBundlePackageType": "APPL",
 }))
-result = subprocess.run([executable, "--boot-mount", "login", "menu-test"],
-                        env={"HOME": str(home), "CFFIXED_USER_HOME": str(home),
-                             "DYLD_INSERT_LIBRARIES": str(fixture / "menu-signature-probe.dylib")},
-                        cwd=fixture, capture_output=True, timeout=15)
+options = dict(env={"HOME": str(home), "CFFIXED_USER_HOME": str(home),
+                    "DYLD_INSERT_LIBRARIES": str(fixture / "menu-signature-probe.dylib")},
+               cwd=fixture, capture_output=True, timeout=15)
+result = subprocess.run([executable, "--boot-mount", "login", "menu-test"], **options)
 expected = "signature on worker thread\n✗ OpenZFS Menu – signature\n".encode()
 if result.returncode != 1 or result.stdout or result.stderr != expected:
     raise SystemExit(f"Login worker must reject the signature off the main thread (exit {result.returncode}): "
@@ -150,6 +157,19 @@ if result.returncode != 1 or result.stdout or result.stderr != expected:
 if (home / "Library").exists():
     raise SystemExit("Login worker accessed the pool registry before validating its signature")
 print("FSKit menu login worker signature test passed.")
+
+record = {"pool": "menu-test", "guid": "1", "layout": "MIRROR",
+          "members": ["A0000000-0000-4000-8000-000000000001", "A0000000-0000-4000-8000-000000000002"],
+          "sizes": [67108864, 67108864]}
+result = subprocess.run([executable, "--mount-session", "menu-test", "1"],
+                        input=json.dumps(record).encode(), **options)
+if (result.returncode != 1 or result.stderr != expected
+        or json.loads(result.stdout) != {"failed": {"_0": "OpenZFS Menu – signature"}}):
+    raise SystemExit(f"GUI mount worker must report its rejected signature before starting "
+                     f"(exit {result.returncode}): {result.stderr.decode(errors='replace').strip()}")
+if (home / "Library").exists():
+    raise SystemExit("GUI mount worker accessed the pool registry before validating its signature")
+print("FSKit GUI mount worker signature test passed.")
 PY
 
 python3 -B - "$fixture/test-menu" <<'PY'

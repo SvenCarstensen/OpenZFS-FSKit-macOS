@@ -17,8 +17,8 @@ backups and use disposable data for testing.
    `~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json` from the original Mac.
    To create a new pool instead, choose **Create pool…** and review the available
    drives and estimated capacity.
-4. Choose **Connect at startup…** for background operation. **Mount…**
-   resumes the approved connection or prompts you to set it up. The volume appears in Finder under **Locations**. Eject
+4. Choose **Mount…** for the current session, or **Connect at startup…** to
+   connect automatically after a restart. The volume appears in Finder under **Locations**. Eject
    and wait for export before disconnecting any drive.
 
 ## Startup and recovery
@@ -56,7 +56,8 @@ the GUI domain check from the same process. Compare the times with the first
 console login. Starting a background worker by itself does not establish a
 pre-login mount.
 
-Keep Terminal open when a manual session or maintenance operation uses it.
+The menu runs manual sessions and maintenance in the background. It shows the
+result in the app. If macOS asks for access, confirm in the system dialog.
 
 **Details and drives…** shows live status and capacity. A red dot signals that a
 check is needed. The menu also supports scrub, root dataset snapshots, renaming,

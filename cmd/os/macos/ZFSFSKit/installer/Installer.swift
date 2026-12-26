@@ -541,7 +541,7 @@ private struct InstallerView: View {
 
             HStack(alignment: .top, spacing: 12) {
                 feature(t(.finderFeature), t(.finderFeatureDetail), symbol: "macwindow", compact: compact)
-                feature(t(.terminalFeature), t(.terminalFeatureDetail), symbol: "terminal", compact: compact)
+                feature(t(.menuFeature), t(.menuFeatureDetail), symbol: "menubar.rectangle", compact: compact)
             }
 
             notice(
@@ -710,8 +710,9 @@ private struct InstallerView: View {
                 }
                 if model.includeCLI {
                     Button(t(.showTools), systemImage: "folder") {
-                        if !NSWorkspace.shared.open(InstallEngine.cliDirectory) {
-                            NSWorkspace.shared.activateFileViewerSelecting([InstallEngine.cliDirectory])
+                        let directory = InstallEngine.cliDirectory
+                        if !NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: directory.path) {
+                            NSWorkspace.shared.activateFileViewerSelecting([directory])
                         }
                     }
                 }
