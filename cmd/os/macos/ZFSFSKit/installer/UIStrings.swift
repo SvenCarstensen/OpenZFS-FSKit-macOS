@@ -55,6 +55,12 @@ enum UIString {
     case menuLaunchFailed
     case menuUsage
     case menuRestart
+    case accessTitle
+    case accessDetail
+    case accessConfigure
+    case accessConfiguring
+    case accessEnabled
+    case accessFailed
     case startupTitle
     case startupDetail
     case startupLoading
@@ -477,6 +483,48 @@ enum UIString {
                 "Éjectez les volumes ZFS actifs et attendez la fin de l’export avant de rouvrir OpenZFS FSKit.",
                 "Expulsa los volúmenes ZFS activos y espera a que se exporten antes de volver a abrir OpenZFS FSKit."
             )
+        case .accessTitle:
+            (
+                "Pool management",
+                "Poolverwaltung",
+                "Gestion des pools",
+                "Gestión de pools"
+            )
+        case .accessDetail:
+            (
+                "Allow this account to manage external drives with unmounted ZFS partitions, including drives connected later. An administrator approves setup once. Creating or destroying a pool and replacing a drive still require confirmation.",
+                "Dieses Konto darf externe Laufwerke mit ungemounteten ZFS-Partitionen verwalten, auch später angeschlossene. Für die Einrichtung ist einmalig eine Adminfreigabe nötig. Das Anlegen oder Löschen eines Pools und der Austausch eines Laufwerks erfordern weiterhin eine Bestätigung.",
+                "Autorisez ce compte à gérer les disques externes dotés de partitions ZFS non montées, y compris ceux connectés ultérieurement. Un administrateur approuve la configuration une seule fois. La création ou la suppression d’un pool et le remplacement d’un disque demandent toujours une confirmation.",
+                "Permite que esta cuenta gestione unidades externas con particiones ZFS desmontadas, incluidas las que se conecten más adelante. Un administrador autoriza la configuración una sola vez. Crear o eliminar un pool y sustituir una unidad sigue requiriendo confirmación."
+            )
+        case .accessConfigure:
+            (
+                "Set up pool access…",
+                "Poolzugriff einrichten…",
+                "Configurer l’accès aux pools…",
+                "Configurar el acceso a los pools…"
+            )
+        case .accessConfiguring:
+            (
+                "Setting up pool management…",
+                "Poolverwaltung wird eingerichtet …",
+                "Configuration de la gestion des pools…",
+                "Configurando la gestión de pools…"
+            )
+        case .accessEnabled:
+            (
+                "Pool management is ready for this account.",
+                "Die Poolverwaltung ist für dieses Konto eingerichtet.",
+                "La gestion des pools est configurée pour ce compte.",
+                "La gestión de pools está configurada para esta cuenta."
+            )
+        case .accessFailed:
+            (
+                "Could not set up pool management. Review the error details and retry.",
+                "Die Poolverwaltung konnte nicht eingerichtet werden. Prüfe die Fehlerdetails und versuche es erneut.",
+                "Impossible de configurer la gestion des pools. Consultez le détail de l’erreur et réessayez.",
+                "No se pudo configurar la gestión de pools. Consulta los detalles del error y vuelve a intentarlo."
+            )
         case .startupTitle:
             (
                 "Connect at startup (optional)",
@@ -535,10 +583,10 @@ enum UIString {
             )
         case .startupAuthorization:
             (
-                "macOS may ask for administrator approval.",
-                "macOS kann nach einer Adminfreigabe fragen.",
-                "macOS peut demander une autorisation d’administrateur.",
-                "macOS puede pedir autorización de un administrador."
+                "You can change the startup pool later in the OpenZFS menu.",
+                "Den Startpool kannst du später im OpenZFS-Menü ändern.",
+                "Vous pouvez modifier le pool de démarrage dans le menu OpenZFS.",
+                "Puedes cambiar el pool de inicio desde el menú de OpenZFS."
             )
         case .startupConfiguring:
             (

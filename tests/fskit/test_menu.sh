@@ -24,7 +24,7 @@ xcrun clang -Wall -Wextra -Werror -fblocks -std=gnu99 \
 installer=cmd/os/macos/ZFSFSKit/installer
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
     "$installer/menu/Actions.swift" "$installer/menu/CreatePool.swift" \
     "$installer/menu/Boot.swift" "$installer/menu/BootInstall.swift" \
@@ -97,7 +97,7 @@ menu_worker="$menu_bundle/Contents/MacOS/OpenZFSMenu"
 mkdir -p "$menu_bundle/Contents/MacOS"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" \
     "$installer"/menu/*.swift -o "$menu_worker"
 if /usr/bin/strings "$menu_worker" | /usr/bin/grep -Eq 'com\.apple\.Terminal|/Terminal\.app(/|$)|^\.command$'; then
     echo "The menu must launch GUI work without Terminal or command scripts." >&2
@@ -171,6 +171,18 @@ for mode in ("early", "background", "login"):
     if (home / "Library").exists():
         raise SystemExit(f"{mode} startup accessed the pool registry before validating its signature")
 print("FSKit menu early, background and login worker signature tests passed.")
+
+for action in ("--access-ready", "--enable-access", "--action mount", "--action unmount"):
+    arguments = action.split()
+    if arguments[0] == "--action":
+        arguments.append("menu-test")
+    result = subprocess.run([executable] + arguments, **options)
+    if result.returncode != 1 or result.stdout or result.stderr != expected:
+        raise SystemExit(f"{action} must validate the signed menu before using system or pool state: "
+                         f"{result.stderr.decode(errors='replace').strip()}")
+    if (home / "Library").exists():
+        raise SystemExit(f"{action} accessed the pool registry before validating its signature")
+print("FSKit menu access and noninteractive mount signature tests passed.")
 
 record = {"pool": "menu-test", "guid": "1", "layout": "MIRROR",
           "members": ["A0000000-0000-4000-8000-000000000001", "A0000000-0000-4000-8000-000000000002"],

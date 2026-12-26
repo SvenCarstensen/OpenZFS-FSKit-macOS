@@ -26,13 +26,15 @@ Before removing originals, [verify the copy and test a restore](tests/fskit/DATA
    fallback is English.
 2. Enable **OpenZFS Filesystem Extension** under **System Settings → General
    → Login Items & Extensions → File System Extensions**.
-3. In the OpenZFS menu, register an exported pool using its private
+3. Choose **Set up pool access…** and approve it once as an administrator.
+   This account can then use the menu and CLI for eligible external ZFS drives,
+   including drives connected later. In the OpenZFS menu, register an exported pool using its private
    `pool.json`, or choose **Create pool…**. The drive list shows which
    members are available and which layouts they support.
 4. Choose **Mount…** to connect the exported pool now, or **Connect at startup…**
    to enable automatic mounting. Finder lists the volume
    under **Locations**.
-   For automatic mounting, one administrator approval authorizes the specified pool and drives.
+   Startup remembers the selected pool GUID and ordered drive identities.
    A launch daemon starts the pool worker in the account's background
    session. It can attempt a mount before the graphical login once macOS
    has unlocked the startup disk and made FSKit and all drives available.
@@ -78,15 +80,14 @@ open apps. You can change the label of a writable volume with your ordinary
 user account.
 
 After export, **Rename pool…** changes the name recorded on the drives. The
-menu handles the operation and any recovery in a native window. macOS can ask
-for authorization to access the devices and to change automatic startup. In
+menu handles the operation and any recovery in a native window. In
 the CLI, preview with `zpool rename OLD NEW` and confirm with
 `--confirm-rename EXPECTED_GUID`.
 
 The menu also supports scrubs, root dataset snapshots, drive replacement
 and pool destruction. Disable automatic startup before changing pool identity
-or membership, destroying the pool or updating the software. Pool actions run in the background. The menu displays their status, and macOS
-handles requests for administrator approval. The bundled
+or membership, destroying the pool or updating the software. Pool actions run in the background. The menu displays their status. The enrolled account can perform these operations
+without another administrator password. Destructive operations still require confirmation. The bundled
 commands implement a [subset of OpenZFS operations](cmd/os/macos/ZFSFSKit/installer/README.md#terminal).
 
 ## Build and test
@@ -133,7 +134,7 @@ make check-fskit-disks
 
 For physical media, read the [device guide](tests/fskit/DISKS.md).
 For writable access, select distinct, eligible external drives by partition UUID.
-The manual workflow invokes a small opener through sudo. It links only system frameworks, opens the selected character
+The installed app and CLI use the enrolled system service. The low-level developer workflow invokes a small opener through sudo. It links only system frameworks, opens the selected character
 devices with exclusive locks and permanently drops privileges before
 executing the pool service. Keep the executable and its build directory
 under trusted control. Avoid running the pool service itself as root.

@@ -61,6 +61,34 @@ parse_uuid(const char *value, uuid_t uuid)
 	    uuid_parse(value, uuid) || uuid_is_null(uuid) ? EINVAL : 0);
 }
 
+int
+fskit_disk_parse_selection(char *const *refs, bool read_only,
+    const uuid_t absent, uuid_t *ids, unsigned int *selected)
+{
+	int members = fskit_disk_member_count(refs);
+	bool omitted = false;
+	unsigned int slots = 0;
+	if (!members)
+		return (EINVAL);
+	for (int i = 0; i < members; i++) {
+		if (!strcmp(refs[i], "-")) {
+			if (!read_only || omitted || absent)
+				return (EINVAL);
+			omitted = true;
+			continue;
+		}
+		if (parse_uuid(refs[i], ids[i]) ||
+		    (absent && !uuid_compare(absent, ids[i])))
+			return (EINVAL);
+		for (int j = 0; j < i; j++)
+			if ((slots & (1U << j)) && !uuid_compare(ids[i], ids[j]))
+				return (EINVAL);
+		slots |= 1U << i;
+	}
+	*selected = slots;
+	return (0);
+}
+
 static int
 parse_nonzero_uint64(const char *value, uint64_t limit, uint64_t *number)
 {
@@ -74,8 +102,8 @@ parse_nonzero_uint64(const char *value, uint64_t limit, uint64_t *number)
 	return (0);
 }
 
-static bool
-valid_pool_name(const char *pool)
+bool
+fskit_disk_valid_pool_name(const char *pool)
 {
 	/* Match the ASCII pool-name grammar of the disk operator. */
 	size_t length = strlen(pool);
@@ -93,7 +121,7 @@ valid_pool_name(const char *pool)
 int
 fskit_disk_parse_pool_guid(const char *pool, const char *value, uint64_t *guid)
 {
-	if (!valid_pool_name(pool))
+	if (!fskit_disk_valid_pool_name(pool))
 		return (EINVAL);
 	return (parse_nonzero_uint64(value, UINT64_MAX, guid));
 }
@@ -102,7 +130,7 @@ int
 fskit_disk_parse_rename(const char *pool, const char *value,
     const char *new_name, uint64_t *guid)
 {
-	if (!valid_pool_name(new_name) || !strcmp(pool, new_name))
+	if (!fskit_disk_valid_pool_name(new_name) || !strcmp(pool, new_name))
 		return (EINVAL);
 	return (fskit_disk_parse_pool_guid(pool, value, guid));
 }
@@ -315,29 +343,16 @@ fskit_disk_resolve(char *const *refs, bool image, bool opened,
 {
 	io_iterator_t iterator;
 	uuid_t ids[FSKIT_DISKS];
-	bool omitted = false;
+	unsigned int selected;
 	int members = fskit_disk_member_count(refs);
-	if (!members)
-		return (EINVAL);
+	int err = fskit_disk_parse_selection(refs, read_only, absent, ids, &selected);
+	if (err)
+		return (err);
 	memset(set, 0, sizeof (*set) * FSKIT_DISKS);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
 		set[i].fd = -1;
 		set[i].unused = i >= members;
-		if (set[i].unused)
-			continue;
-		if (!strcmp(refs[i], "-")) {
-			if (!read_only || omitted || absent)
-				return (EINVAL);
-			omitted = true;
-			set[i].omitted = true;
-			continue;
-		}
-		if (parse_uuid(refs[i], ids[i]) ||
-		    (absent && !uuid_compare(absent, ids[i])))
-			return (EINVAL);
-		for (int j = 0; j < i; j++)
-			if (!set[j].omitted && !uuid_compare(ids[i], ids[j]))
-				return (EINVAL);
+		set[i].omitted = !set[i].unused && !(selected & (1U << i));
 	}
 	/*
 	 * Check the old UUID on every IOService, including disks without
@@ -349,7 +364,6 @@ fskit_disk_resolve(char *const *refs, bool image, bool opened,
 	    IOServiceMatching("IOMedia"), &iterator);
 	if (kr != KERN_SUCCESS || !iterator)
 		return (EIO);
-	int err = 0;
 	io_registry_entry_t media;
 	while (!err && (media = IOIteratorNext(iterator))) {
 		CFStringRef value = IORegistryEntryCreateCFProperty(media,

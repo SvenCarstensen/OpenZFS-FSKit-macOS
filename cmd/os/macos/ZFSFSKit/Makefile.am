@@ -229,7 +229,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/packaging/README.md scripts/fskit-installer.py \
 	%D%/installer/README.md %D%/installer/Installer.swift \
 	%D%/installer/InstallEngine.swift %D%/installer/EngineStrings.swift \
-	%D%/installer/Foreground.swift %D%/installer/Compression.swift \
+	%D%/installer/Foreground.swift %D%/installer/Compression.swift %D%/installer/PoolServiceBuild.swift \
 	%D%/installer/UIStrings.swift %D%/installer/PoolIllustration.swift \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
 	%D%/installer/cli/MacArchive.swift %D%/installer/cli/MacLinkPermissions.swift \

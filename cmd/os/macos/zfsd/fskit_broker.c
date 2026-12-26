@@ -59,8 +59,14 @@ usage(void)
 	    "scrub and snapshot commands.\n"
 	    "       zfs-fskit-disks --boot status|serve "
 	    "POOL GUID UUID1 UUID2 UUID3 UUID4\n"
+	    "       zfs-fskit-disks --access check | "
+	    "--access <checked physical disk command>\n"
+	    "       zfs-fskit-disks --access status "
+	    "POOL UUID1 UUID2 UUID3 UUID4 [EXPECTED_GUID]\n"
+	    "       zfs-fskit-disks --access serve-ro-checked "
+	    "POOL UUID1 UUID2 UUID3 UUID4 EXPECTED_GUID\n"
 	    "Pad trailing unused member positions with the literal '.'.\n"
-	    "For status and serve-ro, replace one missing member UUID with -.");
+	    "For status and read-only serving, replace one missing member UUID with -.");
 }
 
 /* This is never installed setuid. Allow sudo on behalf of an ordinary
@@ -105,6 +111,30 @@ drop_privileges(uid_t uid)
 #define BOOT_BROKER BOOT_MACOS "zfs-fskit-disks"
 #define BOOT_POOL BOOT_MACOS "zfs-fskit-pool"
 #define BOOT_FRAMEWORKS BOOT_HOME "/Frameworks"
+#define ACCESS_SERVICE "org.openzfsonosx.fskit.access"
+#define ACCESS_HOME "/Library/PrivilegedHelperTools/" ACCESS_SERVICE
+#define ACCESS_APP ACCESS_HOME "/Helpers/zfs-fskit-pool.app"
+#define ACCESS_MACOS ACCESS_APP "/Contents/MacOS/"
+#define ACCESS_BROKER ACCESS_MACOS "zfs-fskit-disks"
+#define ACCESS_POOL ACCESS_MACOS "zfs-fskit-pool"
+#define ACCESS_FRAMEWORKS ACCESS_HOME "/Frameworks"
+#define ACCESS_UNAVAILABLE 125
+#define ACCESS_VERSION 1
+
+typedef struct broker_paths {
+	const char *mach;
+	const char *broker;
+	const char *app;
+	const char *pool;
+	const char *frameworks;
+} broker_paths_t;
+
+static const broker_paths_t boot_paths = {
+	BOOT_SERVICE, BOOT_BROKER, BOOT_APP, BOOT_POOL, BOOT_FRAMEWORKS
+};
+static const broker_paths_t access_paths = {
+	ACCESS_SERVICE, ACCESS_BROKER, ACCESS_APP, ACCESS_POOL, ACCESS_FRAMEWORKS
+};
 
 static const char *const disk_keys[FSKIT_DISKS] = {
 	"disk1", "disk2", "disk3", "disk4"
@@ -118,6 +148,7 @@ typedef struct boot_pool {
 } boot_pool_t;
 
 typedef struct boot_identity {
+	const broker_paths_t *paths;
 	char identifier[256];
 	char team[11];
 } boot_identity_t;
@@ -129,18 +160,10 @@ boot_parse_pool(char **args, boot_pool_t *pool)
 	if (fskit_disk_parse_pool_guid(args[0], args[1], &guid))
 		return (false);
 	int members = fskit_disk_member_count(args + 2);
-	if (!members)
-		return (false);
 	uuid_t ids[FSKIT_DISKS];
-	for (int i = 0; i < members; i++) {
-		const char *ref = args[2 + i];
-		if (strlen(ref) != sizeof (uuid_string_t) - 1 ||
-		    uuid_parse(ref, ids[i]) || uuid_is_null(ids[i]))
-			return (false);
-		for (int j = 0; j < i; j++)
-			if (uuid_compare(ids[i], ids[j]) == 0)
-				return (false);
-	}
+	unsigned int selected;
+	if (fskit_disk_parse_selection(args + 2, false, NULL, ids, &selected))
+		return (false);
 	pool->name = args[0];
 	pool->guid = args[1];
 	pool->members = members;
@@ -295,9 +318,10 @@ static bool
 boot_self_identity(void *context)
 {
 	boot_identity_t *identity = context;
+	const char *executable = identity->paths->broker;
 	char path[PROC_PIDPATHINFO_MAXSIZE];
 	if (proc_pidpath(getpid(), path, sizeof (path)) <= 0 ||
-	    strcmp(path, BOOT_BROKER) || !boot_protected_path(BOOT_BROKER, false))
+	    strcmp(path, executable) || !boot_protected_path(executable, false))
 		return (false);
 	SecCodeRef self = NULL;
 	CFDictionaryRef info = NULL;
@@ -306,7 +330,7 @@ boot_self_identity(void *context)
 	if (SecCodeCopySelf(kSecCSDefaultFlags, &self) == errSecSuccess &&
 	    SecCodeCopySigningInformation((SecStaticCodeRef)self,
 	    kSecCSSigningInformation, &info) == errSecSuccess &&
-	    boot_code_info(info, BOOT_BROKER, false) &&
+	    boot_code_info(info, executable, false) &&
 	    boot_signing_string(info, kSecCodeInfoIdentifier, identity->identifier,
 	    sizeof (identity->identifier),
 	    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-") &&
@@ -352,7 +376,7 @@ boot_check_sender(void *context)
 	    kSecCSNoNetworkAccess, requirement) == errSecSuccess &&
 	    SecCodeCopySigningInformation((SecStaticCodeRef)code,
 	    kSecCSSigningInformation, &info) == errSecSuccess &&
-	    boot_code_info(info, BOOT_BROKER, false);
+	    boot_code_info(info, identity->paths->broker, false);
 	if (info)
 		CFRelease(info);
 	if (code)
@@ -371,10 +395,11 @@ boot_peer(xpc_object_t message, const boot_identity_t *identity)
 }
 
 static bool
-boot_static_code(const char *path, SecRequirementRef requirement, bool service)
+boot_static_code(const char *path, SecRequirementRef requirement,
+    const char *service)
 {
 	CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL,
-	    (const UInt8 *)path, strlen(path), service);
+	    (const UInt8 *)path, strlen(path), service != NULL);
 	SecStaticCodeRef code = NULL;
 	CFDictionaryRef info = NULL;
 	bool valid = url && SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags,
@@ -383,7 +408,7 @@ boot_static_code(const char *path, SecRequirementRef requirement, bool service)
 	    requirement) == errSecSuccess;
 	if (valid && service)
 		valid = SecCodeCopySigningInformation(code, kSecCSSigningInformation,
-		    &info) == errSecSuccess && boot_code_info(info, BOOT_POOL, true);
+		    &info) == errSecSuccess && boot_code_info(info, service, true);
 	if (info)
 		CFRelease(info);
 	if (code)
@@ -397,22 +422,23 @@ static bool
 boot_verify_service(void *context)
 {
 	const boot_identity_t *identity = context;
+	const broker_paths_t *paths = identity->paths;
 	char identifier[sizeof (identity->identifier)];
 	strlcpy(identifier, identity->identifier, sizeof (identifier));
 	identifier[strlen(identifier) - strlen(".disks")] = '\0';
 	SecRequirementRef requirement = boot_requirement(identity->team, identifier);
 	if (!requirement)
 		return (false);
-	bool valid = boot_protected_path(BOOT_POOL, false) &&
-	    boot_static_code(BOOT_APP, requirement, true);
+	bool valid = boot_protected_path(paths->pool, false) &&
+	    boot_static_code(paths->app, requirement, paths->pool);
 	CFRelease(requirement);
-	if (!valid || !boot_protected_path(BOOT_FRAMEWORKS, true))
+	if (!valid || !boot_protected_path(paths->frameworks, true))
 		return (false);
 
 	requirement = boot_requirement(identity->team, NULL);
 	if (!requirement)
 		return (false);
-	DIR *dir = opendir(BOOT_FRAMEWORKS);
+	DIR *dir = opendir(paths->frameworks);
 	valid = dir != NULL;
 	while (valid) {
 		errno = 0;
@@ -424,11 +450,11 @@ boot_verify_service(void *context)
 		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
 			continue;
 		char path[PATH_MAX];
-		int length = snprintf(path, sizeof (path), "%s/%s", BOOT_FRAMEWORKS,
+		int length = snprintf(path, sizeof (path), "%s/%s", paths->frameworks,
 		    entry->d_name);
 		valid = length > 0 && length < (int)sizeof (path) &&
 		    boot_protected_node(path, false) &&
-		    boot_static_code(path, requirement, false);
+		    boot_static_code(path, requirement, NULL);
 	}
 	if (dir)
 		closedir(dir);
@@ -458,15 +484,19 @@ boot_operation(xpc_object_t request, const boot_pool_t *pool)
 }
 
 static int
-boot_open(const boot_pool_t *pool, bool readonly, int *fds)
+broker_open_disks(char *const *refs, unsigned int selected, bool readonly,
+    const uuid_t absent, int *fds)
 {
 	fskit_disk_t before[FSKIT_DISKS], after[FSKIT_DISKS];
-	int rc = fskit_disk_resolve(pool->refs, false, false, readonly, NULL, before);
+	int rc = fskit_disk_resolve(refs, false, false, readonly, absent, before);
 	if (rc)
 		return (rc);
-	for (int i = 0; i < pool->members; i++) {
-		if (before[i].omitted || before[i].unused)
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		bool open_slot = (selected & (1U << i)) != 0;
+		if (open_slot != (!before[i].omitted && !before[i].unused))
 			return (EINVAL);
+		if (!open_slot)
+			continue;
 		int flags = (readonly ? O_RDONLY : O_RDWR) | O_NOFOLLOW_ANY |
 		    O_EXLOCK | O_EXCL | O_NONBLOCK | O_CLOEXEC;
 		fds[i] = open(before[i].path, flags);
@@ -478,15 +508,18 @@ boot_open(const boot_pool_t *pool, bool readonly, int *fds)
 		if (rc)
 			return (rc);
 	}
-	rc = fskit_disk_resolve(pool->refs, false, true, readonly, NULL, after);
+	rc = fskit_disk_resolve(refs, false, true, readonly, absent, after);
 	if (rc)
 		return (rc);
-	for (int i = 0; i < pool->members; i++) {
-		if (after[i].omitted || after[i].unused ||
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		if (before[i].omitted != after[i].omitted ||
+		    before[i].unused != after[i].unused ||
 		    before[i].partition != after[i].partition ||
 		    before[i].parent != after[i].parent ||
 		    before[i].device != after[i].device)
 			return (ENODEV);
+		if (!(selected & (1U << i)))
+			continue;
 		rc = fskit_disk_check(&after[i], fds[i], readonly);
 		if (rc)
 			return (rc);
@@ -495,15 +528,11 @@ boot_open(const boot_pool_t *pool, bool readonly, int *fds)
 }
 
 static void
-boot_reply(xpc_connection_t peer, xpc_object_t request, const boot_pool_t *pool)
+broker_reply(xpc_connection_t peer, xpc_object_t reply, const int *fds, int rc)
 {
-	xpc_object_t reply = xpc_dictionary_create_reply(request);
-	if (!reply)
-		return;
-	int fds[FSKIT_DISKS] = {-1, -1, -1, -1};
-	const char *op = boot_operation(request, pool);
-	int rc = op ? boot_open(pool, !strcmp(op, "status"), fds) : EINVAL;
-	for (int i = 0; i < pool->members && !rc; i++) {
+	for (int i = 0; i < FSKIT_DISKS && !rc; i++) {
+		if (fds[i] < 0)
+			continue;
 		xpc_object_t fd = xpc_fd_create(fds[i]);
 		if (!fd) {
 			rc = EIO;
@@ -512,7 +541,7 @@ boot_reply(xpc_connection_t peer, xpc_object_t request, const boot_pool_t *pool)
 		xpc_dictionary_set_value(reply, disk_keys[i], fd);
 		xpc_release(fd);
 	}
-	for (int i = 0; i < pool->members; i++) {
+	for (int i = 0; i < FSKIT_DISKS; i++) {
 		if (fds[i] >= 0)
 			close(fds[i]);
 		if (rc)
@@ -524,16 +553,32 @@ boot_reply(xpc_connection_t peer, xpc_object_t request, const boot_pool_t *pool)
 }
 
 static void
-boot_listen(uid_t uid, boot_pool_t pool, boot_identity_t identity)
+boot_reply(xpc_connection_t peer, xpc_object_t request, const boot_pool_t *pool)
 {
-	xpc_connection_t listener = xpc_connection_create_mach_service(BOOT_SERVICE,
+	xpc_object_t reply = xpc_dictionary_create_reply(request);
+	if (!reply)
+		return;
+	int fds[FSKIT_DISKS] = {-1, -1, -1, -1};
+	const char *op = boot_operation(request, pool);
+	unsigned int selected = (1U << pool->members) - 1;
+	int rc = op ? broker_open_disks(pool->refs, selected,
+	    !strcmp(op, "status"), NULL, fds) : EINVAL;
+	broker_reply(peer, reply, fds, rc);
+}
+
+static void
+broker_listen(uid_t uid, boot_identity_t identity,
+    void (^reply)(xpc_connection_t, xpc_object_t))
+{
+	const char *service = identity.paths->mach;
+	xpc_connection_t listener = xpc_connection_create_mach_service(service,
 	    dispatch_get_main_queue(), XPC_CONNECTION_MACH_SERVICE_LISTENER);
 	if (!listener || xpc_connection_set_peer_team_identity_requirement(listener,
 	    identity.identifier))
-		errx(1, "cannot authenticate boot listener peers");
+		errx(1, "cannot authenticate peers for %s", service);
 	xpc_connection_set_event_handler(listener, ^(xpc_object_t event) {
 		if (xpc_get_type(event) != XPC_TYPE_CONNECTION)
-			errx(1, "cannot listen for the boot Mach service");
+			errx(1, "cannot listen for %s", service);
 		xpc_connection_t peer = (xpc_connection_t)event;
 		xpc_connection_set_target_queue(peer, dispatch_get_main_queue());
 		__block bool requested = false;
@@ -546,7 +591,7 @@ boot_listen(uid_t uid, boot_pool_t pool, boot_identity_t identity)
 				return;
 			}
 			requested = true;
-			boot_reply(peer, request, &pool);
+			reply(peer, request);
 		});
 		xpc_connection_activate(peer);
 	});
@@ -555,16 +600,19 @@ boot_listen(uid_t uid, boot_pool_t pool, boot_identity_t identity)
 }
 
 static int
-boot_reply_descriptors(xpc_object_t reply, const boot_pool_t *pool, int *fds)
+broker_reply_descriptors(xpc_object_t reply, unsigned int selected, int *fds)
 {
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		fds[i] = -1;
-	if (xpc_dictionary_get_count(reply) != (size_t)pool->members + 1)
+	if (xpc_dictionary_get_count(reply) != (size_t)__builtin_popcount(selected) + 1)
 		return (EINVAL);
-	for (int i = pool->members; i < FSKIT_DISKS; i++)
-		if (xpc_dictionary_get_value(reply, disk_keys[i]))
+	for (int i = 0; i < FSKIT_DISKS; i++)
+		if (!(selected & (1U << i)) &&
+		    xpc_dictionary_get_value(reply, disk_keys[i]))
 			return (EINVAL);
-	for (int i = 0; i < pool->members; i++) {
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		if (!(selected & (1U << i)))
+			continue;
 		int fd = xpc_dictionary_dup_fd(reply, disk_keys[i]);
 		if (fd > STDERR_FILENO && !fcntl(fd, F_SETFD, FD_CLOEXEC)) {
 			fds[i] = fd;
@@ -573,7 +621,8 @@ boot_reply_descriptors(xpc_object_t reply, const boot_pool_t *pool, int *fds)
 		if (fd >= 0)
 			close(fd);
 		for (int j = 0; j < i; j++) {
-			close(fds[j]);
+			if (fds[j] >= 0)
+				close(fds[j]);
 			fds[j] = -1;
 		}
 		return (EBADF);
@@ -582,18 +631,56 @@ boot_reply_descriptors(xpc_object_t reply, const boot_pool_t *pool, int *fds)
 }
 
 static void
-boot_receive(const boot_identity_t *identity, const boot_pool_t *pool,
-    const char *op, int *fds)
+broker_receive(const boot_identity_t *identity, xpc_object_t request,
+    unsigned int selected, int *fds, int unavailable)
 {
-	xpc_connection_t connection = xpc_connection_create_mach_service(BOOT_SERVICE,
+	const char *service = identity->paths->mach;
+	xpc_connection_t connection = xpc_connection_create_mach_service(service,
 	    NULL, XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
 	if (!connection || xpc_connection_set_peer_team_identity_requirement(connection,
 	    identity->identifier))
-		errx(1, "cannot authenticate the boot listener");
+		errx(unavailable, "cannot authenticate %s", service);
 	xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
 		(void) event;
 	});
 	xpc_connection_activate(connection);
+	dispatch_semaphore_t received = dispatch_semaphore_create(0);
+	if (!received)
+		errx(unavailable, "cannot wait for %s", service);
+	__block xpc_object_t reply = NULL;
+	xpc_connection_send_message_with_reply(connection, request, NULL,
+	    ^(xpc_object_t result) {
+		reply = xpc_retain(result);
+		dispatch_semaphore_signal(received);
+	});
+	if (dispatch_semaphore_wait(received,
+	    dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)))
+		errx(unavailable, "%s timed out", service);
+	dispatch_release(received);
+	if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY ||
+	    xpc_connection_get_euid(connection) != 0 || !boot_peer(reply, identity))
+		errx(unavailable, "no authenticated reply from %s", service);
+	xpc_object_t error = xpc_dictionary_get_value(reply, "error");
+	if (!error || xpc_get_type(error) != XPC_TYPE_INT64)
+		errx(unavailable, "invalid reply from %s", service);
+	int64_t rc = xpc_int64_get_value(error);
+	if (rc < 0 || rc > ELAST || (rc && xpc_dictionary_get_count(reply) != 1))
+		errx(unavailable, "invalid error from %s", service);
+	if (rc)
+		errc(selected ? 1 : unavailable, (int)rc, "%s rejected the %s", service,
+		    selected ? "disk request" : "access handshake");
+	rc = broker_reply_descriptors(reply, selected, fds);
+	if (rc)
+		errc(unavailable, (int)rc, "invalid descriptors from %s", service);
+	xpc_release(reply);
+	xpc_connection_cancel(connection);
+	xpc_release(connection);
+}
+
+static void
+boot_receive(const boot_identity_t *identity, const boot_pool_t *pool,
+    const char *op, int *fds)
+{
 	xpc_object_t request = xpc_dictionary_create_empty();
 	if (!request)
 		errx(1, "cannot allocate boot request");
@@ -602,38 +689,8 @@ boot_receive(const boot_identity_t *identity, const boot_pool_t *pool,
 	xpc_dictionary_set_string(request, "guid", pool->guid);
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		xpc_dictionary_set_string(request, disk_keys[i], pool->refs[i]);
-
-	dispatch_semaphore_t received = dispatch_semaphore_create(0);
-	if (!received)
-		errx(1, "cannot wait for the boot listener");
-	__block xpc_object_t reply = NULL;
-	xpc_connection_send_message_with_reply(connection, request, NULL,
-	    ^(xpc_object_t result) {
-		reply = xpc_retain(result);
-		dispatch_semaphore_signal(received);
-	});
+	broker_receive(identity, request, (1U << pool->members) - 1, fds, 1);
 	xpc_release(request);
-	if (dispatch_semaphore_wait(received,
-	    dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)))
-		errx(1, "boot listener timed out");
-	dispatch_release(received);
-	if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY ||
-	    xpc_connection_get_euid(connection) != 0 || !boot_peer(reply, identity))
-		errx(1, "no authenticated reply from the root boot listener");
-	xpc_object_t error = xpc_dictionary_get_value(reply, "error");
-	if (!error || xpc_get_type(error) != XPC_TYPE_INT64)
-		errx(1, "invalid boot listener reply");
-	int64_t rc = xpc_int64_get_value(error);
-	if (rc < 0 || rc > ELAST)
-		errx(1, "invalid boot listener error");
-	if (rc)
-		errc(1, (int)rc, "boot listener could not open the requested partitions");
-	rc = boot_reply_descriptors(reply, pool, fds);
-	if (rc)
-		errc(1, (int)rc, "invalid boot listener descriptors");
-	xpc_release(reply);
-	xpc_connection_cancel(connection);
-	xpc_release(connection);
 }
 
 static void
@@ -685,13 +742,293 @@ boot_main(int argc, char **argv)
 			errx(1, "boot client requires an ordinary user");
 		drop_privileges(getuid());
 	}
-	boot_identity_t identity;
+	boot_identity_t identity = { .paths = &boot_paths };
 	if (!fskit_security_run(boot_self_identity, &identity))
 		errx(1, "boot mode requires the protected, signed installed broker");
 	if (listener)
-		boot_listen(uid, pool, identity);
+		broker_listen(uid, identity, ^(xpc_connection_t peer, xpc_object_t request) {
+			boot_reply(peer, request, &pool);
+		});
 	else
 		boot_client(&identity, &pool, argv[2]);
+}
+
+typedef enum access_fields {
+	ACCESS_NO_EXTRA,
+	ACCESS_GUID,
+	ACCESS_RENAME,
+	ACCESS_SNAPSHOT,
+	ACCESS_REPLACE
+} access_fields_t;
+
+typedef struct access_operation {
+	const char *name;
+	const char *pool_operation;
+	const char *confirmation;
+	access_fields_t fields;
+	bool readonly;
+	bool serving;
+	const fskit_disk_create_t *create;
+} access_operation_t;
+
+typedef struct access_request {
+	access_operation_t op;
+	int extras;
+	char *pool;
+	char *refs[FSKIT_DISKS];
+	char *extra[4];
+	fskit_rebuild_t replacement;
+	unsigned int selected;
+} access_request_t;
+
+/* The dictionaries contain typed operation fields and UUIDs. No request can
+ * name a device path, executable, environment, socket or input descriptor. */
+static const char *const access_keys[][4] = {
+	[ACCESS_NO_EXTRA] = {NULL},
+	[ACCESS_GUID] = {"guid"},
+	[ACCESS_RENAME] = {"guid", "new-name"},
+	[ACCESS_SNAPSHOT] = {"snapshot", "guid"},
+	[ACCESS_REPLACE] = {"slot", "old-uuid", "guid", "minimum-bytes"},
+};
+
+static bool
+access_operation(const char *name, access_operation_t *op)
+{
+	static const access_operation_t operations[] = {
+		{"check", NULL, NULL, ACCESS_NO_EXTRA, true, false, NULL},
+		{"status", "status", NULL, ACCESS_NO_EXTRA, true, false, NULL},
+		{"status-checked", "status-checked", NULL, ACCESS_GUID, true, false, NULL},
+		{"serve-checked", "serve-checked", NULL, ACCESS_GUID, false, true, NULL},
+		{"serve-ro-checked", "serve-ro-checked", NULL, ACCESS_GUID, true, true, NULL},
+		{"scrub-checked", "scrub-checked", NULL, ACCESS_GUID, false, false, NULL},
+		{"snapshot-checked", "snapshot-checked", NULL, ACCESS_SNAPSHOT,
+		    false, false, NULL},
+		{"destroy", "destroy-confirmed", "--confirm-destroy-pool",
+		    ACCESS_GUID, false, false, NULL},
+		{"rename", "rename-confirmed", "--confirm-rename", ACCESS_RENAME,
+		    false, false, NULL},
+		{"plan-rebuild", "plan-rebuild", NULL, ACCESS_REPLACE, true, false, NULL},
+		{"rebuild", "rebuild-confirmed", "--confirm-replace", ACCESS_REPLACE,
+		    false, false, NULL},
+	};
+	if (!name)
+		return (false);
+	for (size_t i = 0; i < sizeof (operations) / sizeof (operations[0]); i++) {
+		if (!strcmp(name, operations[i].name)) {
+			*op = operations[i];
+			return (true);
+		}
+	}
+	const fskit_disk_create_t *create = fskit_disk_create_request(name, false);
+	if (!create)
+		return (false);
+	*op = (access_operation_t) {
+		.name = create->operation,
+		.pool_operation = create->confirmed_operation,
+		.confirmation = "--confirm-destroy",
+		.create = create
+	};
+	return (true);
+}
+
+static int
+access_extra_count(const access_operation_t *op)
+{
+	int count = 0;
+	while (count < 4 && access_keys[op->fields][count])
+		count++;
+	return (count);
+}
+
+static bool
+access_decode(xpc_object_t message, access_request_t *req)
+{
+	memset(req, 0, sizeof (*req));
+	if (xpc_dictionary_get_int64(message, "version") != ACCESS_VERSION ||
+	    !access_operation(xpc_dictionary_get_string(message, "operation"),
+	    &req->op))
+		return (false);
+	if (!req->op.pool_operation)
+		return (xpc_dictionary_get_count(message) == 2);
+	req->extras = access_extra_count(&req->op);
+	size_t fields = 3 + FSKIT_DISKS + req->extras + (req->op.confirmation != NULL);
+	if (xpc_dictionary_get_count(message) != fields)
+		return (false);
+	if (req->op.confirmation && !xpc_dictionary_get_bool(message, "confirmed"))
+		return (false);
+	req->pool = (char *)xpc_dictionary_get_string(message, "pool");
+	if (!req->pool || !fskit_disk_valid_pool_name(req->pool))
+		return (false);
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		req->refs[i] = (char *)xpc_dictionary_get_string(message, disk_keys[i]);
+		if (!req->refs[i])
+			return (false);
+	}
+	for (int i = 0; i < req->extras; i++) {
+		req->extra[i] = (char *)xpc_dictionary_get_string(message,
+		    access_keys[req->op.fields][i]);
+		if (!req->extra[i])
+			return (false);
+	}
+
+	int members = fskit_disk_member_count(req->refs);
+	if (!members || (req->op.create && members < req->op.create->minimum_members))
+		return (false);
+	if (req->op.fields == ACCESS_REPLACE &&
+	    (fskit_disk_parse_rebuild(req->pool, req->extra, &req->replacement) ||
+	    req->replacement.target >= (unsigned int)members))
+		return (false);
+	uint64_t guid;
+	if (req->op.fields == ACCESS_GUID &&
+	    fskit_disk_parse_pool_guid(req->pool, req->extra[0], &guid))
+		return (false);
+	if (req->op.fields == ACCESS_RENAME &&
+	    fskit_disk_parse_rename(req->pool, req->extra[0], req->extra[1], &guid))
+		return (false);
+	if (req->op.fields == ACCESS_SNAPSHOT) {
+		const char *snap = req->extra[0];
+		if (!*snap || strlen(req->pool) + 1 + strlen(snap) >= 256 ||
+		    strspn(snap, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+		    "0123456789_.: -") != strlen(snap) ||
+		    fskit_disk_parse_pool_guid(req->pool, req->extra[1], &guid))
+			return (false);
+	}
+	const unsigned char *absent = req->op.fields == ACCESS_REPLACE ?
+	    req->replacement.old_uuid : NULL;
+	uuid_t ids[FSKIT_DISKS];
+	return (!fskit_disk_parse_selection(req->refs, req->op.readonly, absent,
+	    ids, &req->selected));
+}
+
+static void
+access_reply(xpc_connection_t peer, xpc_object_t message)
+{
+	xpc_object_t reply = xpc_dictionary_create_reply(message);
+	if (!reply)
+		return;
+	access_request_t req;
+	int fds[FSKIT_DISKS] = {-1, -1, -1, -1};
+	int rc = EINVAL;
+	if (access_decode(message, &req)) {
+		const unsigned char *absent = req.op.fields == ACCESS_REPLACE ?
+		    req.replacement.old_uuid : NULL;
+		rc = req.op.pool_operation ? broker_open_disks(req.refs, req.selected,
+		    req.op.readonly, absent, fds) : 0;
+	}
+	broker_reply(peer, reply, fds, rc);
+}
+
+static xpc_object_t
+access_encode(int argc, char **argv)
+{
+	int pos = 2;
+	const char *confirmation = NULL;
+	if (pos < argc && argv[pos][0] == '-')
+		confirmation = argv[pos++];
+	const char *name = pos < argc ? argv[pos] : NULL;
+	if (name && !strcmp(name, "status") && argc == pos + 3 + FSKIT_DISKS)
+		name = "status-checked";
+	access_operation_t op;
+	if (!access_operation(name, &op) ||
+	    (op.confirmation && (!confirmation ||
+	    strcmp(op.confirmation, confirmation))) ||
+	    (!op.confirmation && confirmation))
+		usage();
+	int extras = access_extra_count(&op);
+	if (argc != pos + 1 + (op.pool_operation ? 1 + FSKIT_DISKS + extras : 0))
+		usage();
+	xpc_object_t message = xpc_dictionary_create_empty();
+	if (!message)
+		errx(1, "cannot allocate access request");
+	xpc_dictionary_set_int64(message, "version", ACCESS_VERSION);
+	xpc_dictionary_set_string(message, "operation", op.name);
+	if (!op.pool_operation)
+		return (message);
+	xpc_dictionary_set_string(message, "pool", argv[pos + 1]);
+	for (int i = 0; i < FSKIT_DISKS; i++)
+		xpc_dictionary_set_string(message, disk_keys[i], argv[pos + 2 + i]);
+	for (int i = 0; i < extras; i++)
+		xpc_dictionary_set_string(message, access_keys[op.fields][i],
+		    argv[pos + 2 + FSKIT_DISKS + i]);
+	if (confirmation)
+		xpc_dictionary_set_bool(message, "confirmed", true);
+	return (message);
+}
+
+static void
+access_client(boot_identity_t *identity, int argc, char **argv)
+{
+	xpc_object_t message = access_encode(argc, argv);
+	access_request_t req;
+	if (!access_decode(message, &req))
+		usage();
+	if (!fskit_security_run(boot_verify_service, identity))
+		errx(ACCESS_UNAVAILABLE,
+		    "cannot verify the installed access pool service and libraries");
+	int fds[FSKIT_DISKS];
+	/* Decoded strings borrow storage from the dictionary until exec. */
+	broker_receive(identity, message, req.selected, fds, ACCESS_UNAVAILABLE);
+	if (!req.op.pool_operation) {
+		xpc_release(message);
+		return;
+	}
+	const unsigned char *absent = req.op.fields == ACCESS_REPLACE ?
+	    req.replacement.old_uuid : NULL;
+	fskit_disk_t media[FSKIT_DISKS];
+	int rc = fskit_disk_resolve(req.refs, false, true, req.op.readonly, absent,
+	    media);
+	if (rc)
+		errc(1, rc, "access selection changed after opening");
+	char inherited[FSKIT_DISKS][24];
+	for (int i = 0; i < FSKIT_DISKS; i++) {
+		rc = fskit_disk_check(&media[i], fds[i], req.op.readonly);
+		if (rc)
+			errc(1, rc, "device identity, access or lock changed");
+		if (fds[i] >= 0 && fcntl(fds[i], F_SETFD, 0))
+			err(1, "inherit checked device descriptor");
+		snprintf(inherited[i], sizeof (inherited[i]), "%d", fds[i]);
+	}
+	if (!req.op.readonly && !req.op.serving &&
+	    (rc = fskit_disk_protect_write()))
+		errc(1, rc, "protect %s from interruption", req.op.name);
+
+	char *env[] = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", NULL};
+	char *args[] = {ACCESS_POOL, req.op.create ? "--gui-create-fds" : "--disk-fds",
+	    (char *)req.op.pool_operation, req.pool, req.refs[0], req.refs[1],
+	    req.refs[2], req.refs[3], inherited[0], inherited[1], inherited[2],
+	    inherited[3], req.extra[0], req.extra[1], req.extra[2], req.extra[3], NULL};
+	execve(ACCESS_POOL, args, env);
+	err(1, "start unprivileged access pool service");
+}
+
+static void
+access_main(int argc, char **argv)
+{
+	bool listener = !strcmp(argv[1], "--access-listener");
+	uid_t uid = getuid();
+	if (listener) {
+		if (argc != 3 || uid || geteuid() || getgid() || getegid() || getppid() != 1)
+			errx(1, "access listener must run directly under launchd as root");
+		uid = boot_uid(argv[2]);
+		const struct passwd *owner = uid ? getpwuid(uid) : NULL;
+		if (!owner || !owner->pw_gid)
+			errx(1, "access listener requires an enrolled ordinary user");
+	} else {
+		if (!uid || uid != geteuid() || getgid() != getegid())
+			errx(ACCESS_UNAVAILABLE, "access client requires an ordinary user");
+		drop_privileges(uid);
+	}
+	boot_identity_t identity = { .paths = &access_paths };
+	if (!fskit_security_run(boot_self_identity, &identity))
+		errx(ACCESS_UNAVAILABLE,
+		    "access mode requires the protected, signed installed broker");
+	if (listener) {
+		broker_listen(uid, identity, ^(xpc_connection_t peer, xpc_object_t request) {
+			access_reply(peer, request);
+		});
+	} else {
+		access_client(&identity, argc, argv);
+	}
 }
 
 /* Only Apple's authopen receives elevated privileges. Its stdin carries
@@ -792,6 +1129,11 @@ authopen_member(const char *path, int flags,
 int
 main(int argc, char **argv)
 {
+	if (argc > 1 && (!strcmp(argv[1], "--access") ||
+	    !strcmp(argv[1], "--access-listener"))) {
+		access_main(argc, argv);
+		return (0);
+	}
 	if (argc > 1 && (!strcmp(argv[1], "--boot") ||
 	    !strcmp(argv[1], "--boot-listener"))) {
 		boot_main(argc, argv);

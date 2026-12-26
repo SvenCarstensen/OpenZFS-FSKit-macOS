@@ -1,6 +1,6 @@
 # Packaging OpenZFS FSKit for macOS
 
-For OpenZFS FSKit 2.4.1 (development build 2448) distribution on Apple silicon with macOS 27 or
+For OpenZFS FSKit 2.4.1 (development build 2449) distribution on Apple silicon with macOS 27 or
 later, use the [installer build guide](../installer/README.md). The installer adds the
 signed menu bar app and CLI to the host bundle. Its `--install` command installs the
 app and CLI links per user without editing PATH. Setup starts the menu for the current
@@ -21,8 +21,10 @@ macOS user and a fresh output directory. [Build prerequisites](../../../../../RE
 
 The installer additionally signs `Contents/Helpers/OpenZFSMenu.app` and the tools in
 `Contents/Helpers/FSKitCLI`. `zfs-fskit-disks` links to system libraries and carries no
-entitlements. For direct-device access it opens verified devices with administrator
-approval, drops privileges, and starts the sibling service as the current user.
+entitlements. During management setup an administrator approves a protected copy of the broker
+for one account. Its launchd listener accepts typed requests from the authenticated
+client. It checks eligible external devices before passing descriptors to the
+client. The pool service runs as the ordinary user.
 
 ## Signing and verification
 

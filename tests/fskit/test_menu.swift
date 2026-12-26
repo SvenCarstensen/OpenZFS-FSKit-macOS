@@ -96,7 +96,7 @@ private func testLayouts() throws {
             try require(try Request.command(request) == arguments && Request.guiCommand(request) == ["--gui"] + arguments,
                         "pass explicit \(argument) and the ordered UUIDs to the verified CLI")
             let slots = record.members + Array(repeating: ".", count: 4 - count)
-            let plan = BootPlan(record)
+            let plan = BootPlan(record, managed: false)
             try require(plan.listenerArguments == [BootPlan.broker.path, "--boot-listener", String(getuid()), pool, guid] + slots,
                         "pad the startup listener's \(argument) member slots")
             for action in ["status", "serve"] {
@@ -899,7 +899,7 @@ private func testBootJobs(_ record: PoolRecord) throws {
     let user = "menu_test-01"
     let ordered = [members[2], members[0], members[3], members[1]]
     let approved = PoolRecord(pool: record.pool, members: ordered, sizes: record.sizes, guid: record.guid)
-    let plan = BootPlan(approved)
+    let plan = BootPlan(approved, managed: false)
     let listenerArguments = [broker, "--boot-listener", String(getuid()), pool, guid] + ordered
     try require(plan.listenerArguments == listenerArguments,
                 "pin listener to the installed broker, real user, pool, GUID and ordered member UUIDs")
@@ -1467,10 +1467,7 @@ private func testGUIProcess() throws {
     }
     try require(try run("ready") == Data(repeating: 65, count: 64 * 1024),
                 "retain the start of the report while both GUI output streams fully drain")
-    let denied = word("Die Datenträgerfreigabe ist fehlgeschlagen oder wurde abgebrochen.",
-                      "Drive authorization failed or was canceled.",
-                      "L’autorisation d’accès aux disques a échoué ou a été annulée.",
-                      "La autorización de acceso a las unidades falló o se canceló.")
+    let denied = AccessPlan.unavailable
     for (mode, authorization) in [("denied", true), ("failed", false)] {
         do {
             _ = try run(mode)
@@ -1687,6 +1684,148 @@ private func testGUIActivity() throws {
     try require(Catalog.creationRecoveries().isEmpty, "successful recovery should remove the matching receipt")
 }
 
+private func testAccessProvisioning() throws {
+    let uid: uid_t = 501
+    let user = "pool-owner"
+    let group = "staff"
+    let home = "/Users/Pool Owner"
+    let menu = URL(fileURLWithPath: home + BootPlan.menuExecutable)
+    let jobs = try AccessPlan.jobs(uid: uid, user: user, group: group, home: home)
+    let decoder = PropertyListDecoder()
+    let listener = try decoder.decode(AccessPlan.Job.self, from: jobs.listener.encode())
+    try require(listener.Label == "org.openzfsonosx.fskit.access" &&
+                listener.ProgramArguments == [AccessPlan.broker.path, "--access-listener", "501"] &&
+                listener.UserName == nil && listener.MachServices == [AccessPlan.label: true],
+                "enroll exactly one ordinary UID in the root storage listener")
+    let startup = try decoder.decode(AccessPlan.Job.self, from: jobs.startup.encode())
+    try require(startup.Label == AccessPlan.startupLabel && startup.UserName == user && startup.GroupName == group &&
+                startup.ProgramArguments == [menu.path, "--boot-mount", "early", "--selected"] &&
+                startup.EnvironmentVariables == ["HOME": home, "USER": user, "LOGNAME": user] &&
+                startup.RunAtLoad == true && startup.MachServices == nil,
+                "startup runs only as the enrolled user and resolves a private selection")
+    let login = try decoder.decode(AccessPlan.Job.self, from: AccessPlan.loginJob(menu: menu))
+    try require(login.ProgramArguments == [menu.path, "--boot-mount", "login", "--selected"] &&
+                login.LimitLoadToSessionType == "Aqua" && login.RunAtLoad == true,
+                "the login fallback reads the same selection")
+    let domain = "gui/501"
+    let plist = URL(fileURLWithPath: home + "/Library/LaunchAgents/" + BootPlan.label + ".login.plist")
+    func listing(_ arguments: [String], path: URL = plist) -> Data {
+        let fields = arguments.map { "\t\t" + $0 }.joined(separator: "\n")
+        return Data("""
+            \(domain)/\(BootPlan.label).login = {
+            \tpath = \(path.path)
+            \ttype = LaunchAgent
+            \tprogram = \(menu.path)
+            \targuments = {
+            \(fields)
+            \t}
+            }
+            """.utf8)
+    }
+    let prefix = [menu.path, "--boot-mount", "login"]
+    try require(AccessPlan.loginJobState(listing(prefix + ["--selected"]), menu: menu, domain: domain, plist: plist) == .current &&
+                AccessPlan.loginJobState(listing(prefix + ["old-pool"]), menu: menu, domain: domain, plist: plist) == .legacy &&
+                AccessPlan.loginJobState(listing(prefix + ["--unverified"]), menu: menu, domain: domain, plist: plist) == .conflict &&
+                AccessPlan.loginJobState(listing(prefix + ["--selected"], path: menu), menu: menu, domain: domain, plist: plist) == .conflict,
+                "recovery only restarts the known legacy or current login agent")
+    try require((try? AccessPlan.jobs(uid: 0, user: user, group: group, home: home)) == nil &&
+                (try? AccessPlan.jobs(uid: uid, user: "root", group: group, home: home)) == nil &&
+                (try? AccessPlan.jobs(uid: uid, user: user, group: "wheel", home: home)) == nil &&
+                (try? AccessPlan.jobs(uid: uid, user: user, group: group, home: "/tmp/user\nname")) == nil,
+                "root identities and unsafe paths are rejected")
+
+    let fm = FileManager.default
+    let fixture = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("access-\(UUID().uuidString)")
+    defer { try? fm.removeItem(at: fixture) }
+    let contents = fixture.appendingPathComponent("Owner's payload")
+    for path in BootPlan.files {
+        let source = contents.appendingPathComponent(path)
+        try fm.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(path.utf8).write(to: source)
+    }
+    let oldJobs = (listener: Data("old listener".utf8), startup: Data("old startup".utf8))
+    let install = try AccessPlan.installScript(contents: contents, jobs: jobs, team: "ABCDEFGHIJ",
+                                               identifier: "org.example.fskit", migration: nil)
+    let migrate = try AccessPlan.installScript(contents: contents, jobs: jobs, team: "ABCDEFGHIJ",
+                                               identifier: "org.example.fskit", migration: oldJobs)
+    let update = try AccessPlan.updateScript(contents: contents, team: "ABCDEFGHIJ",
+                                             identifier: "org.example.fskit", previous: oldJobs)
+    let repair = AccessPlan.repairScript(previous: oldJobs)
+    try require(!install.contains("/bin/launchctl bootout system/\(BootPlan.label)\n") &&
+                migrate.contains("/bin/launchctl bootout system/\(BootPlan.label)\n") &&
+                migrate.contains("restore_listener=yes") && migrate.contains("restore_startup=yes"),
+                "legacy startup is retired only when migration can restore it")
+    try require(update.contains("/bin/mv \"$root\" previous") && update.contains("/bin/mv \"$stage/previous\" \"$root\""),
+                "the previous protected payload is preserved until the update succeeds")
+    try require(repair.contains("if ! /bin/launchctl print system/\(AccessPlan.label)") &&
+                repair.contains("if ! /bin/launchctl print system/\(AccessPlan.startupLabel)") &&
+                repair.contains("test \"$committed\" = no && test \"$listener_loaded\" = yes"),
+                "repair only loads missing jobs and never stops a previously running listener")
+    for script in [install, migrate, update] {
+        try require(script.contains(BootPlan.shellQuote(contents.appendingPathComponent(BootPlan.files[0]).path)) &&
+                    script.contains("codesign --verify --strict") && script.contains("payload/Frameworks/*.dylib"),
+                    "the fixed privileged payload preserves literal paths and verifies its binaries and libraries")
+        let url = fixture.appendingPathComponent("setup.sh")
+        try Data(script.utf8).write(to: url)
+        _ = try Tools.runGUIProcess(URL(fileURLWithPath: "/bin/sh"), ["-n", url.path])
+    }
+    let repairFile = fixture.appendingPathComponent("repair.sh")
+    try Data(repair.utf8).write(to: repairFile)
+    _ = try Tools.runGUIProcess(URL(fileURLWithPath: "/bin/sh"), ["-n", repairFile.path])
+}
+
+private func testStartupSelection(_ record: PoolRecord) throws {
+    let managed = BootPlan(record, managed: true)
+    try require(managed.clientBroker == AccessPlan.broker, "use the enrolled protected broker")
+    try require(managed.command("status") == ["--access", "status", record.pool] + record.slots + [record.guid],
+                "readonly startup status pins the selected pool GUID")
+    try require(managed.command("serve") == ["--access", "serve-checked", record.pool] + record.slots + [record.guid],
+                "writable startup uses the same member order and GUID")
+    guard let resolved = realpath(FileManager.default.temporaryDirectory.path, nil) else {
+        throw TestFailure(message: "resolve the startup fixture directory")
+    }
+    defer { free(resolved) }
+    let dir = URL(fileURLWithPath: String(cString: resolved)).appendingPathComponent(UUID().uuidString)
+    guard mkdir(dir.path, 0o700) == 0 else { throw TestFailure(message: "private startup fixture") }
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try require(try BootPlan.readSelection(in: dir) == nil, "no startup selection")
+    func failAgent() throws { throw PoolFailure("synthetic login agent failure") }
+    try require((try? BootPlan.enableSelection(record, in: dir, configureAgents: failAgent)) == nil &&
+                (try BootPlan.readSelection(in: dir)) == nil,
+                "a failed login setup rolls back a new startup selection")
+    try BootPlan.enableSelection(record, in: dir) {}
+    try require((try? BootPlan.enableSelection(record, in: dir, configureAgents: failAgent)) == nil &&
+                (try BootPlan.readSelection(in: dir)) == record,
+                "a failed retry keeps an existing startup selection")
+    try BootPlan.writeSelection(record, in: dir)
+    try require(try BootPlan.readSelection(in: dir) == record, "the full registered identity is pinned")
+    // A pool named "auto-start" has an activity file in this directory too.
+    try Data("activity".utf8).write(to: dir.appendingPathComponent("auto-start.json"))
+    try require(try BootPlan.readSelection(in: dir) == record, "pool activity must never overwrite the selection")
+    let file = dir.appendingPathComponent(".startup-selection.json")
+    guard chmod(file.path, 0o644) == 0 else { throw TestFailure(message: "fixture chmod") }
+    do {
+        _ = try BootPlan.readSelection(in: dir)
+        throw TestFailure(message: "owner-private selection required")
+    } catch is PoolFailure {}
+    try BootPlan.writeSelection(record, in: dir)
+    let link = dir.appendingPathComponent("alias")
+    guard Darwin.link(file.path, link.path) == 0 else { throw TestFailure(message: "fixture link") }
+    do {
+        _ = try BootPlan.readSelection(in: dir)
+        throw TestFailure(message: "a multiply linked selection must be rejected")
+    } catch is PoolFailure {}
+    try BootPlan.removeSelection(in: dir)
+    try BootPlan.removeSelection(in: dir)
+    guard symlink(link.path, file.path) == 0 else { throw TestFailure(message: "fixture symlink") }
+    do {
+        _ = try BootPlan.readSelection(in: dir)
+        throw TestFailure(message: "a symlink cannot select a startup pool")
+    } catch is PoolFailure {}
+    try BootPlan.removeSelection(in: dir)
+    try require(try BootPlan.readSelection(in: dir) == nil, "selection removal is idempotent")
+}
+
 @main
 struct MenuTests {
     @MainActor
@@ -1737,6 +1876,8 @@ struct MenuTests {
         try testBootReadOnlyPreflight()
         try testBootReadOnlyStatus(record)
         try testBootMarkerFile()
+        try testStartupSelection(record)
+        try testAccessProvisioning()
         try testRequests(record)
         try testGUIProcess()
         try testGUIProgress()

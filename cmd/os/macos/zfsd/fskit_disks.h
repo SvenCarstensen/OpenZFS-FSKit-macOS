@@ -35,6 +35,9 @@ const fskit_disk_create_t *fskit_disk_create_request(const char *operation,
     bool confirmed);
 /* Count members (including "-"), or return zero for invalid "." padding. */
 int fskit_disk_member_count(char *const *refs);
+bool fskit_disk_valid_pool_name(const char *pool);
+int fskit_disk_parse_selection(char *const *refs, bool read_only,
+    const uuid_t absent, uuid_t *ids, unsigned int *selected);
 int fskit_disk_parse_rebuild(const char *pool, char *const *extra,
     fskit_rebuild_t *rebuild);
 int fskit_disk_parse_pool_guid(const char *pool, const char *value,

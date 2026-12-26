@@ -24,18 +24,29 @@ struct BootPlan: Sendable {
     private static let backgroundLog = Logger(subsystem: label, category: "background-launcher")
     let record: PoolRecord
     let early: Bool
+    private let managed: Bool
 
-    init(_ record: PoolRecord, early: Bool = false) {
+    init(_ record: PoolRecord, early: Bool = false, managed: Bool = AccessPlan.enrolled) {
         self.record = record
         self.early = early
+        self.managed = managed
     }
 
     var listenerArguments: [String] {
         [Self.broker.path, "--boot-listener", String(getuid()), record.pool, record.guid] + record.slots
     }
 
+    var clientBroker: URL { managed ? AccessPlan.broker : Self.broker }
+
     func command(_ action: String) -> [String] {
-        ["--boot", action, record.pool, record.guid] + record.slots
+        if managed {
+            switch action {
+            case "status": return ["--access", "status", record.pool] + record.slots + [record.guid]
+            case "serve": return ["--access", "serve-checked", record.pool] + record.slots + [record.guid]
+            default: return []
+            }
+        }
+        return ["--boot", action, record.pool, record.guid] + record.slots
     }
 
     static func approvedArguments() -> [String]? {
@@ -55,7 +66,68 @@ struct BootPlan: Sendable {
         return job.ProgramArguments
     }
 
-    var installed: Bool { Self.approvedArguments() == listenerArguments }
+    var installed: Bool {
+        if managed { return AccessPlan.enrolled && (try? Self.readSelection()) == record }
+        return Self.approvedArguments() == listenerArguments
+    }
+
+    private static let selectionName = ".startup-selection.json"
+
+    private static func selectionDirectory(_ directory: URL) throws -> Int32 {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { throw PoolFailure("OpenZFS – startup directory") }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == getuid(), st.st_mode & 0o077 == 0 else {
+            close(fd)
+            throw PoolFailure("OpenZFS – startup directory")
+        }
+        return fd
+    }
+
+    static func readSelection(in directory: URL = Catalog.activityDir) throws -> PoolRecord? {
+        let dir = try selectionDirectory(directory)
+        defer { close(dir) }
+        let fd = openat(dir, selectionName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 && errno == ENOENT { return nil }
+        guard fd >= 0 else { throw PoolFailure(selectionName) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == getuid(), st.st_nlink == 1,
+              st.st_mode & S_IFMT == S_IFREG, st.st_mode & 0o077 == 0,
+              st.st_size > 0, st.st_size <= 16384,
+              let data = try file.read(upToCount: 16385), data.count == st.st_size else {
+            throw PoolFailure(selectionName)
+        }
+        let record = try JSONDecoder().decode(PoolRecord.self, from: data)
+        return try record.checked(record.pool)
+    }
+
+    // The setup lock serializes changes. Publish an entire selection or none.
+    static func writeSelection(_ record: PoolRecord, in directory: URL = Catalog.activityDir) throws {
+        let data = try JSONEncoder().encode(record.checked(record.pool))
+        let dir = try selectionDirectory(directory)
+        defer { close(dir) }
+        let temp = ".auto-start-" + UUID().uuidString
+        let fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw PoolFailure(selectionName) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { _ = unlinkat(dir, temp, 0) }
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        try file.close()
+        guard renameat(dir, temp, dir, selectionName) == 0, fsync(dir) == 0 else {
+            throw PoolFailure(selectionName)
+        }
+    }
+
+    static func removeSelection(in directory: URL = Catalog.activityDir) throws {
+        let dir = try selectionDirectory(directory)
+        defer { close(dir) }
+        let result = unlinkat(dir, selectionName, 0)
+        if result != 0 && errno == ENOENT { return }
+        guard result == 0, fsync(dir) == 0 else { throw PoolFailure(selectionName) }
+    }
 
     struct Retry {
         private var next: TimeInterval = 0.1
@@ -257,12 +329,41 @@ struct BootPlan: Sendable {
             }
             if unlink(marker.path) != 0 && errno != ENOENT { throw PoolFailure("OpenZFS – session") }
         }
+        if managed {
+            try AccessPlan.refreshStartupAgents(starting: true, expecting: record)
+            return
+        }
         let job = Self.domain + "/" + Self.label + ".login"
         if (try? capture(Self.launchctl, ["print", job])) == nil {
             _ = try capture(Self.launchctl, ["bootstrap", Self.domain, Self.loginAgent.path])
         } else {
             _ = try capture(Self.launchctl, ["kickstart", job])
         }
+    }
+
+    func reconnectAndWait() throws -> Mounted {
+        guard installed else { throw PoolFailure("OpenZFS – startup selection changed") }
+        let requested = Date()
+        if let volume = try Mounted.all().first(where: { $0.pool == record.pool }) { return volume }
+        try reconnect()
+        // The login worker can wait for external drives for up to 210 seconds.
+        let deadline = ProcessInfo.processInfo.systemUptime + 220
+        var retry = Retry()
+        repeat {
+            if let volume = try Mounted.all().first(where: { $0.pool == record.pool }) {
+                return volume
+            }
+            if let event = try? Catalog.read(Catalog.statusFile(record.pool), as: Activity.self),
+               event.guid == record.guid, event.operation == "mount",
+               event.timestamp >= requested, event.state == "failed" { break }
+            let delay = retry.delay(remaining: deadline - ProcessInfo.processInfo.systemUptime)
+            guard delay > 0 else { break }
+            Thread.sleep(forTimeInterval: delay)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw PoolFailure(word("Der Pool wurde nicht eingehängt. Prüfe FSKit und die registrierten Laufwerke.",
+                               "Mount failed. Check FSKit and the registered drives.",
+                               "Le montage a échoué. Vérifiez FSKit et les disques enregistrés.",
+                               "No se pudo montar el pool. Comprueba FSKit y las unidades registradas."))
     }
 
     static func eligible(_ row: Row, record: PoolRecord, pending: Pending?) -> Bool {
@@ -319,19 +420,31 @@ struct BootPlan: Sendable {
 
     static func run(_ parameters: [String]) throws {
         guard getuid() > 0, geteuid() == getuid(), parameters.count == 2,
-              ["early", "background", "login"].contains(parameters[0]), nameOK(parameters[1]) else {
+              ["early", "background", "login"].contains(parameters[0]),
+              parameters[1] == "--selected" || nameOK(parameters[1]) else {
             throw PoolFailure("OpenZFS – startup arguments")
         }
         let started = ProcessInfo.processInfo.systemUptime
         let mode = parameters[0]
         let early = mode == "background"
-        let name = parameters[1]
         let tools = Tools.installed
         try tools.verify()
         try Catalog.prepare()
-        let record = try tools.record(name)
+        let record: PoolRecord
+        if parameters[1] == "--selected" {
+            guard AccessPlan.enrolled else { throw PoolFailure("OpenZFS – management setup") }
+            guard let selection = try readSelection() else { return }
+            record = try tools.record(selection.pool)
+            guard record == selection else { throw PoolFailure("OpenZFS – startup selection changed") }
+        } else {
+            record = try tools.record(parameters[1])
+        }
+        let name = record.pool
         let plan = BootPlan(record, early: early)
         guard plan.installed else { throw PoolFailure("OpenZFS – approval changed") }
+        if plan.managed && !PoolServiceBuild.matches(host: tools.host, broker: plan.clientBroker) {
+            throw PoolFailure(AccessPlan.unavailable)
+        }
         if mode == "early" {
             // When rechecking startup on a live volume, compare visibility
             // without importing anything or delaying a cold start.

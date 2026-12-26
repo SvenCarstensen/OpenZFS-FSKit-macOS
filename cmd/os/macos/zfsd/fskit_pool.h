@@ -50,6 +50,9 @@ const char *fskit_pool_disk_layout(void);
 int fskit_pool_open_disks_checked(const char *pool,
     const char *const paths[FSKIT_POOL_VDEVS],
     const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid, int require_clean);
+int fskit_pool_open_disks_readonly_checked(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid);
 /*
  * Check or rebuild an exported disk pool. The zero-based target indexes
  * the replacement in the supplied paths and fds. ZFS identifies the

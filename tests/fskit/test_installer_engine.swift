@@ -173,6 +173,20 @@ private struct InstallerEngineTests {
     static func main() throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).standardizedFileURL
         try expect(root.deletingLastPathComponent().lastPathComponent == "engine-dev", "private fixture root")
+        let listener = "/Library/PrivilegedHelperTools/org.openzfsonosx.fskit.access/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks"
+        guard let job = InstallEngine.listenerJob(for: listener) else { throw InstallerError("known listener") }
+        let lines = ["system/\(job.label) = {", "\tpath = /Library/LaunchDaemons/\(job.label).plist",
+                     "\ttype = LaunchDaemon", "\tstate = running", "\tprogram = \(listener)",
+                     "\targuments = {", "\t\t\(listener)", "\t\t\(job.mode)", "\t}",
+                     "\tpid = 123", "}"]
+        func accepts(_ listing: [String], pid: Int32 = 123) -> Bool {
+            InstallEngine.isProtectedListener(Data(listing.joined(separator: "\n").utf8),
+                                              pid: pid, path: listener, label: job.label, mode: job.mode)
+        }
+        try expect(accepts(lines), "matching root launchd listener may stay loaded")
+        try expect(!accepts(lines, pid: 321), "a client of the same executable must exit")
+        try expect(!accepts(lines.filter { !$0.contains("--access-listener") }), "verify the listener role")
+        try expect(InstallEngine.listenerJob(for: "/tmp/zfs-fskit-disks") == nil, "only fixed system paths")
         try checkProfiles()
         try checkLanguages(root)
 

@@ -10,6 +10,11 @@ Enable “OpenZFS Filesystem Extension” in System Settings → General → Log
 missing, eject any active ZFS volumes, wait for export, and then open the installed
 “OpenZFS FSKit” app.
 
+Choose “Set up pool access…” in the installer or OpenZFS menu. One administrator
+approval lets this account manage eligible external drives with unmounted ZFS partitions,
+including drives you connect later. Mount, eject and maintenance then work without an
+administrator password. You still confirm creation, replacement and deletion.
+
 Move and mount an existing pool
 
 1. Fully export the pool on the original Mac, then connect all its drives to the
@@ -22,9 +27,6 @@ Move and mount an existing pool
    choose “Mount…”. The volume appears under Locations in Finder. You can also choose
    “Open in Finder” from the pool menu.
 
-Follow registration and maintenance in the OpenZFS menu. If macOS requests
-access to the drives, confirm in the system dialog.
-
 Close open files and eject the volume in Finder or choose “Eject…” in the pool menu.
 Wait for the pool to finish exporting before disconnecting the drives. Eject any
 other active ZFS volume before mounting.
@@ -34,7 +36,7 @@ Connect at startup
 On the installer’s last page, you can select a registered pool and enable automatic
 startup. If no pool is registered yet, register it from the OpenZFS menu and then
 choose “Connect at startup…” in the pool menu. Automatic startup supports one pool
-per Mac. macOS may ask for administrator approval during setup.
+per Mac.
 
 At startup, macOS connects the pool in the background under your user account when
 all its authorized drives and the file system extension are ready. If startup cannot
@@ -94,15 +96,13 @@ use a two-drive mirror.
     ~/.local/bin/zfs-fskit --help
     ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
     ~/.local/bin/zfs-fskit register POOL mirror UUID1 UUID2
+    ~/.local/bin/zfs-fskit access check
+    ~/.local/bin/zfs-fskit mount POOL
+    ~/.local/bin/zfs-fskit unmount POOL
     ~/.local/bin/zfs-fskit mount-instructions POOL
 
-If you have no pool.json, use “register” with the layout and all GPT partition UUIDs
-in slot order.
-For a manual session, run “~/.local/bin/zfs-fskit zpool status POOL” and the printed
-“serve” command in the first Terminal window. Wait for “Serving zfs://localhost/POOL” and run the printed mount command in a
-second window as a regular user. For read-only access, use “serve-ro” and append “ro” to
-the mount command. Eject in Finder, then press Ctrl-C in the first window and wait for
-the export. Run “echo $?” immediately and disconnect the drives only after status 0.
+Use “register” with the layout and the partition UUIDs in slot order if you have no
+pool.json. Use “mount-instructions” for the read-only recovery workflow.
 
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace

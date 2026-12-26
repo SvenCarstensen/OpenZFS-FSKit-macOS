@@ -1376,6 +1376,20 @@ fskit_pool_open_disks_checked(const char *pool,
 	return (error);
 }
 
+int
+fskit_pool_open_disks_readonly_checked(const char *pool,
+    const char *const paths[FSKIT_POOL_VDEVS],
+    const int fds[FSKIT_POOL_VDEVS], uint64_t expected_guid)
+{
+	if (expected_guid == 0)
+		return (EINVAL);
+	pthread_mutex_lock(&pool_lock);
+	int error = open_disk_pool(pool, paths, fds, NULL, B_TRUE,
+	    expected_guid, B_FALSE);
+	pthread_mutex_unlock(&pool_lock);
+	return (error);
+}
+
 static int
 open_pool(const char *pool, const char *const paths[FSKIT_POOL_VDEVS],
     boolean_t create, boolean_t read_only, uint64_t new_bytes)

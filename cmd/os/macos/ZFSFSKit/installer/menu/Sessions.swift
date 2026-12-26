@@ -178,10 +178,7 @@ struct Tools: Sendable {
     static func guiError(status: Int32?, detail: String) -> PoolFailure {
         let summary: String
         if status == 125 {
-            summary = word("Die Datenträgerfreigabe ist fehlgeschlagen oder wurde abgebrochen.",
-                           "Drive authorization failed or was canceled.",
-                           "L’autorisation d’accès aux disques a échoué ou a été annulée.",
-                           "La autorización de acceso a las unidades falló o se canceló.")
+            summary = AccessPlan.unavailable
         } else {
             summary = word("Der Vorgang konnte nicht abgeschlossen werden.",
                            "The operation could not be completed.",
@@ -523,7 +520,7 @@ struct Session {
         let log = Logger(subsystem: BootPlan.label, category: "session")
         log.notice("Starting read-only pool status early=\(plan.early, privacy: .public)")
         try Self.checkStartupStatus(record, status: {
-            try capture(BootPlan.broker, plan.command("status"), qualityOfService: .userInitiated)
+            try capture(plan.clientBroker, plan.command("status"), qualityOfService: .userInitiated)
         }, inventory: { try Inventory.startup(record) })
         log.notice("Read-only pool status verified")
         return StartupStatus(plan: plan)
@@ -534,17 +531,10 @@ struct Session {
         let background = startup?.plan
         let bootLog = background.map { _ in Logger(subsystem: BootPlan.label, category: "session") }
         try checkAbsent()
-        let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
         if let background {
             guard !manual, background.record == record, try tools.record(pool) == record else {
                 throw PoolFailure("OpenZFS – configuration")
             }
-        } else if !manual {
-            let authorization = try runForeground(sudo.path, ["-v"], capture: false)
-            guard authorization.status == 0 else { throw PoolFailure("sudo") }
-            let report = try tools.runCLI(["zpool","status",pool], capture: true)
-            try Self.checkReadOnlyStatus(report, record: record)
-            guard try tools.record(pool) == record else { throw PoolFailure(String(decoding: report, as: UTF8.self)) }
         }
         try checkAbsent()
         let logURL = Catalog.activityDir.appendingPathComponent(UUID().uuidString + ".log")
@@ -569,13 +559,12 @@ struct Session {
         }
         let priorLabel = tools.label(record)
         let service = Self.poolService()
-        if manual {
+        if let background {
+            service.executableURL = background.clientBroker
+            service.arguments = background.command("serve")
+        } else {
             service.executableURL = tools.cli
             service.arguments = try Request.guiMountCommand(record: record)
-        } else {
-            service.executableURL = background == nil ? sudo : BootPlan.broker
-            service.arguments = background?.command("serve") ??
-                (["-n","--",tools.broker.path,"serve-checked",pool] + record.slots + [record.guid])
         }
         service.standardInput = FileHandle.nullDevice
         service.standardOutput = output
@@ -630,12 +619,10 @@ struct Session {
             while !recent().split(separator:"\n").contains("Serving zfs://localhost/\(pool)") {
                 try checkStopping()
                 let running = service.isRunning
-                // The system can wait for an administrator in one-time mode.
-                // Its CLI exits on authorization failure or cancellation.
-                guard running, manual || ProcessInfo.processInfo.systemUptime < deadline else {
+                guard running, ProcessInfo.processInfo.systemUptime < deadline else {
                     if running { bootLog?.error("Timed out waiting for pool service to report Serving") }
-                    if manual {
-                        let status = service.terminationReason == .exit ? service.terminationStatus : nil
+                    if background == nil {
+                        let status = !running && service.terminationReason == .exit ? service.terminationStatus : nil
                         throw Tools.guiError(status: status, detail: recent())
                     }
                     throw PoolFailure("OpenZFS: " + recent())
@@ -663,7 +650,7 @@ struct Session {
             bootLog?.notice("Pool service reported ONLINE")
             try checkStopping()
             try checkAbsent()
-            if manual, try tools.record(pool) != record { throw PoolFailure("OpenZFS – configuration") }
+            if try tools.record(pool) != record { throw PoolFailure("OpenZFS – configuration") }
             let path: String
             do {
                 let mode = background == nil ? "mount" : "mount-startup"

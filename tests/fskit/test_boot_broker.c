@@ -17,6 +17,8 @@ static bool media_unavailable;
 static bool media_changed;
 static dev_t denied_device;
 static bool media_resolution_forbidden;
+static const char *expected_absent;
+static bool absent_appeared;
 
 static void
 check_acl(int fd)
@@ -44,9 +46,15 @@ int
 fixture_resolve(char *const *refs, bool image, bool opened, bool readonly,
     const uuid_t absent, fskit_disk_t *disks)
 {
-	(void) readonly;
 	assert(!media_resolution_forbidden);
-	assert(!image && !absent);
+	assert(!image && ((absent != NULL) == (expected_absent != NULL)));
+	if (absent) {
+		uuid_string_t text;
+		uuid_unparse_lower(absent, text);
+		assert(!strcmp(text, expected_absent));
+		if (opened && absent_appeared)
+			return (EBUSY);
+	}
 	if (media_unavailable)
 		return (ENOENT);
 	int members = fskit_disk_member_count(refs);
@@ -55,7 +63,9 @@ fixture_resolve(char *const *refs, bool image, bool opened, bool readonly,
 		memset(&disks[i], 0, sizeof (disks[i]));
 		disks[i].fd = -1;
 		disks[i].unused = i >= members;
-		if (disks[i].unused)
+		disks[i].omitted = i < members && !strcmp(refs[i], "-");
+		assert(!disks[i].omitted || readonly);
+		if (disks[i].unused || disks[i].omitted)
 			continue;
 		strlcpy(disks[i].path, fixture_paths[i], sizeof (disks[i].path));
 		disks[i].partition = i + 1;
@@ -93,7 +103,8 @@ check_sender(void *context)
 }
 
 static void
-check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
+check_disks_reply(xpc_object_t request, unsigned int selected, bool readonly,
+    int expected, void (^process)(xpc_connection_t, xpc_object_t))
 {
 	xpc_connection_t listener = xpc_connection_create(NULL, NULL);
 	xpc_connection_set_event_handler(listener, ^(xpc_object_t event) {
@@ -104,7 +115,7 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 			if (xpc_get_type(incoming) == XPC_TYPE_DICTIONARY) {
 				assert(xpc_connection_get_euid(peer) == geteuid());
 				assert(check_sender(incoming));
-				boot_reply(peer, incoming, pool);
+				process(peer, incoming);
 			}
 		});
 		xpc_connection_activate(peer);
@@ -138,17 +149,17 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 	assert(fskit_security_run(check_sender, reply));
 	assert(xpc_dictionary_get_int64(reply, "error") == expected);
 	assert(xpc_dictionary_get_count(reply) ==
-	    (size_t)(expected ? 1 : pool->members + 1));
+	    (size_t)(expected ? 1 : __builtin_popcount(selected) + 1));
 	int fds[FSKIT_DISKS];
 	if (!expected)
-		assert(boot_reply_descriptors(reply, pool, fds) == 0);
+		assert(broker_reply_descriptors(reply, selected, fds) == 0);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
-		if (expected || i >= pool->members)
+		bool has_fd = (selected & (1U << i)) != 0;
+		if (expected || !has_fd)
 			assert(!xpc_dictionary_get_value(reply, disk_keys[i]));
-		if (!expected && i < pool->members) {
+		if (!expected && has_fd) {
 			assert(fds[i] > STDERR_FILENO);
 			assert(fcntl(fds[i], F_GETFD) & FD_CLOEXEC);
-			bool readonly = boot_string_is(request, "operation", "status");
 			assert((fcntl(fds[i], F_GETFL) & O_ACCMODE) ==
 			    (readonly ? O_RDONLY : O_RDWR));
 			unsigned char slot;
@@ -167,9 +178,28 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 }
 
 static void
-check_bad_descriptors(const boot_pool_t *pool)
+check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 {
-	assert(pool->members == 2);
+	check_disks_reply(request, (1U << pool->members) - 1,
+	    boot_string_is(request, "operation", "status"), expected,
+	    ^(xpc_connection_t peer, xpc_object_t incoming) {
+		boot_reply(peer, incoming, pool);
+	});
+}
+
+static void
+check_access_reply(xpc_object_t request, unsigned int selected, bool readonly,
+    int expected)
+{
+	check_disks_reply(request, selected, readonly, expected,
+	    ^(xpc_connection_t peer, xpc_object_t incoming) {
+		access_reply(peer, incoming);
+	});
+}
+
+static void
+check_bad_descriptors(void)
+{
 	int fd = open(fixture_paths[0], O_RDONLY | O_CLOEXEC);
 	assert(fd > STDERR_FILENO);
 	xpc_object_t reply = xpc_dictionary_create_empty();
@@ -178,12 +208,15 @@ check_bad_descriptors(const boot_pool_t *pool)
 	xpc_dictionary_set_fd(reply, disk_keys[1], fd);
 	xpc_dictionary_set_fd(reply, disk_keys[2], fd);
 	int fds[FSKIT_DISKS];
-	assert(boot_reply_descriptors(reply, pool, fds) == EINVAL);
+	assert(broker_reply_descriptors(reply, 3, fds) == EINVAL);
 	xpc_dictionary_set_value(reply, disk_keys[1], NULL);
-	assert(boot_reply_descriptors(reply, pool, fds) == EINVAL);
+	assert(broker_reply_descriptors(reply, 3, fds) == EINVAL);
+	assert(broker_reply_descriptors(reply, 5, fds) == 0);
+	close(fds[0]);
+	close(fds[2]);
 	xpc_dictionary_set_value(reply, disk_keys[2], NULL);
 	xpc_dictionary_set_string(reply, disk_keys[1], ".");
-	assert(boot_reply_descriptors(reply, pool, fds) == EBADF);
+	assert(broker_reply_descriptors(reply, 3, fds) == EBADF);
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		assert(fds[i] == -1);
 	xpc_release(reply);
@@ -286,6 +319,155 @@ check_gui_syntax(void)
 	}
 }
 
+static int
+argument_count(char *const *argv)
+{
+	int argc = 0;
+	while (argv[argc])
+		argc++;
+	return (argc);
+}
+
+#define ACCESS_BROKER_ARGS "zfs-fskit-disks", "--access"
+#define MEMBER_ONE "11111111-1111-1111-1111-111111111111"
+#define MEMBER_TWO "22222222-2222-2222-2222-222222222222"
+#define MEMBER_THREE "33333333-3333-3333-3333-333333333333"
+#define MEMBER_FOUR "44444444-4444-4444-4444-444444444444"
+#define TWO_MEMBERS "test", MEMBER_ONE, MEMBER_TWO, ".", "."
+#define FOUR_MEMBERS "test", MEMBER_ONE, MEMBER_TWO, MEMBER_THREE, MEMBER_FOUR
+#define ABSENT_UUID "abcbaabc-1111-1111-1111-111111111111"
+
+static void
+check_access_syntax(void)
+{
+	char *denied[][14] = {
+		{ACCESS_BROKER_ARGS, "--virtual", "status", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "--socket", "/tmp/zfs.sock", "serve-checked", TWO_MEMBERS, "1"},
+		{ACCESS_BROKER_ARGS, "--disk-fds", "status", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "--gui", "status", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "serve", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "serve-ro", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "scrub", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "snapshot", TWO_MEMBERS, "daily"},
+		{ACCESS_BROKER_ARGS, "create-mirror", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "destroy", TWO_MEMBERS, "1"},
+		{ACCESS_BROKER_ARGS, "rename", TWO_MEMBERS, "1", "new_name"},
+		{ACCESS_BROKER_ARGS, "--confirm-rename", "status", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "rebuild", TWO_MEMBERS, "1", ABSENT_UUID, "1", "4096"},
+		{ACCESS_BROKER_ARGS, "serve-ro-checked", TWO_MEMBERS},
+		{ACCESS_BROKER_ARGS, "check", "test"},
+	};
+	for (size_t i = 0; i < sizeof (denied) / sizeof (denied[0]); i++) {
+		pid_t child = fork();
+		assert(child >= 0);
+		if (child == 0) {
+			assert(freopen("/dev/null", "w", stderr));
+			xpc_object_t request = access_encode(argument_count(denied[i]), denied[i]);
+			xpc_release(request);
+			_exit(0);
+		}
+		int status;
+		assert(waitpid(child, &status, 0) == child);
+		assert(WIFEXITED(status) && WEXITSTATUS(status) == 2);
+	}
+}
+
+static void
+check_access_requests(void)
+{
+	struct {
+		char *args[14];
+		unsigned int selected;
+		bool readonly;
+		bool replacing;
+	} allowed[] = {
+		{{ACCESS_BROKER_ARGS, "check"}, 0, true, false},
+		{{ACCESS_BROKER_ARGS, "status", TWO_MEMBERS}, 3, true, false},
+		{{ACCESS_BROKER_ARGS, "status", TWO_MEMBERS, "1"}, 3, true, false},
+		{{ACCESS_BROKER_ARGS, "status", "test", "-", MEMBER_TWO, ".", "."}, 2, true, false},
+		{{ACCESS_BROKER_ARGS, "serve-checked", TWO_MEMBERS, "1"}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "serve-ro-checked", "test", "-", MEMBER_TWO, ".", ".", "1"}, 2, true, false},
+		{{ACCESS_BROKER_ARGS, "scrub-checked", TWO_MEMBERS, "1"}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "snapshot-checked", TWO_MEMBERS, "day 1", "1"}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-destroy", "create-mirror", TWO_MEMBERS}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-destroy", "create-raidz1", TWO_MEMBERS}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-destroy", "create-raidz2", FOUR_MEMBERS}, 15, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-destroy", "create-raidz3", FOUR_MEMBERS}, 15, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-destroy", "create", FOUR_MEMBERS}, 15, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-destroy-pool", "destroy", TWO_MEMBERS, "1"}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "--confirm-rename", "rename", TWO_MEMBERS, "1", "new_name"}, 3, false, false},
+		{{ACCESS_BROKER_ARGS, "plan-rebuild", TWO_MEMBERS, "1", ABSENT_UUID, "1", "4096"}, 3, true, true},
+		{{ACCESS_BROKER_ARGS, "--confirm-replace", "rebuild", TWO_MEMBERS, "2", ABSENT_UUID, "1", "4096"}, 3, false, true},
+	};
+	for (size_t i = 0; i < sizeof (allowed) / sizeof (allowed[0]); i++) {
+		char **args = allowed[i].args;
+		xpc_object_t request = access_encode(argument_count(args), args);
+		expected_absent = allowed[i].replacing ? ABSENT_UUID : NULL;
+		media_resolution_forbidden = allowed[i].selected == 0;
+		check_access_reply(request, allowed[i].selected, allowed[i].readonly, 0);
+		if (allowed[i].replacing) {
+			absent_appeared = true;
+			check_access_reply(request, 0, false, EBUSY);
+			absent_appeared = false;
+		}
+		xpc_release(request);
+	}
+	expected_absent = NULL;
+	char *status_args[] = {ACCESS_BROKER_ARGS, "status", TWO_MEMBERS, NULL};
+	xpc_object_t status = access_encode(argument_count(status_args), status_args);
+	media_changed = true;
+	check_access_reply(status, 0, false, ENODEV);
+	media_changed = false;
+	denied_device = 101;
+	check_access_reply(status, 0, false, EBUSY);
+	denied_device = 0;
+	media_resolution_forbidden = true;
+	xpc_dictionary_set_int64(status, "version", ACCESS_VERSION + 1);
+	check_access_reply(status, 0, false, EINVAL);
+	xpc_dictionary_set_int64(status, "version", ACCESS_VERSION);
+	xpc_dictionary_set_string(status, "path", "/dev/rdisk1");
+	check_access_reply(status, 0, false, EINVAL);
+	xpc_dictionary_set_value(status, "path", NULL);
+	xpc_dictionary_set_string(status, disk_keys[1], MEMBER_ONE);
+	check_access_reply(status, 0, false, EINVAL);
+	xpc_dictionary_set_string(status, disk_keys[1], "/dev/rdisk1s2");
+	check_access_reply(status, 0, false, EINVAL);
+	xpc_dictionary_set_int64(status, disk_keys[1], 42);
+	check_access_reply(status, 0, false, EINVAL);
+	xpc_release(status);
+
+	char *destroy_args[] = {ACCESS_BROKER_ARGS, "--confirm-destroy-pool",
+	    "destroy", TWO_MEMBERS, "1", NULL};
+	xpc_object_t destroy = access_encode(argument_count(destroy_args), destroy_args);
+	xpc_dictionary_set_string(destroy, "confirmed", "true");
+	check_access_reply(destroy, 0, false, EINVAL);
+	xpc_dictionary_set_bool(destroy, "confirmed", true);
+	xpc_dictionary_set_string(destroy, "guid", "0");
+	check_access_reply(destroy, 0, false, EINVAL);
+	xpc_dictionary_set_string(destroy, "guid", "1");
+	xpc_dictionary_set_string(destroy, disk_keys[0], "-");
+	check_access_reply(destroy, 0, false, EINVAL);
+	xpc_release(destroy);
+	char *check_args[] = {ACCESS_BROKER_ARGS, "check", NULL};
+	xpc_object_t check = access_encode(argument_count(check_args), check_args);
+	xpc_dictionary_set_value(check, "version", NULL);
+	check_access_reply(check, 0, false, EINVAL);
+	xpc_dictionary_set_int64(check, "version", ACCESS_VERSION);
+	xpc_dictionary_set_string(check, "pool", "test");
+	check_access_reply(check, 0, false, EINVAL);
+	xpc_release(check);
+	media_resolution_forbidden = false;
+}
+
+#undef ACCESS_BROKER_ARGS
+#undef MEMBER_ONE
+#undef MEMBER_TWO
+#undef MEMBER_THREE
+#undef MEMBER_FOUR
+#undef TWO_MEMBERS
+#undef FOUR_MEMBERS
+#undef ABSENT_UUID
+
 int
 main(void)
 {
@@ -297,6 +479,7 @@ main(void)
 	check_create_syntax();
 	check_rename_syntax();
 	check_gui_syntax();
+	check_access_syntax();
 	char *args[] = {"test", "18446744073709551615",
 	    "11111111-1111-1111-1111-111111111111",
 	    "22222222-2222-2222-2222-222222222222",
@@ -402,10 +585,11 @@ main(void)
 		check_reply(&pool, request, EINVAL);
 		xpc_dictionary_set_string(request, disk_keys[i], ".");
 	}
-	check_bad_descriptors(&pool);
+	check_bad_descriptors();
+	check_access_requests();
 	xpc_release(request);
 	for (int i = 0; i < FSKIT_DISKS; i++)
 		assert(unlink(fixture_paths[i]) == 0);
-	puts("boot broker synthetic cases passed");
+	puts("boot and access broker synthetic cases passed");
 	return (0);
 }

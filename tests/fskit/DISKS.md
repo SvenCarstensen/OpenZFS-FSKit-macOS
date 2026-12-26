@@ -26,6 +26,11 @@ the GPT partitions separately and use disposable test data.
   queries the inventory. Record the UUIDs and their order outside the pool.
   BSD device names can change when a drive is reconnected.
 
+For the installed application, choose **Set up pool access…** and approve
+the system service once. Menu actions and the installed CLI then use the
+enrolled account. See the [installer guide](../../cmd/os/macos/ZFSFSKit/installer/README.md)
+for normal pool operations. The developer commands below run against a local build.
+
 ## Create and use a test pool
 
 Substitute the four validated GPT partition UUIDs for `UUID1` through

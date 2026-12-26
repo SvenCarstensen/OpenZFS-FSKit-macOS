@@ -10,7 +10,7 @@ enum Request {
         guard nameOK(name) else { throw PoolFailure("OpenZFS – pool") }
         let extra = Array(args.dropFirst(2))
         switch args[0] {
-        case "mount", "status", "scrub", "register-created": if extra.isEmpty { return }
+        case "mount", "unmount", "status", "scrub", "register-created": if extra.isEmpty { return }
         case "snapshot": if extra.count == 1, nameOK(extra[0]) { return }
         case "destroy": if extra.count == 1, let guid = UInt64(extra[0]), guid > 0, String(guid) == extra[0] { return }
         case "rename", "finish-rename":
@@ -233,6 +233,7 @@ enum Request {
 
     static func runManualMount(_ params: [String]) throws {
         signal(SIGPIPE, SIG_IGN)
+        signal(SIGHUP, SIG_IGN)
         var sentStartup = false
         func send(_ outcome: MountStartup) {
             guard !sentStartup else { return }
@@ -260,6 +261,8 @@ enum Request {
             let expected = try JSONDecoder().decode(PoolRecord.self, from: payload).checked(pool)
             let tools = Tools.installed
             try tools.verify()
+            // The caller can be the menu or a CLI that exits once mounted.
+            if getpgrp() != getpid(), setsid() < 0 { throw PoolFailure("OpenZFS – mount session") }
             try Catalog.prepare()
             let lock = try lockPool(pool)
             defer { close(lock) }
@@ -287,14 +290,44 @@ enum Request {
 
     static func run(_ args: [String]) throws {
         try validate(args)
-        guard isatty(STDIN_FILENO) == 1, tcgetpgrp(STDIN_FILENO) == getpgrp(),
-              getuid() > 0, getuid() == geteuid() else {
-            throw PoolFailure("Terminal")
-        }
         let pool = args[1]
         let op = args[0]
+        guard getuid() > 0, getuid() == geteuid() else { throw PoolFailure("OpenZFS – account") }
+        if op != "mount" && op != "unmount" {
+            guard isatty(STDIN_FILENO) == 1, tcgetpgrp(STDIN_FILENO) == getpgrp() else {
+                throw PoolFailure("Terminal")
+            }
+        }
         let tools = Tools.installed
         try tools.verify()
+        if op == "unmount" {
+            let volumes = try Mounted.all().filter { $0.pool == pool }
+            guard volumes.count == 1, let volume = volumes.first else {
+                throw PoolFailure(word("Der Pool ist nicht verbunden.", "The pool is not mounted.",
+                                       "Le pool n’est pas monté.", "El pool no está montado."))
+            }
+            try volume.eject()
+            return
+        }
+        if op == "mount" {
+            let record = try tools.record(pool)
+            let plan = BootPlan(record)
+            if plan.installed {
+                print(try plan.reconnectAndWait().path)
+            } else {
+                let worker = try ManualMount.start(record)
+                switch worker.waitForStartup() {
+                case .mounted:
+                    guard let volume = try Mounted.all().first(where: { $0.pool == pool }) else {
+                        throw PoolFailure("FSKit mount verification")
+                    }
+                    print(volume.path)
+                case .failed(let reason):
+                    throw PoolFailure(reason)
+                }
+            }
+            return
+        }
         try Catalog.prepare()
         let lock = try lockPool(pool)
         defer { close(lock) }
@@ -306,17 +339,13 @@ enum Request {
         }
         try session?.note(op,"running")
         do {
-            if op == "mount", let session {
-                try session.connect()
+            let cliArgs = try command(args)
+            if op == "status", let session {
+                let result = String(decoding: try tools.runCLI(cliArgs, capture: true), as: UTF8.self)
+                print(result)
+                try healthyReport(result, record: session.record)
             } else {
-                let cliArgs = try command(args)
-                if op == "status", let session {
-                    let result = String(decoding: try tools.runCLI(cliArgs, capture: true), as: UTF8.self)
-                    print(result)
-                    try healthyReport(result, record: session.record)
-                } else {
-                    _ = try tools.runCLI(cliArgs, capture: false)
-                }
+                _ = try tools.runCLI(cliArgs, capture: false)
             }
             try session?.note(op,"done")
             print("✓ " + word("Vorgang abgeschlossen.", "Completed.", "Opération terminée.", "Operación completada."))

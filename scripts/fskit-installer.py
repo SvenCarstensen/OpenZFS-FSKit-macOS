@@ -153,7 +153,7 @@ def build_menu(contents, work, args):
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
     })
-    swift(binaries / "OpenZFSMenu", SOURCES / "EngineStrings.swift", SOURCES / "Foreground.swift", SOURCES / "Compression.swift",
+    swift(binaries / "OpenZFSMenu", SOURCES / "EngineStrings.swift", SOURCES / "Foreground.swift", SOURCES / "Compression.swift", SOURCES / "PoolServiceBuild.swift",
           *sorted((SOURCES / "menu").glob("*.swift")))
     sign(app, args)
 
@@ -174,7 +174,7 @@ def stage(work, args, ids, profiles):
     cli = contents / "Helpers/FSKitCLI"
     cli.mkdir()
     swift(cli / "zfs-fskit", "-I", SOURCES / "cli/MacArchiveACL",
-          SOURCES / "Foreground.swift", SOURCES / "Compression.swift",
+          SOURCES / "Foreground.swift", SOURCES / "Compression.swift", SOURCES / "PoolServiceBuild.swift",
           SOURCES / "cli/TerraCLI.swift", SOURCES / "cli/MacArchive.swift",
           SOURCES / "cli/MacLinkPermissions.swift", SOURCES / "cli/MacMetadataCompare.swift")
     tool = args.build_dir / "zfs-fskit-files"

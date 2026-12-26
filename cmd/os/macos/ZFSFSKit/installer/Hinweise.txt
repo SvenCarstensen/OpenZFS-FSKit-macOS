@@ -10,6 +10,11 @@ Anmeldeobjekte & Erweiterungen → Nach Kategorie → Dateisystemerweiterungen.
 Fehlt das Menüleistensymbol, wirf aktive ZFS-Volumes aus, warte auf den Export und
 öffne dann die installierte App „OpenZFS FSKit“.
 
+Wähle im Installer oder OpenZFS-Menü „Poolzugriff einrichten…“. Mit einer
+einmaligen Adminfreigabe darf dieses Konto geeignete externe Laufwerke mit ausgehängten
+ZFS-Partitionen verwalten, auch später angeschlossene. Verbinden, Auswerfen und Wartung
+funktionieren dann ohne Adminpasswort. Anlegen, Ersetzen und Löschen bestätigst du weiterhin.
+
 Pool übernehmen und verbinden
 
 1. Exportiere den Pool am bisherigen Mac vollständig und verbinde alle Laufwerke des Pools mit
@@ -21,9 +26,6 @@ Pool übernehmen und verbinden
    „Verbinden…“. Das Volume erscheint im Finder unter „Orte“. Du kannst im Poolmenü
    auch „Im Finder öffnen“ wählen.
 
-Die Übernahme und Wartung laufen über das OpenZFS-Menü. Wenn macOS um Zugriff
-auf die Laufwerke bittet, bestätige die Freigabe im Systemdialog.
-
 Schließe offene Dateien und wirf das Volume im Finder oder über „Auswerfen…“ im
 Poolmenü aus. Warte vor dem Trennen der Laufwerke auf den vollständigen Export.
 Wirf ein anderes aktives ZFS-Volume vor dem Verbinden aus.
@@ -33,8 +35,7 @@ Beim Systemstart verbinden
 Auf der Abschlussseite des Installers kannst du einen registrierten Pool auswählen
 und den Autostart aktivieren. Wenn noch kein Pool registriert ist, übernimm ihn zuerst
 im OpenZFS-Menü und wähle anschließend im Poolmenü „Beim Systemstart verbinden…“.
-Pro Mac ist ein Pool möglich. macOS kann für die Einrichtung eine Adminfreigabe
-anfordern.
+Pro Mac ist ein Pool möglich.
 
 Sobald alle autorisierten Laufwerke des Pools und die Dateisystemerweiterung bereit sind, baut
 macOS die Sitzung beim Start unter deinem Benutzerkonto im Hintergrund auf. Falls
@@ -98,15 +99,13 @@ Werte. Die Beispiele für „register“ und „create“ verwenden MIRROR mit z
     ~/.local/bin/zfs-fskit --help
     ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
     ~/.local/bin/zfs-fskit register POOL mirror UUID1 UUID2
+    ~/.local/bin/zfs-fskit access check
+    ~/.local/bin/zfs-fskit mount POOL
+    ~/.local/bin/zfs-fskit unmount POOL
     ~/.local/bin/zfs-fskit mount-instructions POOL
 
-Ohne pool.json kannst du mit „register“ das Layout und alle GPT-Partitions-UUIDs in
-Slotreihenfolge angeben. Für eine manuelle Sitzung prüfe den Pool mit „~/.local/bin/zfs-fskit zpool status POOL“
-und führe den angezeigten „serve“-Aufruf im selben Terminal aus. Warte auf „Serving zfs://localhost/POOL“ und führe den angezeigten
-Mount-Befehl in einem zweiten Terminal als normaler Benutzer aus. Für Lesezugriff
-verwende „serve-ro“ und ergänze „ro“ am Ende des Mount-Befehls. Wirf das Volume im Finder
-aus, drücke im ersten Terminal Ctrl-C und warte auf den Export. Prüfe direkt danach
-mit „echo $?“ den Exitstatus. Trenne die Laufwerke erst nach Status 0.
+Ohne pool.json verwendest du „register“ mit dem Layout und den Partitions-UUIDs in
+Slotreihenfolge. „mount-instructions“ zeigt die Schritte zur schreibgeschützten Wiederherstellung.
 
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
     ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace

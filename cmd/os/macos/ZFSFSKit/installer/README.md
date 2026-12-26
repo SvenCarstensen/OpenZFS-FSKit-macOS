@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2448) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2449) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -12,7 +12,9 @@ backups and use disposable data for testing.
    disable automatic startup and quit the installed app and its menu.
 2. Enable **OpenZFS Filesystem Extension** in System Settings. The menu starts
    automatically after installation. You can reopen it from **OpenZFS FSKit**.
-3. To move a pool, export it on its original Mac. Connect the drives and choose
+3. Choose **Set up pool access…**. One administrator approval allows this
+   account to manage eligible external drives with dedicated ZFS partitions,
+   including drives connected later. To move a pool, export it on its original Mac. Connect the drives and choose
    **Register existing pool…** in the OpenZFS menu. Select the private
    `~/Library/Application Support/OpenZFS-FSKit/POOL/pool.json` from the original Mac.
    To create a new pool instead, choose **Create pool…** and review the available
@@ -24,9 +26,8 @@ backups and use disposable data for testing.
 ## Startup and recovery
 
 The last installer page can configure one registered pool per Mac for automatic
-startup. You can also enable the feature later from the pool menu. An administrator
-authorizes a system helper for the selected user, pool name, GUID and partition
-UUIDs. The pool service runs under the user account. A system launch daemon
+startup. You can also enable the feature later from the pool menu. The enrolled user selects a pool for startup. The selection records the
+pool name, GUID, layout, member sizes and ordered partition UUIDs. The pool service runs under the user account. A system launch daemon
 starts a worker in that account’s Background session, which can run before
 the graphical login. The worker queries FSKit while looking for the registered
 partitions in IOKit. Once all expected partitions are present and free, it can start checking
@@ -59,7 +60,10 @@ console login. Starting a background worker by itself does not establish a
 pre-login mount.
 
 The menu runs manual sessions and maintenance in the background. It shows the
-result in the app. If macOS asks for access, confirm in the system dialog.
+result in the app. The management service authenticates requests and checks the
+external disks before opening them. Mount, eject, scrub, snapshot, creation,
+rename, replacement and deletion run without per-operation administrator
+passwords. The menu and CLI retain their destructive-action confirmations.
 
 **Details and drives…** shows live status and capacity. A red dot signals that a
 check is needed. The menu also supports scrub, root dataset snapshots, renaming,
@@ -87,7 +91,7 @@ macOS uses the pool name to create the mount point and Finder shows the saved
 label, including when you mount the volume read-only. After export, a separate
 offer lets you also change the pool name on its drives. **Rename pool…** in the
 menu opens a native dialog.
-macOS can ask for device access through its own authorization dialog. If
+If
 automatic startup was configured, the menu offers to set it up for the new
 name. After an interrupted rename, **Complete rename…** verifies the name on
 the drives before completing registration.
@@ -114,6 +118,9 @@ Optional links live in `~/.local/bin`. Use explicit `zfs-fskit` forms when an ex
 ~/.local/bin/zfs-fskit register-config "$HOME/Downloads/pool.json"
 ~/.local/bin/zfs-fskit register POOL raidz1 UUID1 UUID2 UUID3 UUID4
 ~/.local/bin/zfs-fskit inspect POOL
+~/.local/bin/zfs-fskit access check
+~/.local/bin/zfs-fskit mount POOL
+~/.local/bin/zfs-fskit unmount POOL
 ~/.local/bin/zfs-fskit mount-instructions POOL
 ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID
 ~/.local/bin/zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --confirm-replace

@@ -201,7 +201,7 @@ verify_readonly(void)
 
 static void
 check_degraded(const char *const paths[FSKIT_TEST_DISKS],
-    const int fds[FSKIT_TEST_DISKS])
+    const int fds[FSKIT_TEST_DISKS], uint64_t guid, uint64_t wrong_guid)
 {
 	const size_t order[] = { 2, 0, 3, 1 };
 	uint64_t writes = fskit_test_disk_write_requests();
@@ -216,7 +216,10 @@ check_degraded(const char *const paths[FSKIT_TEST_DISKS],
 		}
 
 		uint64_t reads = fskit_test_disk_read_requests(missing);
-		CHECK(fskit_pool_open_disks(pool, partial, partial_fds, 0, 1), 0);
+		CHECK(fskit_pool_open_disks_readonly_checked(pool, partial,
+		    partial_fds, wrong_guid), EPERM);
+		CHECK(fskit_pool_open_disks_readonly_checked(pool, partial,
+		    partial_fds, guid), 0);
 		check_status(paths, missing);
 		verify_readonly();
 		CHECK(fskit_pool_export(pool), 0);
@@ -709,12 +712,14 @@ main(int argc, char **argv)
 	}
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 0, 0), EACCES);
 	uint64_t writes = fskit_test_disk_write_requests();
+	CHECK(fskit_pool_open_disks_readonly_checked(pool, paths, fds,
+	    wrong_guid), EPERM);
 	CHECK(fskit_pool_open_disks(pool, paths, fds, 0, 1), 0);
 	check_status(paths, FSKIT_TEST_DISKS);
 	verify_readonly();
 	CHECK(fskit_pool_export(pool), 0);
 	REQUIRE(fskit_test_disk_write_requests() == writes);
-	check_degraded(paths, fds);
+	check_degraded(paths, fds, guid, wrong_guid);
 	check_maintenance(paths, fds, dirfd, guid, argv[0], argv[1]);
 	fskit_pool_fini();
 

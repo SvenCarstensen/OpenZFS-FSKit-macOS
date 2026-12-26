@@ -195,15 +195,23 @@ enum InstallEngine {
                 throw InstallerError(.runningApp)
             }
         }
-        // Terminal-launched services do not have to appear in NSWorkspace.
-        let tasks = try run("/bin/ps", ["-A", "-o", "comm="],
-                            message: .checkProcesses)
-        let names = Set(["ZFSFSKit", "ZFSFSKitActivator", "OpenZFSMenu", "zfs-fskit-pool", "zfs-fskit-disks"])
+        // A system listener runs from a separate protected installation. Only
+        // the launchd listener itself can remain when replacing the user's app.
+        let tasks = try run("/bin/ps", ["-A", "-o", "pid=,uid=,comm="], message: .checkProcesses)
+        let names = Set(["ZFSFSKit", "ZFSFSKitActivator", "OpenZFSMenu", "zfs-fskit-pool",
+                         "zfs-fskit-disks", "zfs-fskit"])
         for task in String(decoding: tasks, as: UTF8.self).split(separator: "\n") {
-            let executable = URL(fileURLWithPath: task.trimmingCharacters(in: .whitespaces))
-            if names.contains(executable.lastPathComponent) {
-                throw InstallerError(.runningApp)
+            let fields = task.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3 else { throw InstallerError(.checkProcesses) }
+            let path = String(fields[2].drop(while: \.isWhitespace))
+            guard names.contains(URL(fileURLWithPath: path).lastPathComponent) else { continue }
+            if fields[1] == "0", let pid = Int32(fields[0]), pid > 1,
+               let job = listenerJob(for: path),
+               let listing = try? run("/bin/launchctl", ["print", "system/" + job.label], message: .checkProcesses),
+               isProtectedListener(listing, pid: pid, path: path, label: job.label, mode: job.mode) {
+                continue
             }
+            throw InstallerError(.runningApp)
         }
         var entries: UnsafeMutablePointer<statfs>?
         let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
@@ -217,6 +225,28 @@ enum InstallEngine {
                 throw InstallerError(.unmountVolumes)
             }
         }
+    }
+
+    static func listenerJob(for path: String) -> (label: String, mode: String)? {
+        for kind in ["boot", "access"] {
+            let label = "org.openzfsonosx.fskit." + kind
+            if path == "/Library/PrivilegedHelperTools/" + label +
+                "/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks" {
+                return (label, "--" + kind + "-listener")
+            }
+        }
+        return nil
+    }
+
+    static func isProtectedListener(_ listing: Data, pid: Int32, path: String, label: String, mode: String) -> Bool {
+        let lines = String(decoding: listing, as: UTF8.self).components(separatedBy: "\n")
+        guard lines.first == "system/\(label) = {",
+              lines.contains("\tpath = /Library/LaunchDaemons/\(label).plist"),
+              lines.contains("\ttype = LaunchDaemon"), lines.contains("\tstate = running"),
+              lines.contains("\tpid = \(pid)"), lines.contains("\tprogram = \(path)"),
+              let start = lines.firstIndex(of: "\targuments = {"),
+              start + 2 < lines.count else { return false }
+        return lines[start + 1] == "\t\t" + path && lines[start + 2] == "\t\t" + mode
     }
 
     private static func fixedString<T>(_ value: inout T) -> String {

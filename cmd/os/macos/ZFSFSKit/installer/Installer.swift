@@ -16,6 +16,9 @@ enum InstallerEntry {
             runCheck(Array(arguments.dropFirst()))
         } else if arguments == ["--install"] {
             runInstall()
+        } else if arguments == ["--enable-access"] {
+            do { try MenuHelper.enableAccess() }
+            catch { writeError(error.localizedDescription); exit(1) }
         } else {
             OpenZFSInstaller.main()
         }
@@ -175,7 +178,11 @@ private enum StartupStatus {
     case idle, configuring, enabled, failed
 }
 
-private enum StartupHelper {
+private enum AccessStatus {
+    case checking, needed, configuring, enabled, failed
+}
+
+private enum MenuHelper {
     static func registeredPools() throws -> [String] {
         let data = try run(["--list-registered-pools"], captureOutput: true)
         return try JSONDecoder().decode([String].self, from: data)
@@ -185,21 +192,39 @@ private enum StartupHelper {
         _ = try run(["--enable-boot", pool], captureOutput: false)
     }
 
+    static func accessReady() -> Bool {
+        (try? run(["--access-ready"], captureOutput: false)) != nil
+    }
+
+    static func enableAccess() throws {
+        _ = try run(["--enable-access"], captureOutput: false)
+    }
+
     private static func run(_ arguments: [String], captureOutput: Bool) throws -> Data {
         let process = Process()
         let output = captureOutput ? Pipe() : nil
+        let error = Pipe()
         process.executableURL = try InstallEngine.verifiedMenuExecutable()
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardError = error
         process.standardOutput = output.map { $0 as Any } ?? FileHandle.nullDevice
         try process.run()
         let data = output?.fileHandleForReading.readDataToEndOfFile() ?? Data()
+        let diagnostics = error.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            let detail = String(decoding: diagnostics, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !detail.isEmpty { throw MenuFailure(detail) }
             throw CocoaError(.executableLoad)
         }
         return data
+    }
+
+    private struct MenuFailure: LocalizedError {
+        let errorDescription: String?
+        init(_ text: String) { errorDescription = text }
     }
 }
 
@@ -218,6 +243,8 @@ private final class InstallerModel: ObservableObject {
     @Published private(set) var preflightNotes: [String] = []
     @Published private(set) var installNotes: [String] = []
     @Published private(set) var menuLaunchStatus: MenuLaunchStatus = .starting
+    @Published private(set) var accessStatus: AccessStatus = .checking
+    @Published private(set) var accessFailure: String?
     @Published private(set) var startupPools: StartupPools = .loading
     @Published private(set) var startupStatus: StartupStatus = .idle
     @Published var startupPool: String?
@@ -231,10 +258,10 @@ private final class InstallerModel: ObservableObject {
 
     var usesPath: Bool { includeCLI && updatePath }
 
-    var isBusy: Bool { isInstalling || startupStatus == .configuring }
+    var isBusy: Bool { isInstalling || startupStatus == .configuring || accessStatus == .configuring }
 
     var canConfigureStartup: Bool {
-        startupPool != nil && (startupStatus == .idle || startupStatus == .failed)
+        accessStatus == .enabled && startupPool != nil && (startupStatus == .idle || startupStatus == .failed)
     }
 
     var canGoBack: Bool {
@@ -339,6 +366,8 @@ private final class InstallerModel: ObservableObject {
             progress = 1
             step = .complete
             await launchMenuBarApp()
+            let ready = await Task.detached(priority: .utility) { MenuHelper.accessReady() }.value
+            accessStatus = ready ? .enabled : .needed
             await loadStartupPools()
         }
     }
@@ -363,10 +392,26 @@ private final class InstallerModel: ObservableObject {
     private func loadStartupPools() async {
         do {
             startupPools = .available(try await Task.detached(priority: .utility) {
-                try StartupHelper.registeredPools()
+                try MenuHelper.registeredPools()
             }.value)
         } catch {
             startupPools = .unavailable
+        }
+    }
+
+    func configureAccess() {
+        guard step == .complete, !isBusy, accessStatus == .needed || accessStatus == .failed else { return }
+        accessStatus = .configuring
+        accessFailure = nil
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) { try MenuHelper.enableAccess() }.value
+                accessStatus = .enabled
+                await loadStartupPools()
+            } catch {
+                accessFailure = error.localizedDescription
+                accessStatus = .failed
+            }
         }
     }
 
@@ -377,7 +422,7 @@ private final class InstallerModel: ObservableObject {
         Task {
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try StartupHelper.enable(for: pool)
+                    try MenuHelper.enable(for: pool)
                 }.value
                 startupStatus = .enabled
             } catch {
@@ -702,7 +747,9 @@ private struct InstallerView: View {
 
             menuBarNotice
 
-            startupSetup
+            accessSetup
+
+            if model.accessStatus == .enabled { startupSetup }
 
             HStack(spacing: 12) {
                 Button(t(.showApp), systemImage: "finder") {
@@ -720,6 +767,35 @@ private struct InstallerView: View {
 
             notes(model.installNotes)
         }
+    }
+
+    private var accessSetup: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label(t(.accessTitle), systemImage: "key")
+                .font(.system(size: 13, weight: .semibold))
+            switch model.accessStatus {
+            case .checking, .configuring:
+                ProgressView(t(.accessConfiguring)).controlSize(.small)
+            case .enabled:
+                Label(t(.accessEnabled), systemImage: "checkmark.circle")
+            case .needed, .failed:
+                Text(t(.accessDetail)).foregroundStyle(.secondary)
+                if model.accessStatus == .failed {
+                    Label(t(.accessFailed), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(palette.warning)
+                    if let detail = model.accessFailure {
+                        Text(detail).foregroundStyle(.secondary)
+                    }
+                }
+                Button(t(.accessConfigure), action: model.configureAccess)
+                    .disabled(isLaunchingHost || model.isBusy)
+            }
+        }
+        .font(.system(size: 13))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .installerCard(palette)
     }
 
     private var menuBarNotice: some View {

@@ -1064,6 +1064,9 @@ run(const char *op, const char *pool, const char *const *paths, char **extra,
 	if (create_layout) {
 		err = fskit_pool_create_disks_layout(pool, paths, disk_fds,
 		    create_layout);
+	} else if (expected_guid != 0 && read_only) {
+		err = fskit_pool_open_disks_readonly_checked(pool, paths, disk_fds,
+		    expected_guid);
 	} else if (expected_guid != 0) {
 		err = fskit_pool_open_disks_checked(pool, paths, disk_fds,
 		    expected_guid, strcmp(op, "serve") == 0);
@@ -1178,11 +1181,13 @@ disk_request(int argc, char **argv)
 	if (argc < 12)
 		return (EINVAL);
 	const char *op = argv[2];
-	bool serve_readonly = strcmp(op, "serve-ro") == 0;
-	bool serve_checked = strcmp(op, "serve-checked") == 0;
+	bool serve_ro_checked = strcmp(op, "serve-ro-checked") == 0;
+	bool serve_readonly = strcmp(op, "serve-ro") == 0 || serve_ro_checked;
+	bool serve_checked = strcmp(op, "serve-checked") == 0 || serve_ro_checked;
 	bool scrub_checked = strcmp(op, "scrub-checked") == 0;
 	bool snapshot_checked = strcmp(op, "snapshot-checked") == 0;
-	bool checked = serve_checked || scrub_checked || snapshot_checked;
+	bool status_checked = strcmp(op, "status-checked") == 0;
+	bool checked = serve_checked || scrub_checked || snapshot_checked || status_checked;
 	bool serving = strcmp(op, "serve") == 0 || serve_readonly || serve_checked;
 	const fskit_disk_create_t *create = fskit_disk_create_request(op, true);
 	bool snapshot = strcmp(op, "snapshot") == 0;
@@ -1200,7 +1205,7 @@ disk_request(int argc, char **argv)
 	    !destroy && !rename && strcmp(op, "status") && strcmp(op, "scrub")) ||
 	    pool_namecheck(argv[3], NULL, NULL))
 		return (EINVAL);
-	read_only = plan || strcmp(op, "status") == 0 || serve_readonly;
+	read_only = plan || strcmp(op, "status") == 0 || status_checked || serve_readonly;
 	fskit_rebuild_t replacement;
 	const unsigned char *absent = NULL;
 	int err;
@@ -1309,6 +1314,8 @@ disk_request(int argc, char **argv)
 				operation = "scrub";
 			else if (snapshot_checked)
 				operation = "snapshot";
+			else if (status_checked)
+				operation = "status";
 			disk_fds = fds;
 			err = run(operation, argv[3], paths, argv + 12,
 			    0, expected_guid, create ? create->layout : NULL,

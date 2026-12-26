@@ -15,6 +15,10 @@ struct OpenZFSMenu {
                 case "--action": try Request.run(Array(arguments.dropFirst()))
                 case "--mount-session": try Request.runManualMount(Array(arguments.dropFirst()))
                 case "--boot-mount": try BootPlan.run(Array(arguments.dropFirst()))
+                case "--access-ready" where arguments.count == 1:
+                    try Tools.installed.verify()
+                    guard AccessPlan.ready else { throw PoolFailure(AccessPlan.unavailable) }
+                case "--enable-access" where arguments.count == 1: try AccessPlan.enable()
                 case "--list-registered-pools" where arguments.count == 1:
                     try Tools.installed.verify()
                     let directory: [String]
@@ -63,6 +67,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var renamingPool = false
     private var writingVolumeName = false
     private var lastScan = Date.distantPast
+    private var accessNeedsUpdate = false
     private var detailsWindow: NSWindow?
     private var creationWindow: NSWindow?
     private var creationRecovery = [String: PoolRecord]()
@@ -94,6 +99,17 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSWorkspace.didRenameVolumeNotification, object: nil)
         draw()
         refresh()
+        if AccessPlan.enrolled {
+            Task {
+                accessNeedsUpdate = await Task.detached(priority: .utility) {
+                    if AccessPlan.ready {
+                        try? AccessPlan.refreshStartupAgents()
+                        return false
+                    }
+                    return true
+                }.value
+            }
+        }
         Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -286,6 +302,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             add(menu, word("Laufwerke werden geprüft …","Checking drives…","Vérification des disques…","Comprobando discos…"))
         }
         menu.addItem(.separator())
+        if !AccessPlan.enrolled || accessNeedsUpdate {
+            add(menu, accessTitle, "key", enabled: !bootSetup) { [weak self] in
+                try await self?.configureAccess()
+            }
+        }
         add(menu,word("Pool anlegen…","Create pool…","Créer un pool…","Crear pool…"),"plus.circle") { [weak self] in
             try self?.create()
         }
@@ -312,7 +333,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             !$0.isTerminated && $0.bundleURL?.resolvingSymlinksInPath().path == tools.host.path
         }
         // Check the mount table again when the action is invoked. The menu
-        // snapshot can predate a mount or an in-progress authorization.
+        // snapshot can predate a mount or an operation in progress.
         let mounts = try? Mounted.all()
         let busy = catalog == nil || failure != nil || catalog?.rows.contains(where: {
             $0.activity?.active == true ||
@@ -342,7 +363,40 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         show("OpenZFS FSKit", (volumes + [hint]).joined(separator: "\n\n"))
     }
 
+    private var accessTitle: String {
+        if AccessPlan.enrolled {
+            return word("Poolzugriff aktualisieren…", "Update pool access…", "Mettre à jour l’accès aux pools…",
+                        "Actualizar el acceso a los pools…")
+        }
+        return word("Poolzugriff einrichten…", "Set up pool access…", "Configurer l’accès aux pools…",
+                    "Configurar el acceso a los pools…")
+    }
+
+    private func configureAccess() async throws {
+        let detail = AccessPlan.enrolled ? word(
+            "Bestätige die Aktualisierung des Systemdienstes mit einem Administratorkonto.",
+            "Approve the system service update with an administrator account.",
+            "Autorisez la mise à jour du service système avec un compte administrateur.",
+            "Autoriza la actualización del servicio del sistema con una cuenta de administrador.") : word(
+            "Bestätige die Einrichtung einmal mit einem Administratorkonto. Danach kann dieses Benutzerkonto OpenZFS-Pools auf geeigneten externen Partitionen ohne erneute Adminfreigabe verwalten.",
+            "Approve setup once with an administrator account. This user account can then manage OpenZFS pools on eligible external partitions without another administrator approval.",
+            "Validez la configuration une fois avec un compte administrateur. Ce compte utilisateur pourra ensuite gérer les pools OpenZFS sur les partitions externes admissibles sans nouvelle autorisation.",
+            "Aprueba la configuración una vez con una cuenta de administrador. Después, esta cuenta de usuario podrá administrar los pools OpenZFS en particiones externas compatibles sin otra autorización.")
+        guard confirm(accessTitle, detail) else { return }
+        bootSetup = true
+        let progress = progressWindow(accessTitle, text: word(
+            "Poolzugriff wird eingerichtet…", "Setting up pool access…",
+            "Configuration de l’accès aux pools…", "Configurando el acceso a los pools…"))
+        defer { progress.close(); bootSetup = false; refresh() }
+        try await Task.detached(priority: .userInitiated) { try AccessPlan.enable() }.value
+        accessNeedsUpdate = false
+    }
+
     private func startup(_ record: PoolRecord, disable: Bool = false) {
+        guard disable || AccessPlan.enrolled else {
+            show(record.pool, AccessPlan.unavailable)
+            return
+        }
         let prompt = NSAlert()
         prompt.messageText = record.pool
         prompt.informativeText = disable ? word(
@@ -350,10 +404,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             "This pool will stay disconnected on the next boot. Its data will be preserved.",
             "Ce pool restera déconnecté au prochain démarrage. Ses données seront conservées.",
             "El pool seguirá desconectado en el próximo arranque. Sus datos se conservarán.") : word(
-            "macOS benötigt einmalig deine Adminfreigabe für die ausgewählten Laufwerke. Der Pool wird jetzt und bei jedem Systemstart im Hintergrund verbunden. Falls nötig, wird es bei der Anmeldung erneut versucht.",
-            "Approve the selected drives once as an administrator. The pool connects in the background now and at startup, with a second attempt at login if needed.",
-            "Autorisez les disques sélectionnés une fois avec un compte administrateur. Le pool sera connecté en arrière-plan maintenant et au démarrage. Si nécessaire, un nouvel essai aura lieu à l’ouverture de session.",
-            "Autoriza las unidades seleccionadas una vez como administrador. El pool se conectará en segundo plano ahora y al iniciar el sistema. Si es necesario, se intentará de nuevo al iniciar sesión.")
+            "Der Pool wird jetzt und bei jedem Systemstart im Hintergrund verbunden. Falls nötig, wird es bei der Anmeldung erneut versucht.",
+            "The pool connects in the background now and at startup, with a second attempt at login if needed.",
+            "Le pool sera connecté en arrière-plan maintenant et au démarrage. Si nécessaire, un nouvel essai aura lieu à l’ouverture de session.",
+            "El pool se conectará en segundo plano ahora y al iniciar el sistema. Si es necesario, se intentará de nuevo al iniciar sesión.")
         prompt.addButton(withTitle: disable ? word("Deaktivieren", "Disable", "Désactiver", "Desactivar") :
                              word("Einrichten", "Set up", "Configurer", "Configurar"))
         prompt.addButton(withTitle: cancelTitle)
@@ -471,6 +525,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func renamePool(_ record: PoolRecord, suggested: String? = nil) async throws {
+        guard AccessPlan.enrolled else { throw PoolFailure(AccessPlan.unavailable) }
         let plan = BootPlan(record)
         let configured = plan.installed
         let question = word("Auch den ZFS-Pool umbenennen?", "Rename the ZFS pool too?",
@@ -485,11 +540,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         "Automatic startup will be disabled first. You can enable it again after renaming.",
                         "Le démarrage automatique sera désactivé. Vous pourrez le réactiver après le changement de nom.",
                         "Se desactivará el inicio automático. Podrás volver a activarlo después del cambio de nombre.")
-        let authorization = word("macOS kann dich um die Freigabe der Laufwerke bitten.",
-                                 "macOS may ask you to authorize access to the drives.",
-                                 "macOS peut vous demander d’autoriser l’accès aux disques.",
-                                 "macOS puede pedirte que autorices el acceso a las unidades.")
-        let description = [suggested == nil ? nil : intro, hint, configured ? note : nil, authorization]
+        let description = [suggested == nil ? nil : intro, hint, configured ? note : nil]
             .compactMap { $0 }.joined(separator: "\n\n")
         guard let target = input(suggested == nil ? renameTitle : question,
                                  record.pool + "\n\n" + description, initial:suggested ?? record.pool) else { return }
@@ -774,8 +825,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             word("Beim Systemstart verbinden…", "Connect at startup…",
                  "Connecter au démarrage…", "Conectar al iniciar…")
         add(sub, toggleTitle, configured ? "checkmark.circle.fill" : "power",
-            enabled: !bootSetup && (configured ? row.mount == nil && row.activity?.active != true :
-                !row.mismatch && row.missing.isEmpty && pending == nil && row.activity?.active != true)) { [weak self] in
+            enabled: !bootSetup && row.mount == nil && row.activity?.active != true &&
+                (configured || (AccessPlan.enrolled && !row.mismatch && row.missing.isEmpty && pending == nil))) { [weak self] in
             self?.startup(record, disable: configured)
         }
         add(sub,word("Details und Laufwerke…","Details and drives…","Détails et disques…","Detalles y discos…"),
