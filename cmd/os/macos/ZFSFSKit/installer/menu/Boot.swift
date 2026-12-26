@@ -284,14 +284,14 @@ struct BootPlan: Sendable {
         return eligible(row, record: record, pending: pending) ? .ready : .retry
     }
 
-    private final class ModuleProbe: Sendable {
+    final class ModuleProbe: Sendable {
         private let result = Mutex<Bool?>(nil)
         private let finished = DispatchGroup()
 
-        init(tools: Tools) {
+        init(check: @escaping @Sendable () -> Bool) {
             finished.enter()
             DispatchQueue.global(qos: .userInitiated).async { [self] in
-                let ready = BootPlan.moduleReady(tools)
+                let ready = check()
                 result.withLock { $0 = ready }
                 finished.leave()
             }
@@ -301,6 +301,19 @@ struct BootPlan: Sendable {
 
         func wait(upTo delay: TimeInterval) {
             _ = finished.wait(timeout: .now() + delay)
+        }
+
+        // The caller holds the pool lock through status and any writable import.
+        // If FSKit is still pending after the status check, give a nearly
+        // complete query time to finish before yielding the lock to login.
+        func ready<T>(after readOnlyStatus: () throws -> T, deadline: TimeInterval) rethrows -> T? {
+            guard ready != false, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            let status = try readOnlyStatus()
+            if ready == nil {
+                wait(upTo: max(0, min(0.08, deadline - ProcessInfo.processInfo.systemUptime)))
+            }
+            guard ready == true, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            return status
         }
     }
 
@@ -380,13 +393,13 @@ struct BootPlan: Sendable {
             }
             // Overlap the session query with inventory. The inventory is
             // always read after locking and discarded when the lock is released.
-            let current = probe ?? ModuleProbe(tools: tools)
+            let current = probe ?? ModuleProbe { moduleReady(tools) }
             probe = current
             var ready = current.ready
             if ready != false && (ready == true || !scannedWhileWaiting) {
                 if try lockIfAvailable(fd) {
                     defer { _ = flock(fd, LOCK_UN) }
-                    if try importReserved(at: plan.marker, session: boot) { return }
+                    if try importReserved(at: plan.marker, session: boot) { continue }
                     let scan = try? Catalog.scan(startupFor: record)
                     scannedWhileWaiting = true
                     let row = scan?.rows.first(where: { $0.pool == name })
@@ -401,27 +414,25 @@ struct BootPlan: Sendable {
                     case .retry:
                         ready = current.ready
                     case .ready:
-                        // Allow a nearly complete query to share this scan.
-                        // Release the lock quickly if FSKit remains unresponsive.
-                        if current.ready == nil {
-                            current.wait(upTo: max(0, min(0.08, deadline - ProcessInfo.processInfo.systemUptime)))
-                        }
-                        ready = current.ready
-                        if ready == true {
-                            waitingForModule = false
-                            guard ProcessInfo.processInfo.systemUptime < deadline else { break attempts }
-                            guard plan.installed, try Mounted.all().isEmpty else { return }
-                            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-                            log.notice("FSKit extension and approved drives ready elapsed_ms=\(elapsed, privacy: .public)")
-                            try session.note("mount", "running")
-                            do {
-                                try session.connect(background: plan)
-                                try session.note("mount", "done")
-                                return
-                            } catch {
-                                try? session.note("mount", "failed")
-                                throw error
+                        guard plan.installed, try Mounted.all().isEmpty else { return }
+                        do {
+                            guard let startup = try current.ready(after: { try session.startupStatus(plan) }, deadline: deadline) else {
+                                ready = current.ready
+                                break
                             }
+                            waitingForModule = false
+                            let elapsed = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                            log.notice("FSKit extension and read-only pool checks ready elapsed_ms=\(elapsed, privacy: .public)")
+                            try session.note("mount", "running")
+                            try session.connect(startup: startup)
+                            try session.note("mount", "done")
+                            return
+                        } catch is Session.StartupMediaUnavailable {
+                            log.notice("An approved drive became unavailable during the read-only status check")
+                            ready = current.ready
+                        } catch {
+                            try? session.note("mount", "failed")
+                            throw error
                         }
                     }
                 }
@@ -473,7 +484,7 @@ extension BootPlan {
 
     private static func moduleReady(_ tools: Tools) -> Bool {
         guard let id = Bundle.main.bundleIdentifier, id.hasSuffix(".menu"),
-              let listing = try? capture(tools.activator, ["list"]) else { return false }
+              let listing = try? capture(tools.activator, ["list"], qualityOfService: .userInitiated) else { return false }
         return moduleReady(listing, identifier: String(id.dropLast(5)) + ".fsext",
                            extensionURL: tools.host.appendingPathComponent("Contents/Extensions/ZFSFSKit.appex"))
     }

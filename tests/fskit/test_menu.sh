@@ -59,6 +59,18 @@ with tempfile.TemporaryDirectory(prefix="openzfs-menu-reservation.", dir=build) 
     def command(mode):
         return [executable, "--test-import-reservation", mode]
 
+    with subprocess.Popen(command("preflight"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options) as early:
+        try:
+            if not select.select([early.stdout], [], [], 15)[0] or \
+                    os.read(early.stdout.fileno(), 4096) != b"read-only preflight running\n":
+                raise SystemExit("The early worker did not report its read-only preflight")
+            subprocess.run(command("contend"), check=True, timeout=15, **options)
+            early.communicate(b"\n", timeout=15)
+            if early.returncode != 0:
+                raise SystemExit("The early worker did not leave startup available after its preflight")
+        finally:
+            if early.poll() is None:
+                early.kill()
     with subprocess.Popen(command("hold"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, **options) as winner:
         try:
             if not select.select([winner.stdout], [], [], 15)[0] or \
@@ -73,11 +85,12 @@ with tempfile.TemporaryDirectory(prefix="openzfs-menu-reservation.", dir=build) 
             if winner.poll() is None:
                 winner.kill()
     subprocess.run([executable, "--test-gui-activity"], check=True, timeout=15, **options)
+print("FSKit menu early-to-login preflight handoff test passed.")
 print("FSKit menu concurrent import reservation test passed.")
 print("FSKit menu registered GUI activity test passed.")
 PY
 
-# Exercise the compiled LaunchAgent entry point in a private synthetic home.
+# Exercise the compiled startup entry points in a private synthetic home.
 # Reject at the first signature call, before opening a pool or starting a job.
 menu_bundle="$fixture/home/Applications/ZFSFSKit.app/Contents/Helpers/OpenZFSMenu.app"
 menu_worker="$menu_bundle/Contents/MacOS/OpenZFSMenu"
@@ -136,7 +149,7 @@ import subprocess
 import sys
 
 if os.getuid() == 0 or os.geteuid() != os.getuid():
-    print("FSKit menu login worker signature test requires an unprivileged user. Skipping.")
+    print("FSKit menu startup worker signature test requires an unprivileged user. Skipping.")
     sys.exit(0)
 
 fixture, executable = map(Path, sys.argv[1:])
@@ -149,14 +162,15 @@ home = fixture / "home"
 options = dict(env={"HOME": str(home), "CFFIXED_USER_HOME": str(home),
                     "DYLD_INSERT_LIBRARIES": str(fixture / "menu-signature-probe.dylib")},
                cwd=fixture, capture_output=True, timeout=15)
-result = subprocess.run([executable, "--boot-mount", "login", "menu-test"], **options)
 expected = "signature on worker thread\n✗ OpenZFS Menu – signature\n".encode()
-if result.returncode != 1 or result.stdout or result.stderr != expected:
-    raise SystemExit(f"Login worker must reject the signature off the main thread (exit {result.returncode}): "
-                     f"{result.stderr.decode(errors='replace').strip()}")
-if (home / "Library").exists():
-    raise SystemExit("Login worker accessed the pool registry before validating its signature")
-print("FSKit menu login worker signature test passed.")
+for mode in ("early", "background", "login"):
+    result = subprocess.run([executable, "--boot-mount", mode, "menu-test"], **options)
+    if result.returncode != 1 or result.stdout or result.stderr != expected:
+        raise SystemExit(f"{mode} startup must reject the signature off the main thread (exit {result.returncode}): "
+                         f"{result.stderr.decode(errors='replace').strip()}")
+    if (home / "Library").exists():
+        raise SystemExit(f"{mode} startup accessed the pool registry before validating its signature")
+print("FSKit menu early, background and login worker signature tests passed.")
 
 record = {"pool": "menu-test", "guid": "1", "layout": "MIRROR",
           "members": ["A0000000-0000-4000-8000-000000000001", "A0000000-0000-4000-8000-000000000002"],

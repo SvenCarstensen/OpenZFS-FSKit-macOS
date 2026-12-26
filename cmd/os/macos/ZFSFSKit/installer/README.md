@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2447) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2448) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -28,11 +28,13 @@ startup. You can also enable the feature later from the pool menu. An administra
 authorizes a system helper for the selected user, pool name, GUID and partition
 UUIDs. The pool service runs under the user account. A system launch daemon
 starts a worker in that account’s Background session, which can run before
-the graphical login. The worker checks FSKit and looks for the registered
-partitions in parallel. It normally reads IOKit directly, so other disks and
-volumes need not finish appearing in Disk Utility first. The protected helper
-checks all selected devices independently. An import with read-only descriptors
-still verifies the pool identity, layout and health before writable service.
+the graphical login. The worker queries FSKit while looking for the registered
+partitions in IOKit. Once all expected partitions are present and free, it can start checking
+the pool through read-only descriptors while the FSKit query is still running.
+The protected helper independently checks the selected devices. Writable import
+requires the enabled extension and a healthy pool with the registered identity
+and layout. If a drive disappears or becomes busy during that check, the
+worker looks for it again within the startup window.
 
 If the early worker is waiting for FSKit or missing drives at sign-in, the
 login agent can take over. Both workers share the same pool lock. Once a

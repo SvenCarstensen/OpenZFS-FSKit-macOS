@@ -517,8 +517,8 @@ private func testStartupInventory(_ record: PoolRecord) throws {
     let zfs = "6A898CC3-1DD2-11B2-99A6-080020736631"
     func slice(_ index: Int, on parent: String, number: Int = 2, bytes: Int64? = nil) -> Inventory.StartupMedia {
         Inventory.StartupMedia(device: "\(parent)s\(number)", uuid: record.members[index].lowercased(),
-                               size: bytes ?? record.sizes[index], whole: false, content: zfs, contentHint: zfs,
-                               parent: parent)
+                               size: bytes ?? record.sizes[index], whole: false, isOpen: false,
+                               content: zfs, contentHint: zfs, parent: parent)
     }
     let present = record.members.indices.map { slice($0, on: "disk\(10 + $0)") }
     let expected = Dictionary(uniqueKeysWithValues: record.members.enumerated().map { ($0.element, "disk\(10 + $0.offset)s2") })
@@ -558,6 +558,39 @@ private func testStartupInventory(_ record: PoolRecord) throws {
     let incomplete = Inventory.readStartup(record, media: Array(present.dropLast()) + [enumerating]).members(of: record)
     try require(incomplete.devices.count == 3 && incomplete.missing == [record.members[3]] && incomplete.suspect.isEmpty,
                 "continue waiting for a recognized member whose device name has not appeared yet")
+
+    var temporarilyUnavailable = present
+    temporarilyUnavailable[0].isOpen = true
+    temporarilyUnavailable[1].isOpen = nil
+    temporarilyUnavailable[2].isOpen = true
+    temporarilyUnavailable[2].size = record.sizes[2] + 4096
+    let unsettled = Inventory.readStartup(record, media: temporarilyUnavailable).members(of: record)
+    try require(unsettled.devices == [record.members[3]: "disk13s2"] &&
+                unsettled.missing == Array(record.members.prefix(2)) && unsettled.suspect == [record.members[2]],
+                "wait for open or unconfirmed media and still reject a known identity mismatch")
+
+    let statusFailure = "synthetic read-only broker failure"
+    let retries: [(String, [Inventory.StartupMedia]?, Bool)] = [
+        ("a detached member", Array(present.dropLast()), true),
+        ("a member still open", [temporarilyUnavailable[0]] + present.dropFirst(), true),
+        ("a member with a changed identity", temporarilyUnavailable, false),
+        ("unchanged inventory", present, false),
+        ("an inventory scan failure", nil, false),
+    ]
+    for (description, media, shouldRetry) in retries {
+        do {
+            try Session.checkStartupStatus(record, status: { throw PoolFailure(statusFailure) }, inventory: {
+                guard let media else { throw TestFailure(message: "synthetic inventory failure") }
+                return Inventory.readStartup(record, media: media)
+            })
+            throw TestFailure(message: "a failed broker status was accepted with \(description)")
+        } catch is Session.StartupMediaUnavailable {
+            try require(shouldRetry, "startup must stop after detecting \(description)")
+        } catch let error as PoolFailure {
+            try require(!shouldRetry && error.reason == statusFailure,
+                        "startup must retry only fresh media unavailability and preserve other broker failures")
+        }
+    }
 }
 
 private func testVolumeUsage() throws {
@@ -1149,6 +1182,93 @@ private func testBootModuleReadiness() throws {
     }
 }
 
+private func testBootReadOnlyPreflight() throws {
+    let wait = 5.0
+    func deadline() -> TimeInterval { ProcessInfo.processInfo.systemUptime + wait }
+    let moduleStarted = DispatchSemaphore(value: 0)
+    let statusFinished = DispatchSemaphore(value: 0)
+    let delayed = BootPlan.ModuleProbe(check: {
+        moduleStarted.signal()
+        return statusFinished.wait(timeout: .now() + wait) == .success
+    })
+    defer { statusFinished.signal() }
+    try require(moduleStarted.wait(timeout: .now() + wait) == .success,
+                "the FSKit probe should start independently of the read-only status check")
+    let proof = delayed.ready(after: {
+        statusFinished.signal()
+        delayed.wait(upTo: wait)
+        return "approved status"
+    }, deadline: deadline())
+    try require(proof == "approved status",
+                "read-only status should complete while FSKit is still probing")
+
+    let enabled = BootPlan.ModuleProbe(check: { true })
+    enabled.wait(upTo: wait)
+    var statusRuns = 0
+    func status() -> Int {
+        statusRuns += 1
+        return statusRuns
+    }
+    try require(enabled.ready(after: status, deadline: deadline()) == 1,
+                "a ready FSKit extension must still require read-only status")
+    do {
+        _ = try enabled.ready(after: { () -> Int in throw PoolFailure("synthetic status failure") },
+                              deadline: deadline())
+        throw TestFailure(message: "a failed read-only status allowed startup")
+    } catch let error as PoolFailure {
+        try require(error.reason == "synthetic status failure", "preserve the status failure")
+    }
+    try require(enabled.ready(after: status, deadline: 0) == nil && statusRuns == 1,
+                "an expired startup must skip preflight even if FSKit is ready")
+
+    let disabled = BootPlan.ModuleProbe(check: { false })
+    disabled.wait(upTo: wait)
+    statusRuns = 0
+    try require(disabled.ready(after: status, deadline: deadline()) == nil && statusRuns == 0,
+                "a known unavailable extension must leave the pool untouched")
+
+    let allowModule = DispatchSemaphore(value: 0)
+    let pending = BootPlan.ModuleProbe(check: { allowModule.wait(timeout: .now() + wait) == .success })
+    defer { allowModule.signal() }
+    try require(pending.ready(after: status, deadline: deadline()) == nil && statusRuns == 1,
+                "read-only status must not authorize startup while the extension is still unavailable")
+    allowModule.signal()
+    pending.wait(upTo: wait)
+    try require(pending.ready(after: status, deadline: deadline()) == 2,
+                "retry after a bounded wait must recheck status before starting")
+}
+
+private func testBootReadOnlyStatus(_ record: PoolRecord) throws {
+    let root = "root  ONLINE read=0 write=0 checksum=0"
+    let leaves = members.indices.map { "    disk /dev/rdisk\($0 + 10)s1 ONLINE read=0 write=0 checksum=0" }
+    func report(name: String = pool, guid: String = guid, layout: String = "RAIDZ1",
+                tree: String? = nil, disks: [String]? = nil) -> Data {
+        Data((["\(name) guid=\(guid) \(layout)", tree ?? root] + (disks ?? leaves) + [""]).joined(separator: "\n").utf8)
+    }
+    var inventoryScans = 0
+    func inventory() -> Inventory {
+        inventoryScans += 1
+        return Inventory()
+    }
+    try Session.checkStartupStatus(record, status: { report() }, inventory: inventory)
+    let unavailable = leaves.dropLast() + ["    disk - UNAVAIL read=0 write=0 checksum=0"]
+    let errors = [leaves[0].replacingOccurrences(of: "checksum=0", with: "checksum=1")] + leaves.dropFirst()
+    let rejected: [(String, Data)] = [
+        ("a different pool", report(name: "other-test")),
+        ("a different GUID", report(guid: "123")),
+        ("a different layout", report(layout: "RAIDZ2")),
+        ("a degraded root", report(tree: root.replacingOccurrences(of: "ONLINE", with: "DEGRADED"))),
+        ("an unavailable member", report(disks: Array(unavailable))),
+        ("a checksum failure", report(disks: Array(errors))),
+        ("an incomplete report", report(disks: Array(leaves.dropLast()))),
+    ]
+    for (description, data) in rejected {
+        try require((try? Session.checkStartupStatus(record, status: { data }, inventory: inventory)) == nil,
+                    "reject \(description) before the writable import")
+    }
+    try require(inventoryScans == 0, "an invalid report is a terminal error even if inventory later changes")
+}
+
 private func testBootMarkerFile() throws {
     let fm = FileManager.default
     guard let resolved = realpath(fm.temporaryDirectory.path, nil) else {
@@ -1456,6 +1576,22 @@ private func testBootImportReservation(_ mode: String) throws {
     }
     try require(acquired, "acquire the synthetic pool lock")
     switch mode {
+    case "preflight":
+        let finished = DispatchSemaphore(value: 0)
+        let module = BootPlan.ModuleProbe(check: {
+            _ = finished.wait(timeout: .now() + 10)
+            return false
+        })
+        let proof = module.ready(after: {
+            FileHandle.standardOutput.write(Data("read-only preflight running\n".utf8))
+            _ = readLine()
+            finished.signal()
+            module.wait(upTo: 5)
+            return true
+        }, deadline: ProcessInfo.processInfo.systemUptime + 10)
+        let marker = Catalog.activityDir.appendingPathComponent(pool + ".connected")
+        try require(proof == nil && !FileManager.default.fileExists(atPath: marker.path),
+                    "an unavailable extension must leave startup unreserved for the next worker")
     case "hold":
         try plan.reserveImport()
         FileHandle.standardOutput.write(Data("import reserved\n".utf8))
@@ -1598,6 +1734,8 @@ struct MenuTests {
         try testBootRetry()
         try testBootServicePolling()
         try testBootModuleReadiness()
+        try testBootReadOnlyPreflight()
+        try testBootReadOnlyStatus(record)
         try testBootMarkerFile()
         try testRequests(record)
         try testGUIProcess()

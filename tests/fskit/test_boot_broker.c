@@ -13,6 +13,7 @@
 #undef main
 
 static char fixture_paths[FSKIT_DISKS][64];
+static bool media_unavailable;
 static bool media_changed;
 static dev_t denied_device;
 static bool media_resolution_forbidden;
@@ -46,6 +47,8 @@ fixture_resolve(char *const *refs, bool image, bool opened, bool readonly,
 	(void) readonly;
 	assert(!media_resolution_forbidden);
 	assert(!image && !absent);
+	if (media_unavailable)
+		return (ENOENT);
 	int members = fskit_disk_member_count(refs);
 	assert(members);
 	for (int i = 0; i < FSKIT_DISKS; i++) {
@@ -145,6 +148,11 @@ check_reply(const boot_pool_t *pool, xpc_object_t request, int expected)
 		if (!expected && i < pool->members) {
 			assert(fds[i] > STDERR_FILENO);
 			assert(fcntl(fds[i], F_GETFD) & FD_CLOEXEC);
+			bool readonly = boot_string_is(request, "operation", "status");
+			assert((fcntl(fds[i], F_GETFL) & O_ACCMODE) ==
+			    (readonly ? O_RDONLY : O_RDWR));
+			unsigned char slot;
+			assert(pread(fds[i], &slot, 1, 0) == 1 && slot == i);
 			close(fds[i]);
 		} else if (!expected) {
 			assert(fds[i] == -1);
@@ -333,6 +341,8 @@ main(void)
 		assert(fd >= 0);
 		assert(!boot_protected_node(fixture_paths[i], false));
 		check_acl(fd);
+		unsigned char slot = i;
+		assert(write(fd, &slot, 1) == 1);
 		close(fd);
 	}
 	xpc_dictionary_set_string(request, "operation", "serve");
@@ -348,6 +358,9 @@ main(void)
 		check_reply(&pool, request, EINVAL);
 	}
 	xpc_dictionary_set_string(request, "operation", "serve");
+	xpc_dictionary_set_string(request, "pool", "other-test");
+	check_reply(&pool, request, EINVAL);
+	xpc_dictionary_set_string(request, "pool", pool.name);
 	xpc_dictionary_set_string(request, "guid", "123");
 	check_reply(&pool, request, EINVAL);
 	xpc_dictionary_set_string(request, "guid", pool.guid);
@@ -357,10 +370,18 @@ main(void)
 	xpc_dictionary_set_string(request, "unexpected", "field");
 	check_reply(&pool, request, EINVAL);
 	xpc_dictionary_set_value(request, "unexpected", NULL);
+	media_unavailable = true;
+	check_reply(&pool, request, ENOENT);
+	xpc_dictionary_set_string(request, "operation", "status");
+	check_reply(&pool, request, ENOENT);
+	media_unavailable = false;
+	xpc_dictionary_set_string(request, "operation", "serve");
 	media_changed = true;
 	check_reply(&pool, request, ENODEV);
 	media_changed = false;
 	denied_device = 102;
+	check_reply(&pool, request, EBUSY);
+	xpc_dictionary_set_string(request, "operation", "status");
 	check_reply(&pool, request, EBUSY);
 	denied_device = 0;
 	check_reply(&pool, request, 0);

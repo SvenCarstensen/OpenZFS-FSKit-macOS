@@ -490,27 +490,61 @@ struct Session {
         return service
     }
 
-    func connect(background: BootPlan? = nil, manualStartup: ((MountStartup) -> Void)? = nil) throws {
+    struct StartupStatus {
+        fileprivate let plan: BootPlan
+    }
+
+    struct StartupMediaUnavailable: Error {}
+
+    private static func checkReadOnlyStatus(_ report: Data, record: PoolRecord) throws {
+        let status = String(decoding: report, as: UTF8.self)
+        guard status.hasPrefix("\(record.pool) guid=\(record.guid) \(record.kind.rawValue)\nroot  ONLINE read=0 write=0 checksum=0\n"),
+              status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == record.members.count else {
+            throw PoolFailure(status)
+        }
+    }
+
+    static func checkStartupStatus(_ record: PoolRecord, status: () throws -> Data,
+                                   inventory: () throws -> Inventory) throws {
+        let report: Data
+        do {
+            report = try status()
+        } catch {
+            guard let members = try? inventory().members(of: record),
+                  !members.missing.isEmpty, members.suspect.isEmpty else { throw error }
+            throw StartupMediaUnavailable()
+        }
+        try checkReadOnlyStatus(report, record: record)
+    }
+
+    func startupStatus(_ plan: BootPlan) throws -> StartupStatus {
+        try checkAbsent()
+        guard plan.record == record, plan.installed else { throw PoolFailure("OpenZFS – configuration") }
+        let log = Logger(subsystem: BootPlan.label, category: "session")
+        log.notice("Starting read-only pool status early=\(plan.early, privacy: .public)")
+        try Self.checkStartupStatus(record, status: {
+            try capture(BootPlan.broker, plan.command("status"), qualityOfService: .userInitiated)
+        }, inventory: { try Inventory.startup(record) })
+        log.notice("Read-only pool status verified")
+        return StartupStatus(plan: plan)
+    }
+
+    func connect(startup: StartupStatus? = nil, manualStartup: ((MountStartup) -> Void)? = nil) throws {
         let manual = manualStartup != nil
-        let bootLog = background.map { _ in Logger(subsystem: "org.openzfsonosx.fskit.boot", category: "session") }
+        let background = startup?.plan
+        let bootLog = background.map { _ in Logger(subsystem: BootPlan.label, category: "session") }
         try checkAbsent()
         let sudo = URL(fileURLWithPath: "/usr/bin/sudo")
-        if !manual {
-            let report: Data
-            if let background {
-                bootLog?.notice("Boot session checking pool status early=\(background.early, privacy: .public)")
-                guard background.record == record, background.installed else { throw PoolFailure("OpenZFS – configuration") }
-                report = try capture(BootPlan.broker, background.command("status"))
-                bootLog?.notice("Read-only pool status returned")
-            } else {
-                let authorization = try runForeground(sudo.path, ["-v"], capture: false)
-                guard authorization.status == 0 else { throw PoolFailure("sudo") }
-                report = try tools.runCLI(["zpool","status",pool], capture: true)
+        if let background {
+            guard !manual, background.record == record, try tools.record(pool) == record else {
+                throw PoolFailure("OpenZFS – configuration")
             }
-            let status = String(decoding: report, as: UTF8.self)
-            guard status.hasPrefix("\(pool) guid=\(record.guid) \(record.kind.rawValue)\nroot  ONLINE read=0 write=0 checksum=0\n"),
-                  status.split(separator:"\n").filter({ $0.contains("disk /dev/rdisk") && $0.hasSuffix(" ONLINE read=0 write=0 checksum=0") }).count == record.members.count,
-                  try tools.record(pool) == record else { throw PoolFailure(status) }
+        } else if !manual {
+            let authorization = try runForeground(sudo.path, ["-v"], capture: false)
+            guard authorization.status == 0 else { throw PoolFailure("sudo") }
+            let report = try tools.runCLI(["zpool","status",pool], capture: true)
+            try Self.checkReadOnlyStatus(report, record: record)
+            guard try tools.record(pool) == record else { throw PoolFailure(String(decoding: report, as: UTF8.self)) }
         }
         try checkAbsent()
         let logURL = Catalog.activityDir.appendingPathComponent(UUID().uuidString + ".log")
@@ -635,7 +669,8 @@ struct Session {
                 let mode = background == nil ? "mount" : "mount-startup"
                 let args = [mode, "zfs://localhost/\(pool)"]
                 bootLog?.notice("Requesting FSKit mount")
-                let data = manual ? try Tools.runGUIProcess(tools.activator, args) : try capture(tools.activator, args)
+                let data = manual ? try Tools.runGUIProcess(tools.activator, args) :
+                    try capture(tools.activator, args, qualityOfService: background == nil ? nil : .userInitiated)
                 path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
             } catch {
                 bootLog?.error("FSKit mount command failed")

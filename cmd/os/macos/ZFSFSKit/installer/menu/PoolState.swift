@@ -23,10 +23,11 @@ func nameOK(_ name: String) -> Bool {
         !["mirror", "raidz", "draid", "spare", "log"].contains(name)
 }
 
-func capture(_ url: URL, _ args: [String]) throws -> Data {
+func capture(_ url: URL, _ args: [String], qualityOfService: QualityOfService? = nil) throws -> Data {
     let process = Process(), pipe = Pipe()
     process.executableURL = url
     process.arguments = args
+    if let qualityOfService { process.qualityOfService = qualityOfService }
     process.standardOutput = pipe
     process.standardError = FileHandle.standardError
     process.standardInput = FileHandle.nullDevice
@@ -152,6 +153,7 @@ struct Inventory {
         let uuid: String?
         var size: Int64?
         var whole: Bool?
+        var isOpen: Bool?
         var content: String?
         var contentHint: String?
         var parent: String?
@@ -257,6 +259,7 @@ struct Inventory {
             if let uuid, registered.contains(uuid) {
                 item.size = properties["Size"] as? Int64
                 item.whole = registryBoolean(properties["Whole"])
+                item.isOpen = registryBoolean(properties["Open"])
                 item.content = properties["Content"] as? String
                 item.contentHint = properties["Content Hint"] as? String
                 (item.parent, item.invalidParent) = startupParent(entry)
@@ -334,8 +337,9 @@ struct Inventory {
                 continue
             }
             // Media can gain its BSD name or GPT parent after the UUID is visible.
+            // Disk Arbitration or another process may still hold the partition.
             guard let device = item.device, item.parent != nil, let size = item.size, item.whole == false,
-                  item.content != nil, item.contentHint != nil else { continue }
+                  item.isOpen == false, item.content != nil, item.contentHint != nil else { continue }
             inventory.sizes[id] = size
             inventory.devices[id] = device
         }
