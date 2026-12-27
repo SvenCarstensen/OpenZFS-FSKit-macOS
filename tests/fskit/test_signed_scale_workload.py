@@ -7,7 +7,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack, suppress
 import ctypes
-from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
@@ -25,6 +24,7 @@ import sys
 import tempfile
 import time
 
+from scale_workload import APPLEDOUBLE, APP_SIZE, STAGING_LIMIT, file_metadata, workload
 from test_signed_archive import ScopedMountTable, digest, require, require_owned, signed_app
 from test_signed_copy_workload import rsync
 from test_signed_mount import (DarwinMetadata, ENV, FINDER_INFO_NAME, RESOURCE_FORK_NAME,
@@ -36,10 +36,6 @@ MIB = 1 << 20
 GIB = 1 << 30
 RECORD = 128 << 10
 FLOOR = 120 * GIB
-STAGING_LIMIT = 8 * GIB
-APPLEDOUBLE = bytes.fromhex("0005160700020000")
-APP_SIZE = MIB + 139
-MIN_FILE = 64
 SAVE_INTERVAL = 5
 FINDER_INFO = b"TEXTttxt" + bytes(24)
 FINDER_COPY = """on run argv
@@ -51,79 +47,8 @@ FINDER_COPY = """on run argv
 end run"""
 
 
-def part(total, index, count):
-    return total * (index + 1) // count - total * index // count
-
-
-@dataclass(frozen=True)
-class Branch:
-    index: int
-    wave: int
-    slot: int
-    logical: int
-    objects: int
-
-    @property
-    def finder(self):
-        return self.slot == 0
-
-    @property
-    def name(self):
-        return f"finder-{self.wave:05d}" if self.finder else f"rsync-{self.wave:05d}-{self.slot}"
-
-    @property
-    def directories(self):
-        return (self.objects + 255) // 257
-
-    @property
-    def files(self):
-        return self.objects - self.directories - 1
-
-    def entries(self):
-        def weight(i):
-            rank = (37 * i + 11 * self.index) % 100
-            base = (1 if rank < 50 else 5 if rank < 80 else 65 if rank < 94
-                    else 2048 if rank < 99 else 65536)
-            return base * (16 + 41 * i % 19)
-
-        weights = [weight(i) for i in range(self.files)]
-        total = sum(weights)
-        variable = self.logical - MIN_FILE * self.files
-        require(weights and variable >= 0, "The batch has insufficient file data.")
-        index = carried = 0
-        for group in range(self.directories):
-            items = []
-            for _ in range(part(self.files, group, self.directories)):
-                before = carried * variable // total
-                carried += weights[index]
-                size = MIN_FILE + carried * variable // total - before
-                items.append((f"{index:07d}.bin", index, size))
-                index += 1
-            yield f"d-{group:04d}", items
-
-
-def workload(logical, objects, waves, finder_percent, rsync_jobs):
-    require(waves > 0 and logical >= MIN_FILE * objects,
-            "Supply at least one wave and 64 bytes per object.")
-    require(0 < finder_percent < 100 and 1 <= rsync_jobs <= 8,
-            "Specify a Finder share below 100 percent and one to eight rsync jobs.")
-    for wave in range(waves):
-        size = part(logical, wave, waves)
-        count = part(objects, wave, waves)
-        # Ordinary APFS files can round up allocations and need catalog space.
-        needed = size + count * 8192
-        require(needed < STAGING_LIMIT, "Increase waves to stay below the staging limit.")
-        finder_size = size * finder_percent // 100
-        finder_count = count * finder_percent // 100
-        index = wave * (rsync_jobs + 1)
-        branches = [Branch(index, wave, 0, finder_size, finder_count)]
-        branches.extend(Branch(index + i + 1, wave, i + 1,
-                               part(size - finder_size, i, rsync_jobs),
-                               part(count - finder_count, i, rsync_jobs))
-                        for i in range(rsync_jobs))
-        require(all(branch.files > 0 and branch.logical >= MIN_FILE * branch.files
-                    for branch in branches), "A branch needs at least one nonempty file.")
-        yield branches
+class FreeSpaceError(TestError):
+    pass
 
 
 def synthetic_blocks(seed, branch, index, size):
@@ -141,10 +66,6 @@ def synthetic_blocks(seed, branch, index, size):
             period = (37, 269, 769)[rank % 3]
             tile = entropy.digest(period)
             yield (tile * ((length + period - 1) // period))[:length]
-
-
-def file_metadata(branch, index):
-    return (0o640 if index % 2 else 0o600, 1_600_000_000 + (branch * 31 + index * 97) % 950_000)
 
 
 def resource_fork(seed, branch):
@@ -324,11 +245,12 @@ class ScaleFixture(SyncFixture):
                 "The fixture's external backing volume changed.")
         free = shutil.disk_usage(self.volume).free
         self.lowest_free = min(self.lowest_free, free)
-        require(free > FLOOR + extra,
-                f"{self.volume} needs {FLOOR + extra} free bytes, has {free}.")
+        if free <= FLOOR + extra:
+            raise FreeSpaceError(f"{self.volume} needs {FLOOR + extra} free bytes, has {free}.")
 
-    def check_members(self):
-        members = [member.lstat() for member in self.members]
+    def check_members(self, members=None):
+        if members is None:
+            members = [member.lstat() for member in self.members]
         for info in members:
             require(stat.S_ISREG(info.st_mode) and info.st_mode & 0o077 == 0
                     and info.st_nlink == 1 and info.st_uid == os.geteuid()
@@ -365,11 +287,74 @@ class ScaleFixture(SyncFixture):
         self.member_size = member_mib * MIB
         self.space(4 * self.member_size + STAGING_LIMIT)
         # The signed helper opens only these four new files with O_EXCL.
-        result = subprocess.run([self.helper, "create-sized", self.pool, *self.members,
-                                 str(member_mib)], env=ENV, capture_output=True, timeout=600)
-        require(result.returncode == 0, f"Could not create fixture: {result.stderr!r}.")
-        self.space(STAGING_LIMIT)
+        args = [self.helper, "create-sized", self.pool, *self.members, str(member_mib)]
+        log = self.work / "create-sized.log"
+        try:
+            with log.open("xb") as output:
+                process = subprocess.Popen(args, env=ENV, stdin=subprocess.DEVNULL, stdout=output,
+                                           stderr=subprocess.STDOUT, start_new_session=True)
+                deadline = time.monotonic() + 600
+                try:
+                    while process.poll() is None:
+                        self.space(STAGING_LIMIT)
+                        require(time.monotonic() < deadline, "Timed out reserving disposable images.")
+                        time.sleep(0.1)
+                finally:
+                    stop_copy(process)
+            require(process.returncode == 0, f"Could not create fixture. See {log.name}.")
+            self.space(STAGING_LIMIT)
+        except TestError:
+            self.remove_members(unpublished=True)
+            raise
         return self.status()
+
+    def remove_members(self, unpublished=False):
+        self.require_absent()
+        # Pin the owned fixture directory and check every candidate before
+        # removing any file. An incomplete reservation can leave a subset.
+        with opened_directory(self.work) as root, ExitStack() as locks:
+            folder = os.fstat(root)
+            require(folder.st_dev == self.device and folder.st_uid == os.geteuid()
+                    and folder.st_mode & 0o077 == 0,
+                    "The private image directory changed ownership or volume.")
+            images = []
+            for member in self.members:
+                try:
+                    info = os.stat(member.name, dir_fd=root, follow_symlinks=False)
+                except FileNotFoundError:
+                    if unpublished:
+                        continue
+                    raise
+                require(stat.S_ISREG(info.st_mode) and info.st_dev == self.device
+                        and info.st_uid == os.geteuid() and info.st_nlink == 1
+                        and info.st_mode & 0o077 == 0,
+                        "An image path no longer names a private, unshared test file.")
+                fd = os.open(member.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+                locks.callback(os.close, fd)
+                require(os.path.samestat(info, os.fstat(fd)), "A private image changed before removal.")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                images.append((member.name, fd, info))
+            if not unpublished:
+                self.check_members([info for _, _, info in images])
+            for name, fd, _ in images:
+                require(os.path.samestat(os.fstat(fd), os.stat(name, dir_fd=root, follow_symlinks=False)),
+                        "A private image changed during removal.")
+                os.unlink(name, dir_fd=root)
+            os.fsync(root)
+
+    def remove_verified_pool(self, config):
+        state = self.checkpoint(config, True)
+        report = json.loads((self.work / "summary.json").read_text())
+        require(state["pending"] is None and len(state["waves"]) == config["waves"]
+                and report["phase"] == "complete" and report["pool"] == self.pool
+                and report["guid"] == str(self.guid)
+                and report["logical_bytes_verified"] == config["logical_bytes"]
+                and report["objects_verified"] == config["objects"],
+                "Image removal requires a successful report for this exported test pool.")
+        self.require_lab_idle()
+        self.remove_members()
+        print(json.dumps(dict(phase="images_removed", work=str(self.work), guid=str(self.guid))),
+              flush=True)
 
     def require_lab_idle(self):
         self.require_absent()
@@ -650,12 +635,13 @@ class ScaleFixture(SyncFixture):
             self.url = f"zfslab://localhost/{self.pool}"
             self.guid = state["guid"]
             self.member_ids = [tuple(identity) for identity in state["members"]]
+            self.lowest_free = min(self.lowest_free, state.get("minimum_apfs_free_bytes", self.lowest_free))
             self.require_lab_idle()
             self.status()
             return state
         baseline = self.create_reserved(config["member_mib"])
         state = dict(format=1, config=config, pool=self.pool, guid=self.guid, members=self.member_ids,
-                     baseline=baseline, waves=[], pending=None)
+                     baseline=baseline, waves=[], pending=None, minimum_apfs_free_bytes=self.lowest_free)
         save_json(self.checkpoint_path(), state)
         print(json.dumps(dict(phase="created", pool=self.pool, guid=str(self.guid),
                               apfs_reserved_bytes=self.check_members(), **baseline)), flush=True)
@@ -699,6 +685,7 @@ class ScaleFixture(SyncFixture):
                         row = self.transfer(mount, root, apps, index, plan[index], state)
                         waves.append(row)
                         state["pending"] = None
+                        state["minimum_apfs_free_bytes"] = self.lowest_free
                         save_json(self.checkpoint_path(), state)
                         self.clear_stage(plan[index])
                         print(json.dumps(dict(phase="transfer", **row)), flush=True)
@@ -746,6 +733,8 @@ class ScaleFixture(SyncFixture):
                                           cumulative_objects=counters[1])), flush=True)
             self.live()
         if interrupted():
+            state["minimum_apfs_free_bytes"] = self.lowest_free
+            save_json(self.checkpoint_path(), state)
             print(json.dumps(dict(phase="verification_paused", committed_waves=len(waves),
                                   verified_bytes=counters[0], verified_objects=counters[1])), flush=True)
             return 2
@@ -762,6 +751,7 @@ class ScaleFixture(SyncFixture):
         verified = complete and overlap_waves == len(waves) and metadata_valid
         report = dict(phase="complete" if verified else "partial", pool=self.pool,
                       guid=str(self.guid), seed=self.seed, complete_inventory=complete,
+                      build=config["build"], signed_cdhashes=config["hashes"],
                       logical_bytes_verified=logical, objects_verified=objects,
                       files_verified=files, directories_verified=objects - files,
                       finder_bytes=sum(row["finder_bytes"] for row in waves),
@@ -780,12 +770,12 @@ class ScaleFixture(SyncFixture):
                       verify_seconds=round(verify_seconds, 3),
                       elapsed_seconds=round(time.monotonic() - started, 3), **final)
         save_json(self.work / "summary.json", report)
+        state["minimum_apfs_free_bytes"] = self.lowest_free
+        save_json(self.checkpoint_path(), state)
         print(json.dumps(report), flush=True)
         if verified and not keep_pool and not verify_only:
             self.require_lab_idle()
-            self.check_members()
-            for member in self.members:
-                member.unlink()
+            self.remove_members()
         return 0 if verified else 2
 
 
@@ -816,12 +806,16 @@ def main():
     parser.add_argument("--resume", type=Path, help="continue an exported fixture at a wave boundary")
     parser.add_argument("--verify-only", action="store_true",
                         help="reimport and verify the completed part of an exported --resume fixture")
+    parser.add_argument("--remove-images", action="store_true",
+                        help="delete only the four files of a verified, exported --resume fixture")
     cli = parser.parse_args()
     fixture = None
     try:
         require(sys.platform == "darwin" and os.geteuid() and os.getuid() == os.geteuid(),
                 "Run as an ordinary macOS user.")
         require(not cli.verify_only or cli.resume, "--verify-only requires --resume.")
+        require(not cli.remove_images or cli.resume and not cli.verify_only and not cli.keep_pool,
+                "--remove-images requires --resume on its own.")
         os.umask(0o077)
         host, helper, scheme = signed_app(cli.app)
         require(scheme == "zfslab", "Use the signed zfslab app.")
@@ -848,6 +842,9 @@ def main():
                               member_mib=cli.member_mib, seed=cli.seed, finder_percent=cli.finder_percent,
                               rsync_jobs=cli.rsync_jobs, build=build, hashes=hashes)
             require(config["member_mib"] >= 64, "Each reserved image must be at least 64 MiB.")
+            if cli.remove_images:
+                fixture.remove_verified_pool(config)
+                return 0
             fixture.seed = config["seed"]
             plan = list(workload(config["logical_bytes"], config["objects"], config["waves"],
                                  config["finder_percent"], config["rsync_jobs"]))

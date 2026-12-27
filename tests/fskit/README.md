@@ -681,6 +681,9 @@ committed inventory of an exported fixture. Writable resume requires a completed
 checkpoint or a wave interrupted during source preparation. If the checkpoint
 shows a pending copy, cancel or wait for Finder, use a normal unmount and
 test-service export, then check the committed prefix with `--verify-only`.
+`--remove-images --resume "$fixture"` releases the four reserved images after
+the retained test pool has been verified and exported. Logs and manifests remain
+available for review.
 
 The two-file mode check reproduces Finder's default and exact-copy behavior
 and rsync's metadata preservation on APFS and the signed Lab app.
