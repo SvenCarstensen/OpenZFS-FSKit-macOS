@@ -649,8 +649,10 @@ failure it reports the retained fixtures and any helper still running. Use
 
 The callback tests invoke FSKit directly. The in-process volume test
 supplies the task options and mutable buffer. The signed mount checks
-cover macOS mount and file APIs with disposable files. Independent
-OpenZFS compatibility and production safety remain unverified.
+cover macOS mount and file APIs with disposable files. Released Linux
+OpenZFS has also recovered data and a snapshot directly from build 2452 GPT
+partitions. The [recovery matrix](UPSTREAM_RECOVERY.md) lists the exact
+pool states, metadata and OpenZFS version tested.
 Ordinary three-member imports provide read-only access. The explicitly
 confirmed rebuild is the dedicated write path for three healthy members
 and a blank replacement. Disk replacement and destruction have been

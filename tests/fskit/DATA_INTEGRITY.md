@@ -21,6 +21,22 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2452
+
+On a signed, separately mounted four-member RAIDZ1 laboratory pool, the
+out-of-space test ran an atomic application save and rsync against existing
+files. Both clients reported the write failure. After clean export, a
+read-only reimport recovered both original file contents. A writable
+remount freed space and both clients retried. A second read-only reimport
+verified both replacement files by SHA-256. [Out-of-space test](test_signed_enospc.py)
+
+Released Linux OpenZFS 2.4.5 recovered a dataset and a snapshot from
+the GPT partitions of separate pools created by the notarized macOS
+tools. All four combinations of clean export or service crash after
+confirmed sync, with all four members or one absent, passed. Data, mode,
+FinderInfo and modification time checks are documented in the
+[Linux recovery matrix](UPSTREAM_RECOVERY.md).
+
 ## Development build 2451
 
 A signed arm64 lab build exercised the menu's Connect recovery on a separate

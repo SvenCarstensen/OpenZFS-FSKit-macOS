@@ -498,8 +498,13 @@ A system mount requires Apple-issued profiles for the three targets,
 a common App Group and the host mount and extension module entitlements.
 The signed extension ignores `ZFS_FSKIT_SOCKET` and uses its App Group.
 
-Production use needs independent on-disk compatibility testing, broader
-hardware failure testing, power-loss tests, full attribute and ACL
+Linux OpenZFS 2.4.5 recovered the live data and snapshot from build 2452
+RAIDZ1 GPT partitions after a clean export and a synchronized write followed
+by a service crash, with either three or four members.
+[Recovery results and limits](tests/fskit/UPSTREAM_RECOVERY.md)
+
+Production use still needs broader interoperability and hardware
+failure testing, power-loss tests, full attribute and ACL
 semantics, broader extended attribute support, multi-user access checks, multiple datasets,
 and deployment tests. The prototype has no zvol publication, background
 fault-monitoring service or general-purpose `zpool`/`zfs` compatibility.
