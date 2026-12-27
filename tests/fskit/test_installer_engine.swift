@@ -215,14 +215,30 @@ private func checkProcessShutdown(_ root: URL) throws {
     stopped.child.waitUntilExit()
     try expect(stopped.child.terminationReason == .uncaughtSignal &&
                stopped.child.terminationStatus == SIGTERM, "ordinary termination comes first")
+    let exitedPID = stopped.identity.pid
+    let beforeAudit = try ModuleRuntime.readIfRunning(pid: exitedPID) {
+        try ExtensionProcess(pid: exitedPID, path: old.path, requireLaunchd: false)
+    }
+    try expect(beforeAudit == nil, "a process that exits after enumeration allows a cold probe")
+    let beforeHash = try ModuleRuntime.readIfRunning(pid: exitedPID) {
+        try stopped.identity.codeDirectoryHash()
+    }
+    try expect(beforeHash == nil, "a process that exits after audit-token lookup allows a cold probe")
 
     let stubborn = try RunningProbe(old, mode: "ignore")
     defer { stubborn.close() }
     let foreign = try RunningProbe(new, mode: "ignore")
     defer { foreign.close() }
     try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
-        _ = try ExtensionProcess(pid: stubborn.identity.pid, path: new.path, requireLaunchd: false)
+        _ = try ModuleRuntime.readIfRunning(pid: stubborn.identity.pid) {
+            try ExtensionProcess(pid: stubborn.identity.pid, path: new.path, requireLaunchd: false)
+        }
     }
+    let liveHash = try ModuleRuntime.readIfRunning(pid: stubborn.identity.pid) {
+        try stubborn.identity.codeDirectoryHash()
+    }
+    let expectedHash = try ModuleRuntime.signingInfo(old)[kSecCodeInfoUnique as String] as? Data
+    try expect(liveHash != nil && liveHash == expectedHash, "preserve a verified live process's hash")
     try ExtensionShutdown.stop(stubborn.identity, recheck: { [foreign.identity] })
     try expect(stubborn.child.isRunning && foreign.child.isRunning, "foreign PID is untouched")
     var scans = 0

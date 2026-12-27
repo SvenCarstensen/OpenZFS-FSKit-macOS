@@ -251,6 +251,18 @@ enum ModuleRuntime {
         return try process.codeDirectoryHash() == hash
     }
 
+    static func readIfRunning<T>(pid: pid_t, _ read: () throws -> T) throws -> T? {
+        do {
+            return try read()
+        } catch {
+            // A PID from ps can disappear before libproc or the code
+            // signature lookup. Discard the row only if the kernel reports
+            // that the PID no longer exists.
+            guard pid > 1, kill(pid, 0) == -1, errno == ESRCH else { throw error }
+            return nil
+        }
+    }
+
     static func runningMatches(host: URL) throws -> Bool {
         let appex = host.appendingPathComponent("Contents/Extensions/ZFSFSKit.appex")
         let path = appex.appendingPathComponent("Contents/MacOS/ZFSFSKit").path
@@ -278,10 +290,17 @@ enum ModuleRuntime {
             guard fields.count == 2, let pid = pid_t(fields[0]) else { throw InstallerError(.checkProcesses) }
             let executable = String(fields[1].drop(while: \.isWhitespace))
             guard URL(fileURLWithPath: executable).lastPathComponent == "ZFSFSKit" else { continue }
-            if executable != path, try isDifferentModule(pid: pid, executable: executable, expectedID: id) { continue }
-            guard executable == path else { throw InstallerError(.extensionIdentity) }
-            let process = try ExtensionProcess(pid: pid, path: path)
-            guard try process.codeDirectoryHash() == hash else { throw InstallerError(.verifyExtension) }
+            if executable != path {
+                guard let different = try readIfRunning(pid: pid, {
+                    try isDifferentModule(pid: pid, executable: executable, expectedID: id)
+                }) else { continue }
+                guard different else { throw InstallerError(.extensionIdentity) }
+                continue
+            }
+            guard let runningHash = try readIfRunning(pid: pid, {
+                try ExtensionProcess(pid: pid, path: path).codeDirectoryHash()
+            }) else { continue }
+            guard runningHash == hash else { throw InstallerError(.verifyExtension) }
             matched = true
         }
         return matched
