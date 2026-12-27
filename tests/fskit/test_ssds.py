@@ -183,7 +183,8 @@ class APFSSelectionTest(unittest.TestCase):
     def test_serve_commands_pass_only_the_explicit_socket(self):
         self.create()
         self.assertIsNone(self.sockets[-1])
-        socket_path = str(self.temp / "s")
+        socket_dir = self.enter_temp(Path("/tmp").resolve())
+        socket_path = str(socket_dir / "s")
         for command in ("serve", "serve-ro"):
             self.invoke(command, "pool_demo", *self.refs, "--socket", socket_path)
             self.assertEqual(self.commands[-1][0], command)
@@ -198,34 +199,33 @@ class APFSSelectionTest(unittest.TestCase):
         self.assertEqual(failure.exception.code, 2)
 
     def test_socket_requires_a_private_canonical_directory_and_unused_path(self):
+        socket_dir = self.enter_temp(Path("/tmp").resolve())
         with ExitStack() as stack:
             workspace = ssds.Workspace(None, stack, self.uid, check_acl=lambda fd: None)
             with self.assertRaisesRegex(ssds.SelectionError, "canonical absolute file path"):
                 ssds.socket_destination("relative/s", workspace)
             with self.assertRaisesRegex(ssds.SelectionError, "at most 103 bytes"):
-                ssds.socket_destination(str(self.temp / ("ü" * 52)), workspace)
-            limit_name = "s" * (103 - len(os.fsencode(self.temp)) - 1)
-            limit_path = str(self.temp / limit_name)
+                ssds.socket_destination(str(socket_dir / ("ü" * 52)), workspace)
+            limit_name = "s" * (103 - len(os.fsencode(socket_dir)) - 1)
+            limit_path = str(socket_dir / limit_name)
             self.assertEqual(len(os.fsencode(limit_path)), 103)
             self.assertEqual(ssds.socket_destination(limit_path, workspace), limit_path)
-            # Keep the symlink case within sun_path even in a longer checkout.
-            alias = self.temp.with_name(self.temp.name + "a")
-            alias.symlink_to(self.temp, target_is_directory=True)
-            self.addCleanup(alias.unlink)
+            alias = socket_dir / "alias"
+            alias.symlink_to(socket_dir, target_is_directory=True)
             with self.assertRaisesRegex(ssds.SelectionError, "existing canonical directory"):
                 ssds.socket_destination(str(alias / "s"), workspace)
-            existing = self.temp / "s"
-            existing.symlink_to(self.temp / "missing")
+            existing = socket_dir / "s"
+            existing.symlink_to(socket_dir / "missing")
             with self.assertRaisesRegex(ssds.SelectionError, "already exists"):
                 ssds.socket_destination(str(existing), workspace)
             self.assertTrue(existing.is_symlink())
-            self.temp.chmod(0o755)
+            socket_dir.chmod(0o755)
             with self.assertRaisesRegex(ssds.SelectionError, "with mode 0700"):
-                ssds.socket_destination(str(self.temp / "n"), workspace)
-            self.temp.chmod(0o700)
+                ssds.socket_destination(str(socket_dir / "n"), workspace)
+            socket_dir.chmod(0o700)
             workspace.uid += 1
             with self.assertRaisesRegex(ssds.SelectionError, "owned by the current user"):
-                ssds.socket_destination(str(self.temp / "n"), workspace)
+                ssds.socket_destination(str(socket_dir / "n"), workspace)
 
     def test_backend_drops_ambient_socket_environment(self):
         executable = self.temp / "b"

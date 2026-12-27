@@ -9,6 +9,7 @@ cd "${1:-$root}"
 build_dir=$(pwd -P)
 mkdir -p .local-build
 work=$(mktemp -d "$build_dir/.local-build/p.XXXXXX")
+socket_dir=
 pid=
 stop_service() {
     if [ -n "$pid" ]; then
@@ -22,6 +23,10 @@ cleanup() {
     stop_service || :
     if [ -f "$work/server.log" ]; then
         cat "$work/server.log"
+    fi
+    if [ -n "$socket_dir" ]; then
+        rm -f "$socket_dir/s"
+        rmdir "$socket_dir" || :
     fi
     rm -r -- "$work"
 }
@@ -124,7 +129,9 @@ for operation in serve-checked scrub-checked snapshot-checked; do
         exit 1
     fi
 done
-export ZFS_FSKIT_SOCKET="$work/s"
+socket_root=$(CDPATH= cd -- /tmp && pwd -P)
+socket_dir=$(mktemp -d "$socket_root/fskit-package.XXXXXX")
+export ZFS_FSKIT_SOCKET="$socket_dir/s"
 set -- "$work/1" "$work/2" "$work/3" "$work/4"
 "$service" create fskit_lab "$@"
 "$service" serve fskit_lab "$@" >"$work/server.log" 2>&1 &

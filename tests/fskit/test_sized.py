@@ -42,7 +42,10 @@ class SizedPoolTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="", dir=temporary_root)
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
-        self.endpoint = self.work / "s"
+        socket_temp = tempfile.TemporaryDirectory(prefix="fskit-sized-", dir=Path("/tmp").resolve())
+        self.addCleanup(socket_temp.cleanup)
+        self.socket_dir = Path(socket_temp.name)
+        self.endpoint = self.socket_dir / "s"
         self.env = os.environ.copy()
         self.env["ZFS_FSKIT_SOCKET"] = str(self.endpoint)
         self.env.pop("FSKIT_TEST_DRAIN", None)
@@ -278,7 +281,7 @@ class SizedPoolTests(unittest.TestCase):
         source.write_bytes(random.Random(0).randbytes(1024 * 1024 + 19))
         name = "synced.bin"
         service, service_log = self.start_service("serve", self.members)
-        proxy_path = self.work / "p"
+        proxy_path = self.socket_dir / "p"
         upload_log = self.work / "upload.log"
 
         with socket.socket(socket.AF_UNIX) as proxy:
@@ -307,7 +310,7 @@ class SizedPoolTests(unittest.TestCase):
                                          -signal.SIGKILL,
                                          service_log.read_text(errors="replace"))
 
-        self.endpoint = self.work / "r"
+        self.endpoint = self.socket_dir / "r"
         self.env["ZFS_FSKIT_SOCKET"] = str(self.endpoint)
         with self.serving("serve-ro", self.members):
             target = self.work / "download.bin"

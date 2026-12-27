@@ -20,7 +20,7 @@ import uuid
 from soak_batch import run_command, serve
 from test_mac_metadata import (FINDER_INFO, RESOURCE_FORK, NativeMetadata,
                                chmod_ace)
-from test_powercut import MIB, TIMEOUT, UNIX_PATH_MAX, make_payload, require, sha256
+from test_powercut import MIB, TIMEOUT, make_payload, require, sha256
 
 
 WRITE_PROTECTION = stat.UF_IMMUTABLE | stat.UF_APPEND
@@ -118,14 +118,13 @@ def snapshot_tool(source, path):
     return path
 
 
-def exercise(work, pool_tool, files_tool, legacy_tool, legacy_pool):
+def exercise(work, socket_dir, pool_tool, files_tool, legacy_tool, legacy_pool):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("DYLD_", "ZFS_", "ZPOOL_", "FSKIT_"))}
     env["LC_ALL"] = "C"
     pool = "fskit_mac_permissions_" + uuid.uuid4().hex[:16]
     images = [work / f"vdev-{index}.img" for index in range(4)]
-    upload_socket, restore_socket = work / "u", work / "r"
-    require(len(os.fsencode(upload_socket)) <= UNIX_PATH_MAX, "Socket path too long")
+    upload_socket, restore_socket = socket_dir / "u", socket_dir / "r"
 
     def pool_command(operation, *extra):
         return [pool_tool, operation, pool, *images, *extra]
@@ -188,7 +187,7 @@ def exercise(work, pool_tool, files_tool, legacy_tool, legacy_pool):
             create[0] = legacy_pool
         run_command(create, env, timeout=90)
         if legacy_tool is not None:
-            endpoint = work / "old"
+            endpoint = socket_dir / "old"
             command = [legacy_pool, "serve", pool, *images]
             with serve(command, {**env, "ZFS_FSKIT_SOCKET": str(endpoint)},
                        endpoint, work / "legacy.log"):
@@ -281,8 +280,10 @@ def main():
     root.mkdir(mode=0o700, exist_ok=True)
     require(not root.is_symlink() and root.stat().st_uid == os.getuid(),
             "Run in the build directory with an owned .local-build")
-    with tempfile.TemporaryDirectory(prefix="mp.", dir=root) as work_dir:
-        work = Path(work_dir)
+    with ExitStack() as stack:
+        work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mp.", dir=root)))
+        socket_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(
+            prefix="fskit-mp-", dir=Path("/tmp").resolve())))
         subprocess.run(["/bin/chmod", "-N", work], check=True)
         pool = snapshot_tool(args.pool_tool, work / "zfs-fskit-pool")
         files = snapshot_tool(args.files_tool, work / "zfs-fskit-files")
@@ -292,7 +293,7 @@ def main():
             old.mkdir(mode=0o700)
             legacy = snapshot_tool(args.legacy_files_tool, old / "zfs-fskit-files")
             legacy_pool = snapshot_tool(args.legacy_pool_tool, old / "zfs-fskit-pool")
-        exercise(work, pool, files, legacy, legacy_pool)
+        exercise(work, socket_dir, pool, files, legacy, legacy_pool)
     print("macOS permission restoration after reimport passed")
 
 

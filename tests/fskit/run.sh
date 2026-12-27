@@ -13,6 +13,7 @@ esac
 suite=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p .local-build
 work=$(mktemp -d "$PWD/.local-build/z.XXXXXX")
+socket_dir=
 pid=
 stop_service() {
     if [ -n "$pid" ]; then
@@ -40,6 +41,10 @@ cleanup() {
             rmdir "$subdir" || :
         fi
     done
+    if [ -n "$socket_dir" ]; then
+        rm -f "$socket_dir/s"
+        rmdir "$socket_dir" || :
+    fi
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
@@ -77,7 +82,10 @@ if [ "$mode" != handles ]; then
     ./fskit-mutations-test "$work/fs"
 fi
 
-export ZFS_FSKIT_SOCKET="$work/s"
+# Keep the local address within sun_path even in a deep build directory.
+socket_root=$(CDPATH= cd -- /tmp && pwd -P)
+socket_dir=$(mktemp -d "$socket_root/fskit-run.XXXXXX")
+export ZFS_FSKIT_SOCKET="$socket_dir/s"
 service_mode=serve
 start_service() {
     ./zfs-fskit-pool "$service_mode" fskit_lab "$@" >>"$work/server.log" 2>&1 &

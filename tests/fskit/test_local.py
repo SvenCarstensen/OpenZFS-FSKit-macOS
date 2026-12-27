@@ -19,7 +19,6 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[2]
 WRAPPER = REPO / "scripts/fskit-local.py"
 SOCKET_ENV = "ZFS_FSKIT_SOCKET"
-SOCKET_PATH_MAX = 103
 MEMBERS = [f"00000000-0000-0000-0000-{i:012d}:"
            f"00000000-0000-0000-0000-{10 + i:012d}:000000000001" for i in (3, 1, 4, 2)]
 CONFIG = {"pool": "fixture", "members": MEMBERS}
@@ -37,12 +36,7 @@ sys.exit(int(os.environ.get("FSKIT_LOCAL_TEST_EXIT", "0")))
 @unittest.skipIf(os.geteuid() == 0, "The local wrapper requires a non-root user")
 class LocalDispatchTest(unittest.TestCase):
     def setUp(self):
-        fixtures = REPO / ".local-build"
-        fixtures.mkdir(exist_ok=True)
-        temporary = tempfile.TemporaryDirectory(prefix="", dir=fixtures)
-        if len(os.fsencode(Path(temporary.name) / "build/s")) > SOCKET_PATH_MAX:
-            temporary.cleanup()
-            temporary = tempfile.TemporaryDirectory(prefix="", dir=REPO)
+        temporary = tempfile.TemporaryDirectory(prefix="fskit-local-", dir=Path("/tmp").resolve())
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         self.build = self.base / "build"

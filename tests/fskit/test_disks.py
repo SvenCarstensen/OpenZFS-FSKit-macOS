@@ -435,7 +435,10 @@ class VirtualTests(unittest.TestCase):
         self.assertEqual(self.fixture.broker, [])
 
     def test_serve_socket_requires_private_canonical_directory(self):
-        socket = self.directory / "s"
+        temp = TemporaryDirectory(prefix="fskit-disks-", dir=Path("/tmp").resolve())
+        self.addCleanup(temp.cleanup)
+        socket_dir = Path(temp.name)
+        socket = socket_dir / "s"
         self.run_virtual("serve-ro", suffix=("--socket", str(socket)))
         self.assertEqual(self.fixture.broker[0][0][:4],
                          ["--virtual", "--socket", str(socket), "serve-ro"])
@@ -443,7 +446,7 @@ class VirtualTests(unittest.TestCase):
         with self.assertRaisesRegex(disks.SelectionError, "already exists"):
             self.run_virtual("serve-ro", suffix=("--socket", str(socket)))
         socket.unlink()
-        self.directory.chmod(0o755)
+        socket_dir.chmod(0o755)
         with self.assertRaisesRegex(disks.SelectionError, "mode 0700"):
             self.run_virtual("serve-ro", suffix=("--socket", str(socket)))
 
