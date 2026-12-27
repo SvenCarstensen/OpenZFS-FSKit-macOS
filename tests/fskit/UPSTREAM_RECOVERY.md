@@ -1,33 +1,36 @@
 # Read-only recovery with released OpenZFS
 
 On Apple Silicon, released OpenZFS 2.4.5-1 from Alpine Linux 3.23 recovered
-two four-member RAIDZ1 pools created by the tools shipped in the notarized
-macOS FSKit build 2452. Each pool used four separate 192 MiB GPT disk images
-with a dedicated ZFS partition. macOS attached the images without mounting
-them. The signed disk and pool tools used the native GPT partition UUIDs
-and served the dataset on a private socket for the signed files tool.
+four-member RAIDZ1 pools created by the tools from the notarized macOS
+FSKit build 2452 and the canonical Apple Development-signed build 2453
+installer archive. The build 2453 archive and fixture writer were built
+from source commit `321e7b92cf946f507d45bd404fac981470cb29d2`.
+Each pool used four separate 192 MiB GPT disk images with a dedicated ZFS
+partition. macOS attached the images without mounting them. The disk and
+pool tools used native GPT partition UUIDs and served the dataset on a
+private socket for the signed files tool.
 
 The Linux 6.18.71-0-virt guest read the original disk images through
 read-only VirtIO attachments and imported each pool by GUID directly from
-its GPT partition block devices. Each row represents a separate guest boot.
+its GPT partition block devices. Each result represents a separate boot.
 
-| State on the producing host | Members attached in Linux | Pool health |
-| --- | ---: | --- |
-| Clean export | 4 | `ONLINE` |
-| Clean export | 3, member 3 absent | `DEGRADED` |
-| `SIGKILL` of the private service after confirmed sync | 4 | `ONLINE` |
-| `SIGKILL` of the private service after confirmed sync | 3, member 3 absent | `DEGRADED` |
+| State on the producing host | Members attached in Linux | Build 2452 | Build 2453 |
+| --- | ---: | --- | --- |
+| Clean export | 4 | `ONLINE` | `ONLINE` |
+| Clean export | 3, member 3 absent | `DEGRADED` | `DEGRADED` |
+| `SIGKILL` of the private service after confirmed sync | 4 | `ONLINE` | `ONLINE` |
+| `SIGKILL` of the private service after confirmed sync | 3, member 3 absent | `DEGRADED` | `DEGRADED` |
 
-All four boots recovered the live directory and earlier snapshot.
+All eight boots recovered the live directory and earlier snapshot.
 OpenZFS reported zero read, write and checksum errors on every available
 member and no known data errors. The verifier checks the exact file list,
 type, length, SHA-256 and mode. It also checks the `data` file's nanosecond
 mtime and 32-byte `user.macos:com.apple.FinderInfo` extended attribute in
 both directory trees. After `SIGKILL`, the 8,389,069-byte file whose write
 had returned successfully was present only in the live directory and
-matched its expected SHA-256 in both boots. The source images for both pools
-retained their SHA-256 hashes. The guest required a write attempt to return
-`EROFS` after each import with `readonly=on`.
+matched its expected SHA-256 with both member counts for each build. All
+source images retained their SHA-256 hashes. The guest required a write
+attempt to return `EROFS` after each import with `readonly=on`.
 
 The guest used the Apple Virtualization framework with a RAM-only root
 filesystem, read-only VirtIO block attachments, and no shared folders or
@@ -42,13 +45,13 @@ resource fork. Its contents were outside the Linux verification.
 ## Repeat the GPT partition test
 
 Run the fixture producer from the repository root as a regular macOS user.
-Set `INSTALLER_APP` to the extracted notarized `OpenZFS Installer.app` and
-`BUILD_DIR` to the source build directory for the same revision. The writer
-is the matching `fskit-remote-test` build artifact. The disk tool locates the
-sibling pool tool, so keep both inside their shipped relative layout.
+Set `INSTALLER_APP` to the signed `OpenZFS Installer.app` and `BUILD_DIR`
+to the source build directory for the same revision. The writer is the
+matching `fskit-remote-test` build artifact. The disk tool locates the
+sibling pool tool, so keep both inside their archived relative layout.
+For a notarized distribution, also run `xcrun stapler validate "$INSTALLER_APP"`.
 
 ```sh
-xcrun stapler validate "$INSTALLER_APP"
 codesign --verify --deep --strict "$INSTALLER_APP"
 helpers="$INSTALLER_APP/Contents/Helpers/ZFSFSKit.app/Contents/Helpers"
 pool_tools="$helpers/zfs-fskit-pool.app/Contents/MacOS"
@@ -108,10 +111,12 @@ The scale producer stores a checkpoint and a binary SHA-256 manifest for
 each Finder and rsync branch. The separate Linux verifier imports the
 completed pool by GUID, verifies the exact tree, and streams every payload
 file and final atomic save against these manifests. Each payload entry must
-be a regular file with one link. The verifier checks size, mode, mtime and
-any exposed `user.macos:com.apple.FinderInfo` and
-`user.macos:com.apple.ResourceFork` values on the fixture's seeded files.
-AppleDouble companions and `.DS_Store` are counted separately.
+be a regular file with one link. The verifier checks size, mode and mtime.
+Every seeded branch must expose the expected 32-byte FinderInfo and the
+733-byte resource fork through Linux's `user.macos:com.apple.*` xattrs.
+The report includes the verified counts for both attributes and the number
+of branches probed. AppleDouble companions and `.DS_Store` are counted
+separately.
 
 The host takes the fixture controller lock and creates APFS copy-on-write
 clones with `fclonefileat` from four read-only source descriptors. The

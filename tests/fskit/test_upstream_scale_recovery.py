@@ -206,15 +206,19 @@ def verify_tree(root, metadata, state, plan):
      finder_info, forks) = totals
     require((logical, files + directories) == (state["config"]["logical_bytes"], state["config"]["objects"]),
             "Complete inventory differs from the checkpoint")
+    branches_probed = sum(map(len, plan))
     print(json.dumps(dict(phase="verified-content", bytes_verified=logical, files_verified=files,
                           directories_verified=directories, final_app_saves=len(plan),
                           accepted_metadata_files=sidecars + branch_sidecars,
                           mode_differences=mode_differences, mtime_differences=mtime_differences,
                           mode_differences_by_copy=modes_by_copy,
                           finder_info_verified=finder_info, resource_forks_verified=forks,
-                          branches_probed=sum(map(len, plan)),
+                          branches_probed=branches_probed,
                           verifier_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
                           seconds=round(time.monotonic() - start, 3))), flush=True)
+    require(finder_info == forks == branches_probed,
+            f"Missing native macOS metadata: FinderInfo {finder_info}/{branches_probed}, "
+            f"resource forks {forks}/{branches_probed}")
     return mode_differences, mtime_differences
 
 
