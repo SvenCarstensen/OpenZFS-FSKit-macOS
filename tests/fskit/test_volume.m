@@ -301,6 +301,28 @@ test_permissions(ZFSVolume *volume, FSItem *root, FSItem *file)
 	[volume lookupItemNamed:copyName inDirectory:root
 	    replyHandler:^(FSItem *item, FSFileName *used, NSError *error) {
 		CHECK(item && !error);
+		FSItemSetAttributesRequest *mode = [FSItemSetAttributesRequest new];
+		mode.mode = S_IFREG | 0600;
+		[volume setAttributes:mode onItem:item context:copyService
+		    replyHandler:^(FSSetAttributesResult *result, NSError *err) {
+			CHECK(result && !err &&
+			    mode.consumedAttributes == FSItemAttributeMode);
+		}];
+		[volume getAttributes:[FSItemGetAttributesRequest new] ofItem:item
+		    replyHandler:^(FSItemAttributes *result, NSError *err) {
+			CHECK(!err && result.mode == 0600);
+		}];
+		mode.mode = S_ISUID | 0600;
+		[volume setAttributes:mode onItem:item context:copyService
+		    replyHandler:^(FSSetAttributesResult *result, NSError *err) {
+			CHECK(!result && err.code == EPERM && mode.consumedAttributes == 0);
+		}];
+		mode.mode = 0640;
+		mode.uid = 0;
+		[volume setAttributes:mode onItem:item context:copyService
+		    replyHandler:^(FSSetAttributesResult *result, NSError *err) {
+			CHECK(!result && err.code == EPERM && mode.consumedAttributes == 0);
+		}];
 		[volume removeItem:item named:used fromDirectory:root
 		    replyHandler:^(NSError *removeError) { CHECK(!removeError); }];
 	}];

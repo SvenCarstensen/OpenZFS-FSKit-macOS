@@ -2110,6 +2110,21 @@ may_set_permissions(FSContext *context, FSItemSetAttributesRequest *attrs)
 	    (!gid || (NSInteger)attrs.gid == context.effectiveGroupID));
 }
 
+/* Finder's copy service creates its destination, then applies the source
+ * mode in a separate chmod as root. The pool service checks the inode's
+ * owner and protection flags inside the metadata mutation. */
+static BOOL
+may_restore_copy_mode(FSContext *context, FSItemSetAttributesRequest *attrs)
+{
+	return (context != nil && context.effectiveUserID == 0 &&
+	    [attrs isValid:FSItemAttributeMode] &&
+	    (attrs.mode & ~(S_IFMT | 0777U)) == 0 &&
+	    ![attrs isValid:FSItemAttributeUID] &&
+	    ![attrs isValid:FSItemAttributeGID] &&
+	    ![attrs isValid:FSItemAttributeFlags] &&
+	    ![attrs isValid:FSItemAttributeSize]);
+}
+
 /* Finder's copy service may create an item as root on behalf of the
  * mounting user. Accept only that user's explicitly supplied identity;
  * the usual create path still validates the mode, flags and parent. */
@@ -2308,7 +2323,8 @@ result_error(FSVolumeHandlerResult *result, NSError *error)
               context:(FSContext *)context
          replyHandler:(void (^)(FSSetAttributesResult *, NSError *))reply
 {
-	if (!may_set_permissions(context, request)) {
+	if (!may_set_permissions(context, request) &&
+	    !may_restore_copy_mode(context, request)) {
 		request.consumedAttributes = 0;
 		reply(nil, posix_error(EPERM));
 		return;
