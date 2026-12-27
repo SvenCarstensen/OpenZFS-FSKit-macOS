@@ -494,6 +494,25 @@ available. Its Locations entry and eject control were verified separately
 in the Finder sidebar. This test did not interrupt power, replace a
 physical member or exercise reconnection after a reboot.
 
+A subsequent run used the installed build 2451 and four physical USB SSDs.
+After a clean export, a read-only import using three members reproduced
+the SHA-256 digests of 24 existing files and three test files. The fourth
+SSD was repartitioned and prepared as the blank replacement. The rebuild
+service was terminated after it reported 12,828,426,240 bytes resilvered.
+Retrying the same journaled replacement resumed the resilver. On that
+resume the existing incomplete replacement group reported five checksum
+mismatches. The required full scrub finished with zero errors and zero
+bytes repaired. A fresh read-only import showed all four members online
+with zero read, write and checksum errors, and all 27 file digests matched.
+They also matched after writable reconnection. The startup selection
+contained the replacement UUID, and Finder displayed one pool under
+Locations. The test reused the same fourth SSD with a new partition UUID.
+
+The build 2452 regression also exercised interruption and retry on separate
+HDI disks using its signed broker and pool service, a private CLI registry,
+and a separate replacement image. Three 96 MiB files matched their
+original SHA-256 digests after the verification scrub and read-only reimport.
+
 Run `make check-fskit-installer` for the separate Swift and packaging
 checks. They use mock inventories and a disposable home directory.
 The activator tests mock Finder's volume list, including repeated updates,
@@ -631,8 +650,9 @@ OpenZFS compatibility and production safety remain unverified.
 Ordinary three-member imports provide read-only access. The explicitly
 confirmed rebuild is the dedicated write path for three healthy members
 and a blank replacement. Disk replacement and destruction have been
-verified on simulated devices and HDI partitions. Physical SSD swaps,
-physical pool destruction and sudden interruption during resilver remain
-untested.
+verified on simulated devices and HDI partitions. A service interruption
+during a physical resilver and its journaled recovery are covered above.
+A swap to a different physical SSD, physical pool destruction, and a
+power loss during a physical resilver remain untested.
 The SDK reports deprecated FSKit Operations protocols. The build retains
 them for the existing block-resource client. This is a development result.
