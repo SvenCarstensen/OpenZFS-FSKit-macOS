@@ -12,6 +12,10 @@ tests establish and what still requires verification on separate hardware.
 The [independent recovery test](UPSTREAM_RECOVERY.md) checks an exported
 file-vdev pool and its snapshot with released OpenZFS in a separate Linux guest.
 
+## Full-volume saves on a mounted Lab pool
+
+Run `python3 -B tests/fskit/test_signed_enospc.py "$LAB_APP"` with the signed Lab app. The test fills a separate four-member pool with incompressible data. On build 2452, `fsync` reported `ENOSPC`. A simultaneous rsync update and an application saving through a temporary file both reported the error. Both old files kept their original contents through export and read-only reimport. After freeing space, both retries completed and their SHA-256 digests matched after a second read-only reimport. The test also checks that the final read-only import leaves the four member images byte-identical.
+
 ## Build 2452 mount recovery and interrupted replacement
 
 On the separate signed Lab extension, run `python3 -B tests/fskit/test_signed_menu_recovery.py "$LAB_APP" --stage all`. The three cases exercise interruption before the final mount receipt, after the receipt, and publication of a tagged mount after an earlier observation found the mount table empty. Each compares the synchronized payloads after reconnecting and after a read-only import. The menu unit tests exercise delayed publication across retries, conflicting identities and transient status errors.
