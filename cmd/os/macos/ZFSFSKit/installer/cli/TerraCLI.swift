@@ -1022,6 +1022,12 @@ private struct Runtime {
         return data
     }
 
+    func verifyForMount(host: URL) throws {
+        try PoolServiceBuild.verifyForMount(host: host, broker: URL(fileURLWithPath: accessBroker)) {
+            try run($0.path, arguments: $1)
+        }
+    }
+
     func runAccess(_ arguments: [String], host: URL, capture: Bool = true,
                    termination: ServiceTermination? = nil) throws -> Data {
         let unavailable = CLIError("Der ZFSFSKit-Datenträgerzugriff ist nicht verfügbar oder wurde abgelehnt. " +
@@ -1635,6 +1641,8 @@ private struct Commands {
             missing = nil
         }
 
+        let installation = try InstallSessionLock.acquire(home: URL(fileURLWithPath: runtime.home))
+        defer { close(installation) }
         let termination = ServiceTermination()
         // The menu worker already holds this lock and owns its export marker.
         let session = gui ? nil : try store.lockManualService(name)
@@ -1664,6 +1672,7 @@ private struct Commands {
             throw CLIError("Zum Verbinden müssen die angegebenen Mitglieder mit erwarteter Größe und ONLINE ohne Gerätefehler vorliegen.")
         }
         try checkManualStartup(record, in: poolFD)
+        if !readOnly, !gui { try runtime.verifyForMount(host: tools.app) }
         if !readOnly, let session { try store.markExportPending(record, in: session.directory) }
         _ = try broker(readOnly ? "serve-ro-checked" : "serve-checked", pool: name, members: members, extra: [record.guid],
                        capture: false, termination: termination)

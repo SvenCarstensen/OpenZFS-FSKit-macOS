@@ -57,7 +57,7 @@ swiftc=(/usr/bin/xcrun swiftc -swift-version 6 -target arm64-apple-macos27.0 -wa
 cli_sources=$(dirname "$source")
 sources=(
     "$source" "$cli_sources/MacArchive.swift" "$cli_sources/MacLinkPermissions.swift"
-    "$cli_sources/MacMetadataCompare.swift" "$foreground" "$compression" "$repo/cmd/os/macos/ZFSFSKit/installer/PoolServiceBuild.swift"
+    "$cli_sources/MacMetadataCompare.swift" "$foreground" "$compression" "$repo/cmd/os/macos/ZFSFSKit/installer/PoolServiceBuild.swift" "$repo/cmd/os/macos/ZFSFSKit/installer/ExtensionRuntime.swift" "$repo/cmd/os/macos/ZFSFSKit/installer/EngineStrings.swift"
 )
 cli_imports=(-I "$cli_sources/MacArchiveACL")
 "${swiftc[@]}" "${cli_imports[@]}" "${sources[@]}" -o "$fixture/production"

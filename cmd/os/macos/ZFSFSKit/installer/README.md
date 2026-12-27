@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2452) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2453) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -22,6 +22,21 @@ backups and use disposable data for testing.
 4. Choose **Mount…** for the current session, or **Connect at startup…** to
    connect automatically after a restart. The volume appears in Finder under **Locations**. Eject
    and wait for export before disconnecting any drive.
+
+During an update, the installer holds the same App Group lease the writable
+pool service uses. It retires idle extension processes only when the running
+code matches the signed bundle being replaced. Eject active volumes and wait
+for a clean export first. If macOS starts another instance during replacement
+or there is an unfinished export, the installer stops and keeps the previous
+installation or its backup available. Disable automatic startup and quit the
+old menu before updating to keep older workers from attempting to reconnect.
+
+The normal **Mount…** and automatic startup paths compare the running kernel
+code signature of the FSKit extension and the protected pool service with
+the installed bundle before opening a pool for writes. When macOS has yet to
+start the extension, OpenZFS makes a file-system request with no valid pool
+name. If macOS does not start a matching module, the connection stops before
+import. Once the extension is running, a separate request is unnecessary.
 
 ## Startup and recovery
 
@@ -108,7 +123,12 @@ without editing PATH, then opens the menu.
 installer='./OpenZFS Installer.app/Contents/MacOS/OpenZFSInstaller'
 "$installer" --check
 "$installer" --install
+"$installer" --verify-extension
 ```
+
+`--verify-extension` checks the running module against this installer's signed
+payload. It exits with status 4 if FSKit has not started the installed module
+and status 1 if identity verification fails.
 
 Optional links live in `~/.local/bin`. Use explicit `zfs-fskit` forms when an existing
 `zfs` or `zpool` command takes precedence. [Direct-device guide](../../../../../tests/fskit/DISKS.md)

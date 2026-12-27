@@ -238,7 +238,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_ssds.py tests/fskit/test_sized.py tests/fskit/SSDS.md \
 	%D%/packaging/README.md scripts/fskit-installer.py \
 	%D%/installer/README.md %D%/installer/Installer.swift \
-	%D%/installer/InstallEngine.swift %D%/installer/EngineStrings.swift \
+	%D%/installer/InstallEngine.swift %D%/installer/EngineStrings.swift %D%/installer/ExtensionRuntime.swift \
 	%D%/installer/Foreground.swift %D%/installer/Compression.swift %D%/installer/PoolServiceBuild.swift \
 	%D%/installer/UIStrings.swift %D%/installer/PoolIllustration.swift \
 	%D%/installer/artwork/Icons.swift %D%/installer/cli/TerraCLI.swift \
@@ -256,7 +256,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	%D%/installer/Hinweise.txt %D%/installer/Readme.txt \
 	%D%/installer/Lisez-moi.txt %D%/installer/Leeme.txt \
 	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \
-	tests/fskit/test_installer_engine.swift tests/fskit/test_installer.sh \
+	tests/fskit/test_installer_engine.swift tests/fskit/test_installer_process.c tests/fskit/test_installer.sh \
 	tests/fskit/test_menu.swift tests/fskit/test_menu.sh \
 	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
 

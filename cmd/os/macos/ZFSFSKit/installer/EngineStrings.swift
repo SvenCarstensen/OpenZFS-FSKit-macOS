@@ -36,6 +36,8 @@ enum EngineMessage: CaseIterable, Sendable {
     case profileFileType, readShellProfile, shellProfileChanged, createShellProfile
     case backupShellProfile, inspectPath, inspectLink, inspectFile, destinationChanged
     case publishFailed, concurrentDestinationChange
+    case extensionIdentity, extensionGroup, extensionResources, extensionStop, registerExtension
+    case verifyExtension, verifyPoolService, extensionVerified, extensionPending, progressExtension, registrationRollback
 
     func text(_ language: InstallLanguage, _ argument: String? = nil) -> String {
         let translations = translations
@@ -119,6 +121,59 @@ enum EngineMessage: CaseIterable, Sendable {
              "Eject the mounted ZFS volumes before installing.",
              "Éjectez les volumes ZFS montés avant l’installation.",
              "Expulsa los volúmenes ZFS montados antes de instalar.")
+        case .extensionIdentity:
+            ("Das laufende OpenZFS-FSKit-Modul konnte der installierten App nicht eindeutig zugeordnet werden. Beende OpenZFS, starte den Mac neu und versuche es erneut.",
+             "Couldn’t identify the running OpenZFS FSKit module as part of the installed app. Quit OpenZFS, restart your Mac, and try again.",
+             "Impossible d’associer avec certitude le module OpenZFS FSKit en cours à l’application installée. Quittez OpenZFS, redémarrez votre Mac et réessayez.",
+             "No se pudo identificar con certeza el módulo OpenZFS FSKit como parte de la aplicación instalada. Cierra OpenZFS, reinicia el Mac y vuelve a intentarlo.")
+        case .extensionGroup:
+            ("Die OpenZFS-Komponenten sind für unterschiedliche App-Gruppen signiert.",
+             "The OpenZFS components are signed for different App Groups.",
+             "Les composants OpenZFS sont signés pour des groupes d’apps différents.",
+             "Los componentes de OpenZFS están firmados para grupos de apps distintos.")
+        case .extensionResources:
+            ("Das OpenZFS-FSKit-Modul verwendet noch Ressourcen oder ein sauberer Poolexport konnte nicht bestätigt werden. Warte auf den Export und versuche es erneut.",
+             "The OpenZFS FSKit module may still have resources open or a pool export may be unfinished. Wait for export to finish and try again.",
+             "Le module OpenZFS FSKit utilise peut-être encore des ressources ou l’exportation d’un pool est en cours. Attendez la fin de l’exportation et réessayez.",
+             "El módulo OpenZFS FSKit aún puede tener recursos abiertos o puede haber una exportación pendiente. Espera a que termine la exportación y vuelve a intentarlo.")
+        case .extensionStop:
+            ("Das bisherige OpenZFS-FSKit-Modul konnte nicht beendet werden. Starte den Mac neu und versuche es erneut.",
+             "Couldn’t stop the previous OpenZFS FSKit module. Restart your Mac and try again.",
+             "Impossible d’arrêter le module OpenZFS FSKit précédent. Redémarrez votre Mac et réessayez.",
+             "No se pudo detener el módulo OpenZFS FSKit anterior. Reinicia el Mac y vuelve a intentarlo.")
+        case .registerExtension:
+            ("Die OpenZFS-Dateisystemerweiterung konnte nicht bei macOS registriert werden.",
+             "Couldn’t register the OpenZFS file system extension with macOS.",
+             "Impossible d’enregistrer l’extension de système de fichiers OpenZFS auprès de macOS.",
+             "No se pudo registrar la extensión del sistema de archivos OpenZFS en macOS.")
+        case .verifyExtension:
+            ("Der laufende Code des OpenZFS-FSKit-Moduls konnte nicht mit dem Installer abgeglichen werden.",
+             "Couldn’t verify that the running OpenZFS FSKit code matches the installer.",
+             "Impossible de vérifier que le code OpenZFS FSKit en cours correspond au programme d’installation.",
+             "No se pudo verificar que el código de OpenZFS FSKit en ejecución coincide con el instalador.")
+        case .verifyPoolService:
+            ("Der laufende geschützte Pool-Dienst entspricht nicht dem installierten Build. Aktualisiere den Poolzugriff im OpenZFS-Menü.",
+             "Couldn’t verify that the protected pool service matches the installed build. Update pool access in the OpenZFS menu.",
+             "Impossible de vérifier que le service de pool protégé correspond à la version installée. Mettez à jour l’accès aux pools dans le menu OpenZFS.",
+             "No se pudo verificar que el servicio de pools protegido coincide con la versión instalada. Actualiza el acceso a los pools en el menú OpenZFS.")
+        case .extensionVerified:
+            ("Das laufende OpenZFS-FSKit-Modul entspricht dem installierten Build.",
+             "The running OpenZFS FSKit module matches the installed build.",
+             "Le module OpenZFS FSKit en cours correspond à la version installée.",
+             "El módulo OpenZFS FSKit en ejecución coincide con la versión instalada.")
+        case .extensionPending:
+            ("Die Dateisystemerweiterung ist installiert. Ihr laufender Code lässt sich prüfen, sobald macOS sie startet.",
+             "The file system extension is installed. Its running code can be verified once macOS starts it.",
+             "L’extension de système de fichiers est installée. Son code pourra être vérifié dès que macOS la lancera.",
+             "La extensión del sistema de archivos está instalada. Su código se podrá verificar cuando macOS la inicie.")
+        case .progressExtension:
+            ("Dateisystemerweiterung registrieren", "Registering the file system extension",
+             "Enregistrement de l’extension de système de fichiers", "Registrando la extensión del sistema de archivos")
+        case .registrationRollback:
+            ("Die bisherige App wurde wiederhergestellt. Ihre Dateisystemerweiterung konnte nicht erneut bei macOS registriert werden.",
+             "The previous app was restored. Couldn’t register its file system extension with macOS again.",
+             "L’application précédente a été restaurée. Impossible de réenregistrer son extension de système de fichiers auprès de macOS.",
+             "Se restauró la aplicación anterior. No se pudo volver a registrar su extensión del sistema de archivos en macOS.")
         case .readSignature:
             ("Die Signatur für %@ konnte nicht gelesen werden.",
              "Couldn’t read the code signature for %@.",
@@ -338,5 +393,26 @@ enum EngineMessage: CaseIterable, Sendable {
              "Un autre processus a modifié une destination pendant l’installation.",
              "Otro proceso cambió un destino durante la instalación.")
         }
+    }
+}
+
+struct InstallerError: LocalizedError {
+    private let render: @Sendable (InstallLanguage) -> String
+    private var language: InstallLanguage?
+
+    init(_ message: String) { render = { _ in message } }
+
+    init(_ key: EngineMessage, _ argument: String? = nil, language: InstallLanguage? = nil) {
+        self.language = language
+        render = { key.text($0, argument) }
+    }
+
+    var errorDescription: String? { render(language ?? .preferred) }
+
+    static func localized(_ error: Error, for language: InstallLanguage,
+                          fallback: EngineMessage) -> Self {
+        var result = error as? Self ?? Self(fallback)
+        result.language = language
+        return result
     }
 }

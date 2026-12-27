@@ -8,7 +8,7 @@ tests/fskit/test_installer_engine.sh
 tests/fskit/test_installer_cli.sh
 tests/fskit/test_menu.sh
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
-    -target arm64-apple-macos27.0 -typecheck "$work"/menu/*.swift "$work/EngineStrings.swift" "$work/Foreground.swift" "$work/Compression.swift" "$work/PoolServiceBuild.swift"
+    -target arm64-apple-macos27.0 -typecheck "$work"/menu/*.swift "$work/EngineStrings.swift" "$work/Foreground.swift" "$work/Compression.swift" "$work/PoolServiceBuild.swift" "$work/ExtensionRuntime.swift"
 fixture=$(mktemp -d /tmp/openzfs-installer-tests.XXXXXXXX)
 cleanup() {
     if [ -f "$fixture/installer" ]; then /bin/unlink "$fixture/installer"; fi

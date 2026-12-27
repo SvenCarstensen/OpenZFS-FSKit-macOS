@@ -3,6 +3,7 @@
 #if TESTING
 import Darwin
 import Foundation
+import Security
 
 private let fm = FileManager.default
 
@@ -48,6 +49,9 @@ private struct Fixture {
     func transaction(language: InstallLanguage = .de,
                      inactive: @escaping () throws -> Void = {},
                      otherApps: @escaping (URL) throws -> Void = { _ in },
+                     prepare: @escaping (ExtensionReplacement) throws -> Void = { _ in },
+                     register: @escaping (URL, Bool) throws -> Void = { _, _ in },
+                     published: @escaping (URL) throws -> String? = { _ in nil },
                      copy: @escaping (URL, URL) throws -> Void = {
                          try fm.copyItem(at: $0, to: $1)
                      }) -> InstallTransaction {
@@ -65,7 +69,8 @@ private struct Fixture {
                 }
                 return []
             },
-            checkInactive: inactive, checkOtherApps: otherApps, copy: copy
+            prepareExtension: { _, _, phase, _ in try inactive(); try prepare(phase) },
+            checkOtherApps: otherApps, copy: copy, updateRegistration: register, verifyPublished: published
         )
     }
 
@@ -168,6 +173,107 @@ private func checkLanguages(_ root: URL) throws {
     }
 }
 
+private struct RunningProbe {
+    let child: Process
+    let identity: ExtensionProcess
+
+    init(_ url: URL, mode: String) throws {
+        let child = Process(), ready = Pipe()
+        child.executableURL = url
+        child.arguments = [mode]
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = ready
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        let pipe = ready.fileHandleForReading
+        defer { try? pipe.close() }
+        var pollEvent = pollfd(fd: pipe.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        do {
+            try expect(poll(&pollEvent, 1, 2000) == 1, "disposable process readiness")
+            try expect(try pipe.read(upToCount: 7)?.starts(with: Data("ready".utf8)) == true, "disposable process started")
+            identity = try ExtensionProcess(pid: child.processIdentifier, path: url.path, requireLaunchd: false)
+        } catch {
+            if child.isRunning { kill(child.processIdentifier, SIGKILL) }
+            child.waitUntilExit()
+            throw error
+        }
+        self.child = child
+    }
+
+    func close() {
+        if child.isRunning { try? identity.signal(SIGKILL) }
+        child.waitUntilExit()
+    }
+}
+
+private func checkProcessShutdown(_ root: URL) throws {
+    let old = root.appendingPathComponent("fixture-old")
+    let new = root.appendingPathComponent("fixture-new")
+    let stopped = try RunningProbe(old, mode: "term")
+    defer { stopped.close() }
+    try ExtensionShutdown.stop(stopped.identity, recheck: { [stopped.identity] }, grace: 0.3)
+    stopped.child.waitUntilExit()
+    try expect(stopped.child.terminationReason == .uncaughtSignal &&
+               stopped.child.terminationStatus == SIGTERM, "ordinary termination comes first")
+
+    let stubborn = try RunningProbe(old, mode: "ignore")
+    defer { stubborn.close() }
+    let foreign = try RunningProbe(new, mode: "ignore")
+    defer { foreign.close() }
+    try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
+        _ = try ExtensionProcess(pid: stubborn.identity.pid, path: new.path, requireLaunchd: false)
+    }
+    try ExtensionShutdown.stop(stubborn.identity, recheck: { [foreign.identity] })
+    try expect(stubborn.child.isRunning && foreign.child.isRunning, "foreign PID is untouched")
+    var scans = 0
+    try mustFail(containing: "A pool became active") {
+        try ExtensionShutdown.stop(stubborn.identity, recheck: {
+            scans += 1
+            if scans == 2 { throw InstallerError("A pool became active") }
+            return [stubborn.identity]
+        }, grace: 0.15)
+    }
+    try expect(stubborn.child.isRunning, "a newly active pool blocks escalation")
+    try ExtensionShutdown.stop(stubborn.identity, recheck: {
+        try stubborn.identity.checkResources()
+        return [stubborn.identity, foreign.identity]
+    }, grace: 0.15)
+    stubborn.child.waitUntilExit()
+    try expect(stubborn.child.terminationStatus == SIGKILL && foreign.child.isRunning,
+               "escalation stops only the exact, still idle SIGTERM-resistant process")
+
+    let active = try RunningProbe(old, mode: "active")
+    defer { active.close() }
+    try mustFail(containing: EngineMessage.extensionResources.text(.preferred)) {
+        try ExtensionShutdown.stop(active.identity, recheck: {
+            try active.identity.checkResources()
+            return [active.identity]
+        }, grace: 0.1)
+    }
+    try expect(active.child.isRunning, "an open device blocks process retirement")
+
+    let slot = root.appendingPathComponent("runtime-slot")
+    let backup = root.appendingPathComponent("runtime-backup")
+    try fm.copyItem(at: old, to: slot)
+    try fm.copyItem(at: new, to: backup)
+    let replaced = try RunningProbe(slot, mode: "ignore")
+    defer { replaced.close() }
+    let original = try replaced.identity.codeDirectoryHash()
+    try expect(renamex_np(slot.path, backup.path, UInt32(RENAME_SWAP)) == 0, "disposable executable swap")
+    let newInfo = try ModuleRuntime.signingInfo(slot)
+    try expect(original != newInfo[kSecCodeInfoUnique as String] as? Data &&
+               (try replaced.identity.codeDirectoryHash()) == original,
+               "the kernel identifies stale code even when its original path contains a new build")
+
+    do {
+        let lease = try EndpointLease(executable: old)
+        let hash = try lease.identity.codeDirectoryHash()
+        let info = try ModuleRuntime.signingInfo(old)
+        try expect(hash == info[kSecCodeInfoUnique as String] as? Data, "inherited-pipe lease has expected running code")
+        withExtendedLifetime(lease) {}
+    }
+}
+
 @main
 private struct InstallerEngineTests {
     static func main() throws {
@@ -189,6 +295,17 @@ private struct InstallerEngineTests {
         try expect(InstallEngine.listenerJob(for: "/tmp/zfs-fskit-disks") == nil, "only fixed system paths")
         try checkProfiles()
         try checkLanguages(root)
+        try checkProcessShutdown(root)
+        try InstallEngine.checkMount(type: "apfs", source: "/dev/disk1")
+        try mustFail(containing: EngineMessage.unmountVolumes.text(.preferred)) {
+            try InstallEngine.checkMount(type: "lifs", source: "ZFS://localhost/test")
+        }
+        try mustFail(containing: EngineMessage.unmountVolumes.text(.preferred)) {
+            try InstallEngine.checkMount(type: "zfslab", source: "/dev/disk2")
+        }
+        try mustFail(containing: EngineMessage.checkMounts.text(.preferred)) {
+            try InstallEngine.checkMount(type: nil, source: "/dev/disk2")
+        }
 
         let fresh = try Fixture(root, name: "fresh")
         let transaction = fresh.transaction()
@@ -248,6 +365,31 @@ private struct InstallerEngineTests {
         try expect(try Data(contentsOf: rollback.profile) == Data("edited".utf8), "keeps concurrent profile edit")
         try expect(!fm.fileExists(atPath: rollback.bin.path), "removes newly created CLI links and directories")
         try rollback.assertNoStage()
+
+        var phases: [ExtensionReplacement] = []
+        var registrations: [String] = []
+        let rejected = try Fixture(root, name: "rejected-activation")
+        try rejected.previous()
+        let activation = rejected.transaction(prepare: { phases.append($0) }, register: { app, install in
+            try expect(install, "upgrades register the app at the same path")
+            registrations.append(try rejected.version(at: app))
+        }, published: { _ in throw InstallerError("Runtime identity mismatch") })
+        _ = try activation.preflight(includeCLI: false, updatePath: false)
+        try expect(phases == [.preview] && registrations.isEmpty, "preflight does not terminate or register")
+        try mustFail(containing: "Runtime identity mismatch") {
+            _ = try activation.install(includeCLI: true, updatePath: false) { _, _ in }
+        }
+        try expect(phases == [.preview, .preview, .publish, .rollback] && registrations == ["new", "old"],
+                   "failed running-code verification restores the previous app and registration")
+        try expect(try rejected.version() == "old" && !fm.fileExists(atPath: rejected.bin.path),
+                   "failed activation rolls back app and newly linked tools")
+        try rejected.assertNoStage()
+
+        let session = try InstallSessionLock.acquire(home: rejected.home)
+        try mustFail(containing: EngineMessage.installerBusy.text(.de)) {
+            _ = try activation.install(includeCLI: false, updatePath: false) { _, _ in }
+        }
+        close(session)
 
         let tampered = try Fixture(root, name: "tampered")
         try tampered.previous()

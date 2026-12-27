@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: CDDL-1.0
 
 import AppKit
+import CoreServices
 import Darwin
 import Foundation
 import Security
 
 enum InstallEngine {
     static let menuRelativePath = "Contents/Helpers/OpenZFSMenu.app"
+    static let extensionRelativePath = "Contents/Extensions/ZFSFSKit.appex"
+    static let extensionExecutable = extensionRelativePath + "/Contents/MacOS/ZFSFSKit"
+    static let serviceRelativePath = "Contents/Helpers/zfs-fskit-pool.app"
+    static let serviceExecutable = serviceRelativePath + "/Contents/MacOS/zfs-fskit-pool"
 
     static var destination: URL {
         home.appendingPathComponent("Applications/ZFSFSKit.app", isDirectory: true)
@@ -32,6 +37,18 @@ enum InstallEngine {
                 includeCLI: includeCLI, updatePath: updatePath, progress: progress)
         } catch {
             throw InstallerError.localized(error, for: language, fallback: .installationFailed)
+        }
+    }
+
+    static func verifyRunningExtension(language: InstallLanguage = .preferred) throws -> Bool {
+        do {
+            let (id, team, channel) = try installerIdentity(language: language)
+            let payload = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ZFSFSKit.app")
+            _ = try verifyBundle(payload, id: id, team: team, expectedChannel: channel, language: language)
+            _ = try verifyBundle(destination, id: id, team: team, expectedChannel: channel, language: language)
+            return try verifyRunningExtension(id: id, app: destination, expected: payload)
+        } catch {
+            throw InstallerError.localized(error, for: language, fallback: .verifyExtension)
         }
     }
 
@@ -91,7 +108,10 @@ enum InstallEngine {
             verifyExisting: { url in
                 try verifyBundle(url, id: id, team: team, expectedChannel: nil, language: language)
             },
-            checkInactive: { try checkInactive(id: id) },
+            prepareExtension: { previous, incoming, phase, lease in
+                try prepareReplacement(id: id, app: destination, previous: previous, incoming: incoming,
+                                       phase: phase, lease: lease)
+            },
             checkOtherApps: { destination in
                 let registered = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id)
                 let standard = URL(fileURLWithPath: "/Applications/ZFSFSKit.app")
@@ -117,6 +137,32 @@ enum InstallEngine {
             copy: { source, target in
                 _ = try run("/usr/bin/ditto", [source.path, target.path],
                             message: .copyFailed)
+            },
+            updateRegistration: { app, add in
+                if add, LSRegisterURL(app as CFURL, true) != noErr {
+                    throw InstallerError(.registerExtension)
+                }
+                let extensionURL = app.appendingPathComponent(extensionRelativePath)
+                _ = try run("/usr/bin/pluginkit", [add ? "-a" : "-r", extensionURL.path],
+                            message: .registerExtension)
+            },
+            verifyPublished: { app in
+                let verified = try verifyRunningExtension(id: id, app: app, expected: payload)
+                return (verified ? EngineMessage.extensionVerified : .extensionPending).text(language)
+            },
+            openEndpoint: {
+                let executable = payload.appendingPathComponent(serviceExecutable)
+                guard executable.resolvingSymlinksInPath().path == executable.path else {
+                    throw InstallerError(.verifyPoolService)
+                }
+                let service = try SignedCode(payload.appendingPathComponent(serviceRelativePath), label: "FSKit")
+                try service.verify(team: team, channel: channel, identifier: id + ".pool")
+                let expected = try service.codeDirectoryHash()
+                let lease = try EndpointLease(executable: executable)
+                guard try lease.identity.codeDirectoryHash() == expected else {
+                    throw InstallerError(.verifyPoolService)
+                }
+                return lease
             }
         )
     }
@@ -124,8 +170,8 @@ enum InstallEngine {
     private static func verifyBundle(_ app: URL, id: String, team: String,
                                      expectedChannel: SigningChannel?, language: InstallLanguage) throws -> [String] {
         let contents = app.appendingPathComponent("Contents")
-        let extensionURL = contents.appendingPathComponent("Extensions/ZFSFSKit.appex")
-        let service = contents.appendingPathComponent("Helpers/zfs-fskit-pool.app")
+        let extensionURL = app.appendingPathComponent(extensionRelativePath)
+        let service = app.appendingPathComponent(serviceRelativePath)
         let frameworks = contents.appendingPathComponent("Frameworks")
         let appLabel = EngineMessage.app.text(language)
         let roles = [(app, id, appLabel),
@@ -133,6 +179,7 @@ enum InstallEngine {
                      (service, "\(id).pool", EngineMessage.poolService.text(language))]
         let host = try SignedCode(app, label: appLabel)
         let channel = try host.channel(team: team)
+        let group = try host.appGroup()
         if let expectedChannel, channel != expectedChannel {
             throw InstallerError(.differingChannels)
         }
@@ -141,6 +188,7 @@ enum InstallEngine {
         for (url, identifier, label) in roles {
             let code = try SignedCode(url, label: label)
             try code.verify(team: team, channel: channel, identifier: identifier)
+            guard try code.appGroup() == group else { throw InstallerError(.extensionGroup) }
             if let expectedChannel {
                 let profile = url.appendingPathComponent("Contents/embedded.provisionprofile")
                 let data = try run("/usr/bin/security", ["cms", "-D", "-i", profile.path],
@@ -188,42 +236,169 @@ enum InstallEngine {
         return device
     }
 
-    private static func checkInactive(id: String) throws {
-        for app in NSWorkspace.shared.runningApplications {
-            if let runningID = app.bundleIdentifier,
-               [id, "\(id).fsext", "\(id).pool", "\(id).menu"].contains(runningID) {
+    private static func moduleHash(_ app: URL) throws -> Data {
+        guard app.resolvingSymlinksInPath().path == app.path else {
+            throw InstallerError(.extensionIdentity)
+        }
+        let executable = app.appendingPathComponent(extensionExecutable)
+        guard executable.resolvingSymlinksInPath().path == executable.path else {
+            throw InstallerError(.extensionIdentity)
+        }
+        return try SignedCode(app.appendingPathComponent(extensionRelativePath), label: "FSKit").codeDirectoryHash()
+    }
+
+    private static func prepareReplacement(id: String, app: URL, previous: URL?, incoming: URL?,
+                                           phase: ExtensionReplacement, lease: ExtensionProcess?) throws {
+        if let previous, let incoming {
+            let from = try SignedCode(previous, label: "FSKit").appGroup()
+            let to = try SignedCode(incoming, label: "FSKit").appGroup()
+            guard from == to else { throw InstallerError(.extensionGroup) }
+        }
+        let previousHash = try previous.map(moduleHash)
+        let incomingHash = try incoming.map(moduleHash)
+        let path = app.appendingPathComponent(extensionExecutable).path
+        let restoredPath = phase == .rollback ? incoming?.appendingPathComponent(extensionExecutable).path : nil
+        func idlePrevious() throws -> [ExtensionProcess] {
+            try checkMounts()
+            try checkForIncompleteExports()
+            let observed = try extensionProcesses(id: id, path: path, checkWorkers: true, lease: lease,
+                                                  rollbackPath: restoredPath)
+            var stop: [ExtensionProcess] = []
+            for process in observed {
+                let running = try process.codeDirectoryHash()
+                try process.checkResources()
+                // An idle previous module that restarted during the swap
+                // already matches the bundle we are about to restore.
+                if phase == .rollback, running == incomingHash { continue }
+                guard let previousHash, running == previousHash, process.path == path else {
+                    throw InstallerError(.extensionIdentity)
+                }
+                guard previousHash != incomingHash else { throw InstallerError(.runningApp) }
+                stop.append(process)
+            }
+            try checkMounts()
+            return stop
+        }
+        let processes = try idlePrevious()
+        guard phase != .preview else { return }
+        guard processes.count <= 8 else { throw InstallerError(.extensionIdentity) }
+        for process in processes {
+            try ExtensionShutdown.stop(process) {
+                let current = try idlePrevious()
+                guard current.allSatisfy(processes.contains) else {
+                    throw InstallerError(.extensionIdentity)
+                }
+                return current
+            }
+        }
+        guard try idlePrevious().isEmpty else { throw InstallerError(.extensionStop) }
+    }
+
+    private static func verifyRunningExtension(id: String, app: URL, expected: URL) throws -> Bool {
+        let hash = try moduleHash(expected)
+        guard try moduleHash(app) == hash else { throw InstallerError(.verifyExtension) }
+        let path = app.appendingPathComponent(extensionExecutable).path
+        let processes = try extensionProcesses(id: id, path: path, checkWorkers: false)
+        for process in processes {
+            guard try process.codeDirectoryHash() == hash else { throw InstallerError(.verifyExtension) }
+        }
+        return !processes.isEmpty
+    }
+
+    private static func extensionProcesses(id: String, path: String, checkWorkers: Bool,
+                                           lease: ExtensionProcess? = nil,
+                                           rollbackPath: String? = nil) throws -> [ExtensionProcess] {
+        var listedExtensionPIDs = Set<pid_t>()
+        var listedPoolPIDs = Set<pid_t>()
+        for app in NSWorkspace.shared.runningApplications where !app.isTerminated && app.processIdentifier != lease?.pid {
+            if app.bundleIdentifier == "\(id).fsext" {
+                listedExtensionPIDs.insert(app.processIdentifier)
+            } else if checkWorkers, app.bundleIdentifier == "\(id).pool" {
+                listedPoolPIDs.insert(app.processIdentifier)
+            } else if checkWorkers, let runningID = app.bundleIdentifier, [id, "\(id).menu"].contains(runningID) {
                 throw InstallerError(.runningApp)
             }
         }
-        // A system listener runs from a separate protected installation. Only
-        // the launchd listener itself can remain when replacing the user's app.
-        let tasks = try run("/bin/ps", ["-A", "-o", "pid=,uid=,comm="], message: .checkProcesses)
-        let names = Set(["ZFSFSKit", "ZFSFSKitActivator", "OpenZFSMenu", "zfs-fskit-pool",
-                         "zfs-fskit-disks", "zfs-fskit"])
-        for task in String(decoding: tasks, as: UTF8.self).split(separator: "\n") {
-            let fields = task.split(maxSplits: 2, whereSeparator: \.isWhitespace)
-            guard fields.count == 3 else { throw InstallerError(.checkProcesses) }
-            let path = String(fields[2].drop(while: \.isWhitespace))
-            guard names.contains(URL(fileURLWithPath: path).lastPathComponent) else { continue }
-            if fields[1] == "0", let pid = Int32(fields[0]), pid > 1,
-               let job = listenerJob(for: path),
-               let listing = try? run("/bin/launchctl", ["print", "system/" + job.label], message: .checkProcesses),
-               isProtectedListener(listing, pid: pid, path: path, label: job.label, mode: job.mode) {
-                continue
-            }
-            throw InstallerError(.runningApp)
+        let data = try run("/bin/ps", ["-A", "-ww", "-o", "pid=,uid=,comm="], message: .checkProcesses)
+        guard let tasks = String(data: data, encoding: .utf8), !tasks.isEmpty else {
+            throw InstallerError(.checkProcesses)
         }
+        let workers = Set(["ZFSFSKitActivator", "OpenZFSMenu", "zfs-fskit-pool",
+                           "zfs-fskit-disks", "zfs-fskit", "zfs-fskit-files", "mount_zfs"])
+        var result: [ExtensionProcess] = []
+        var hasLease = lease == nil
+        for task in tasks.split(separator: "\n") {
+            let fields = task.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+            guard fields.count == 3, let pid = pid_t(fields[0]), let uid = uid_t(fields[1]) else {
+                throw InstallerError(.checkProcesses)
+            }
+            let executable = String(fields[2].drop(while: \.isWhitespace))
+            let name = URL(fileURLWithPath: executable).lastPathComponent
+            if let lease, lease.pid == pid {
+                guard executable == lease.path,
+                      try ExtensionProcess(pid: pid, path: executable, requireLaunchd: false) == lease else {
+                    throw InstallerError(.extensionResources)
+                }
+                hasLease = true
+            } else if name == "ZFSFSKit" || listedExtensionPIDs.contains(pid) {
+                let expectedPath = executable == path || executable == rollbackPath
+                if !expectedPath, !listedExtensionPIDs.contains(pid),
+                   try ModuleRuntime.isDifferentModule(pid: pid, executable: executable, expectedID: id + ".fsext") {
+                    continue
+                }
+                guard uid == getuid(), expectedPath else { throw InstallerError(.extensionIdentity) }
+                result.append(try ExtensionProcess(pid: pid, path: executable))
+            } else if checkWorkers, workers.contains(name) || listedPoolPIDs.contains(pid) {
+                // Both listener jobs can run from a separate protected install.
+                // Any child using the same executable is still a worker.
+                if uid == 0, pid > 1, let job = listenerJob(for: executable),
+                   let listing = try? run("/bin/launchctl", ["print", "system/" + job.label], message: .checkProcesses),
+                   isProtectedListener(listing, pid: pid, path: executable, label: job.label, mode: job.mode) {
+                    listedPoolPIDs.remove(pid)
+                    continue
+                }
+                throw InstallerError(.runningApp)
+            }
+        }
+        guard hasLease else { throw InstallerError(.extensionResources) }
+        guard listedPoolPIDs.isEmpty else { throw InstallerError(.runningApp) }
+        guard listedExtensionPIDs.isSubset(of: Set(result.map(\.pid))) else {
+            throw InstallerError(.extensionIdentity)
+        }
+        return result
+    }
+
+    private static func checkForIncompleteExports() throws {
+        let activity = home.appendingPathComponent("Library/Application Support/OpenZFS-FSKit/.menu")
+        guard let entry = try FileEntry.at(activity) else { return }
+        guard entry.type == S_IFDIR, entry.owner == getuid(), entry.mode & 0o077 == 0,
+              activity.resolvingSymlinksInPath().path == activity.path,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: activity.path) else {
+            throw InstallerError(.extensionResources)
+        }
+        if names.contains(where: { $0.hasPrefix("export-") && $0.hasSuffix(".pending") }) {
+            throw InstallerError(.extensionResources)
+        }
+    }
+
+    private static func checkMounts() throws {
         var entries: UnsafeMutablePointer<statfs>?
         let count = getmntinfo_r_np(&entries, MNT_NOWAIT)
-        guard count > 0, let entries else {
+        guard count > 0, let entries else { throw InstallerError(.checkMounts) }
+        defer { free(entries) }
+        for mount in UnsafeBufferPointer(start: entries, count: Int(count)) {
+            try checkMount(type: nulTerminatedString(mount.f_fstypename),
+                           source: nulTerminatedString(mount.f_mntfromname))
+        }
+    }
+
+    static func checkMount(type: String?, source: String?) throws {
+        guard let type, !type.isEmpty, let source, !source.isEmpty else {
             throw InstallerError(.checkMounts)
         }
-        defer { free(entries) }
-        for var mount in UnsafeBufferPointer(start: entries, count: Int(count)) {
-            if fixedString(&mount.f_fstypename) == "zfs" ||
-                fixedString(&mount.f_mntfromname).hasPrefix("zfs://") {
-                throw InstallerError(.unmountVolumes)
-            }
+        if ["zfs", "zfslab"].contains(type.lowercased()) ||
+            ["zfs:", "zfslab:"].contains(where: source.lowercased().hasPrefix) {
+            throw InstallerError(.unmountVolumes)
         }
     }
 
@@ -247,31 +422,6 @@ enum InstallEngine {
               let start = lines.firstIndex(of: "\targuments = {"),
               start + 2 < lines.count else { return false }
         return lines[start + 1] == "\t\t" + path && lines[start + 2] == "\t\t" + mode
-    }
-
-    private static func fixedString<T>(_ value: inout T) -> String {
-        withUnsafeBytes(of: &value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-    }
-}
-
-struct InstallerError: LocalizedError {
-    private let render: @Sendable (InstallLanguage) -> String
-    private var language: InstallLanguage?
-
-    init(_ message: String) { render = { _ in message } }
-
-    init(_ key: EngineMessage, _ argument: String? = nil, language: InstallLanguage? = nil) {
-        self.language = language
-        render = { key.text($0, argument) }
-    }
-
-    var errorDescription: String? { render(language ?? .preferred) }
-
-    static func localized(_ error: Error, for language: InstallLanguage,
-                          fallback: EngineMessage) -> Self {
-        var result = error as? Self ?? Self(fallback)
-        result.language = language
-        return result
     }
 }
 
@@ -310,6 +460,16 @@ private struct SignedCode {
             throw InstallerError(.noTeam, label)
         }
         return team
+    }
+
+    func appGroup() throws -> String {
+        let info = try information()
+        guard let entitlements = info[kSecCodeInfoEntitlementsDict] as? [String: Any],
+              let groups = entitlements["com.apple.security.application-groups"] as? [String],
+              groups.count == 1, let group = groups.first, !group.isEmpty else {
+            throw InstallerError(.extensionGroup)
+        }
+        return group
     }
 
     func codeDirectoryHash() throws -> Data {
@@ -399,6 +559,10 @@ private func run(_ executable: String, _ arguments: [String], message: EngineMes
     return data
 }
 
+enum ExtensionReplacement {
+    case preview, publish, rollback
+}
+
 struct InstallTransaction {
     let home: URL
     let payload: URL
@@ -406,9 +570,12 @@ struct InstallTransaction {
     let alternateCLI: [URL]
     let verifyPayload: (URL) throws -> [String]
     let verifyExisting: (URL) throws -> [String]
-    let checkInactive: () throws -> Void
+    let prepareExtension: (_ previous: URL?, _ incoming: URL?, _ phase: ExtensionReplacement, _ lease: ExtensionProcess?) throws -> Void
     let checkOtherApps: (URL) throws -> Void
     let copy: (URL, URL) throws -> Void
+    var updateRegistration: (URL, Bool) throws -> Void = { _, _ in }
+    var verifyPublished: (URL) throws -> String? = { _ in nil }
+    var openEndpoint: () throws -> EndpointLease? = { nil }
 
     private var applications: URL { home.appendingPathComponent("Applications", isDirectory: true) }
     private var destination: URL { applications.appendingPathComponent("ZFSFSKit.app", isDirectory: true) }
@@ -420,7 +587,7 @@ struct InstallTransaction {
         (name: "zfs-fskit", path: "Contents/Helpers/FSKitCLI/zfs-fskit"),
         (name: "zfs-fskit-files", path: "Contents/Helpers/FSKitCLI/zfs-fskit-files"),
         (name: "zfs-fskit-host", path: "Contents/MacOS/ZFSFSKitActivator"),
-        (name: "zfs-fskit-pool", path: "Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-pool"),
+        (name: "zfs-fskit-pool", path: InstallEngine.serviceExecutable),
         (name: "zfs-fskit-disks", path: "Contents/Helpers/zfs-fskit-pool.app/Contents/MacOS/zfs-fskit-disks"),
     ]
 
@@ -456,7 +623,6 @@ struct InstallTransaction {
 
     private func plan(includeCLI: Bool, updatePath: Bool) throws -> Plan {
         var messages = try verifyPayload(payload)
-        try checkInactive()
         try checkOtherApps(destination)
         try validateDirectory(applications)
         let previous = try FileEntry.at(destination)
@@ -470,6 +636,7 @@ struct InstallTransaction {
             }
         }
 
+        try prepareExtension(previous == nil ? nil : destination, payload, .preview, nil)
         for tool in Self.cliTools {
             let executable = payload.appendingPathComponent(tool.path)
             guard let entry = try FileEntry.at(executable), entry.type == S_IFREG,
@@ -547,12 +714,15 @@ struct InstallTransaction {
         var cliDirectoryFD: Int32?
         var committed = false
         var preserveBackups = false
+        var registrationAttempted = false
+        var lease: EndpointLease?
         // A directory lock coordinates installer instances without leaving a lock file.
         let lock = open(home.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard lock >= 0 else {
             throw InstallerError(.openHome, language: language)
         }
         defer {
+            lease = nil
             if let cliDirectoryFD { close(cliDirectoryFD) }
             close(lock)
         }
@@ -594,7 +764,6 @@ struct InstallTransaction {
 
             progress(0.56, EngineMessage.progressApp.text(language))
             try validateDirectory(applications)
-            try checkInactive()
             try checkOtherApps(destination)
             if plan.app != nil {
                 guard try FileEntry.at(destination) == plan.app else {
@@ -602,6 +771,10 @@ struct InstallTransaction {
                 }
                 _ = try verifyExisting(destination)
             }
+            // The signed payload helper leases the real App Group until
+            // verification and any rollback have finished.
+            lease = try openEndpoint()
+            try prepareExtension(plan.app == nil ? nil : destination, incoming, .publish, lease?.identity)
             try publish(incoming, to: destination, replacing: plan.app, changes: &changes)
 
             if includeCLI {
@@ -641,6 +814,10 @@ struct InstallTransaction {
                 try publish(incomingProfile, to: profile, replacing: plan.profile, changes: &changes)
                 messages.append(EngineMessage.restartTerminal.text(language))
             }
+            progress(0.96, EngineMessage.progressExtension.text(language))
+            registrationAttempted = true
+            try updateRegistration(destination, true)
+            if let verification = try verifyPublished(destination) { messages.append(verification) }
             committed = true
             progress(1, EngineMessage.progressDone.text(language))
             return messages
@@ -655,12 +832,36 @@ struct InstallTransaction {
                     }
                 }
             }
+            var registrationRestored = true
             for change in changes.reversed() {
-                if !change.rollback() { preserveBackups = true }
+                if change.destination == destination {
+                    let backup = change.backup == nil ? nil : change.stage
+                    do {
+                        guard change.installed.sameFile(as: try FileEntry.at(destination)) else {
+                            throw InstallerError(.destinationChanged)
+                        }
+                        try prepareExtension(destination, backup, .rollback, lease?.identity)
+                        if registrationAttempted, backup == nil { try updateRegistration(destination, false) }
+                    } catch {
+                        preserveBackups = true
+                        continue
+                    }
+                    guard change.rollback() else {
+                        preserveBackups = true
+                        continue
+                    }
+                    if registrationAttempted, backup != nil {
+                        do { try updateRegistration(destination, true) }
+                        catch { registrationRestored = false }
+                    }
+                } else if !change.rollback() {
+                    preserveBackups = true
+                }
             }
             if preserveBackups {
                 throw InstallerError(.incompleteRollback, language: language)
             }
+            if !registrationRestored { throw InstallerError(.registrationRollback, language: language) }
             if incompleteLinks {
                 throw InstallerError(.rollbackLink, language: language)
             }

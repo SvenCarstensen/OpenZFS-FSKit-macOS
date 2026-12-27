@@ -24,7 +24,7 @@ xcrun clang -Wall -Wextra -Werror -fblocks -std=gnu99 \
 installer=cmd/os/macos/ZFSFSKit/installer
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" "$installer/ExtensionRuntime.swift" \
     "$installer/menu/PoolState.swift" "$installer/menu/Sessions.swift" \
 	    "$installer/menu/Actions.swift" "$installer/menu/CreatePool.swift" \
     "$installer/menu/ArchiveAction.swift" \
@@ -102,7 +102,7 @@ menu_worker="$menu_bundle/Contents/MacOS/OpenZFSMenu"
 mkdir -p "$menu_bundle/Contents/MacOS"
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -module-cache-path "$fixture/swift-cache" \
-    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" \
+    -target arm64-apple-macos27.0 "$installer/EngineStrings.swift" "$installer/Foreground.swift" "$installer/Compression.swift" "$installer/PoolServiceBuild.swift" "$installer/ExtensionRuntime.swift" \
     "$installer"/menu/*.swift -o "$menu_worker"
 if /usr/bin/strings "$menu_worker" | /usr/bin/grep -Eq 'com\.apple\.Terminal|/Terminal\.app(/|$)|^\.command$'; then
     echo "The menu must launch GUI work without Terminal or command scripts." >&2

@@ -1674,6 +1674,20 @@ live_client(const char *pool, const char *expected, bool scrub)
 	return (ferror(stdout) ? EIO : 0);
 }
 
+/* XNU CS_OPS_CDHASH returns the kernel's hash for the running executable.
+ * This command performs no operations on pool media or the App Group. */
+extern int csops(pid_t, unsigned int, void *, size_t);
+
+static int
+print_running_cdhash(void)
+{
+	unsigned char hash[20];
+	if (csops(getpid(), 5, hash, sizeof (hash)) != 0)
+		return (1);
+	return (fwrite(hash, 1, sizeof (hash), stdout) == sizeof (hash) &&
+	    fflush(stdout) == 0 ? 0 : 1);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1683,6 +1697,8 @@ main(int argc, char **argv)
 		return (1);
 	}
 	const char *op = argc > 1 ? argv[1] : "";
+	if (argc == 2 && !strcmp(op, "runtime-cdhash"))
+		return (print_running_cdhash());
 	if (!strcmp(op, "endpoint-idle")) {
 		bool hold = argc == 3 && !strcmp(argv[2], "--hold");
 		int rc = argc == 2 || hold ? endpoint_idle(hold) : EINVAL;

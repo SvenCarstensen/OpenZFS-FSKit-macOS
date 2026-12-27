@@ -821,6 +821,8 @@ struct Session {
     }
 
     func connect(startup: StartupStatus? = nil, manualStartup: ((MountStartup) -> Void)? = nil) throws {
+        let installation = try InstallSessionLock.acquire(home: FileManager.default.homeDirectoryForCurrentUser)
+        defer { close(installation) }
         let manual = manualStartup != nil
         let background = startup?.plan
         let bootLog = background.map { _ in Logger(subsystem: BootPlan.label, category: "session") }
@@ -829,6 +831,9 @@ struct Session {
             guard !manual, background.record == record, try tools.record(pool) == record else {
                 throw PoolFailure("OpenZFS – configuration")
             }
+        }
+        try PoolServiceBuild.verifyForMount(host: tools.host, broker: background?.clientBroker ?? AccessPlan.broker) {
+            try Tools.runGUIProcess($0, $1)
         }
         try checkAbsent()
         let logURL = Catalog.activityDir.appendingPathComponent(UUID().uuidString + ".log")

@@ -39,7 +39,7 @@ class MenuFixture(SyncFixture):
 
     def build_worker(self):
         installer = ROOT / "cmd/os/macos/ZFSFSKit/installer"
-        sources = ["EngineStrings.swift", "Foreground.swift", "Compression.swift", "PoolServiceBuild.swift",
+        sources = ["EngineStrings.swift", "Foreground.swift", "Compression.swift", "PoolServiceBuild.swift", "ExtensionRuntime.swift",
                    "menu/PoolState.swift", "menu/Sessions.swift", "menu/Actions.swift", "menu/CreatePool.swift",
                    "menu/ArchiveAction.swift", "menu/Boot.swift", "menu/BootInstall.swift"]
         subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-swift-version", "6", "-warnings-as-errors",

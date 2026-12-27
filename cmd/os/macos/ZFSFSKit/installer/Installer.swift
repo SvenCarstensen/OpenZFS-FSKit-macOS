@@ -16,6 +16,15 @@ enum InstallerEntry {
             runCheck(Array(arguments.dropFirst()))
         } else if arguments == ["--install"] {
             runInstall()
+        } else if arguments == ["--verify-extension"] {
+            do {
+                let active = try InstallEngine.verifyRunningExtension()
+                print((active ? EngineMessage.extensionVerified : .extensionPending).text(.preferred))
+                if !active { exit(4) }
+            } catch {
+                writeError(error.localizedDescription)
+                exit(1)
+            }
         } else if arguments == ["--enable-access"] {
             do { try MenuHelper.enableAccess() }
             catch { writeError(error.localizedDescription); exit(1) }

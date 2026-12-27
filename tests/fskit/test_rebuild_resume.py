@@ -164,7 +164,7 @@ class RebuildTest(VirtualDiskTests):
                 source / 'cli/TerraCLI.swift', source / 'cli/MacArchive.swift',
                 source / 'cli/MacLinkPermissions.swift', source / 'cli/MacMetadataCompare.swift',
                 source / 'Foreground.swift', source / 'Compression.swift',
-                source / 'PoolServiceBuild.swift', '-o', self.cli], check=True, timeout=180)
+                source / 'PoolServiceBuild.swift', source / 'ExtensionRuntime.swift', source / 'EngineStrings.swift', '-o', self.cli], check=True, timeout=180)
         diskutil = self.work / 'diskutil'
         write_launcher(diskutil, DISKUTIL)
         self.env.update(TERRACLI_TEST_HOME=str(home), TERRACLI_TEST_ACCESS_BROKER=str(protected),
