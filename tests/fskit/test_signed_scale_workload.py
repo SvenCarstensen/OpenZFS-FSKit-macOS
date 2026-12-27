@@ -24,7 +24,8 @@ import sys
 import tempfile
 import time
 
-from scale_workload import APPLEDOUBLE, APP_SIZE, STAGING_LIMIT, file_metadata, workload
+from scale_workload import (APPLEDOUBLE, APP_SIZE, FINDER_INFO, STAGING_LIMIT, file_metadata,
+                            resource_fork, workload)
 from test_signed_archive import ScopedMountTable, digest, require, require_owned, signed_app
 from test_signed_copy_workload import rsync
 from test_signed_mount import (DarwinMetadata, ENV, FINDER_INFO_NAME, RESOURCE_FORK_NAME,
@@ -37,7 +38,6 @@ GIB = 1 << 30
 RECORD = 128 << 10
 FLOOR = 120 * GIB
 SAVE_INTERVAL = 5
-FINDER_INFO = b"TEXTttxt" + bytes(24)
 FINDER_COPY = """on run argv
     set src to POSIX file (item 1 of argv) as alias
     set dst to POSIX file (item 2 of argv) as alias
@@ -66,10 +66,6 @@ def synthetic_blocks(seed, branch, index, size):
             period = (37, 269, 769)[rank % 3]
             tile = entropy.digest(period)
             yield (tile * ((length + period - 1) // period))[:length]
-
-
-def resource_fork(seed, branch):
-    return hashlib.shake_256(f"fskit-scale-fork/{seed}/{branch}".encode()).digest(733)
 
 
 def external_volume(base):

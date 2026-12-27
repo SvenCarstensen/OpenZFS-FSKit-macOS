@@ -2,12 +2,14 @@
 """Deterministic fixture layout shared by the macOS writer and Linux verifier."""
 
 from dataclasses import dataclass
+import hashlib
 
 
 STAGING_LIMIT = 8 << 30
 APPLEDOUBLE = bytes.fromhex("0005160700020000")
 APP_SIZE = (1 << 20) + 139
 MIN_FILE = 64
+FINDER_INFO = b"TEXTttxt" + bytes(24)
 
 
 def require(condition, detail):
@@ -92,3 +94,7 @@ def workload(logical, objects, waves, finder_percent, rsync_jobs):
 
 def file_metadata(branch, index):
     return (0o640 if index % 2 else 0o600, 1_600_000_000 + (branch * 31 + index * 97) % 950_000)
+
+
+def resource_fork(seed, branch):
+    return hashlib.shake_256(f"fskit-scale-fork/{seed}/{branch}".encode()).digest(733)

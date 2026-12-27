@@ -101,3 +101,54 @@ files. The verifier copies the read-only VirtIO devices to regular files
 for the Linux kernel because those pool labels describe file vdevs. This
 path was exercised with signed FSKit build 2451 after export and after
 `SIGKILL` following a confirmed sync, each with four and with three members.
+
+## Large signed file-vdev fixture
+
+The scale producer stores a checkpoint and a binary SHA-256 manifest for
+each Finder and rsync branch. The separate Linux verifier imports the
+completed pool by GUID, verifies the exact tree, and streams every payload
+file and final atomic save against these manifests. Each payload entry must
+be a regular file with one link. The verifier checks size, mode, mtime and
+any exposed `user.macos:com.apple.FinderInfo` and
+`user.macos:com.apple.ResourceFork` values on the fixture's seeded files.
+AppleDouble companions and `.DS_Store` are counted separately.
+
+The host takes the fixture controller lock and creates APFS copy-on-write
+clones with `fclonefileat` from four read-only source descriptors. The
+private VirtioFS share contains exactly these four clones. The VM has a
+2 GiB RAM-only root, a 512 MiB ZFS ARC limit, no network device and no
+block disks. The share and recovered pool each reject writes with `EROFS`.
+VirtioFS presents regular files to Linux OpenZFS, and the APFS clone
+operation shares the existing file extents. The guest has a fixed memory
+budget, and the APFS clones avoid duplicating the image data.
+
+Use the uncompressed arm64 Linux `Image` and a bootable `newc` initramfs
+with Python 3.11 or newer, `virtiofs`, `zfs`, `zdb` and the matching released
+OpenZFS userspace and kernel modules. The launcher appends its init script,
+verifier and manifest files to the initramfs. Set `FIXTURE` to the cleanly
+exported scale fixture, and use an existing work directory on the same
+APFS volume. From the repository root, run the verifier as a regular
+macOS user.
+
+```sh
+python3 -u -B tests/fskit/test_upstream_scale_recovery.py run \
+  "$FIXTURE" "$KERNEL" "$INITRAMFS" --work-dir "$WORK_DIR"
+```
+
+A successful run ends with `Independent OpenZFS scale readback passed`,
+`Guest exit status: 0` and a source identity check. The printed evidence
+directory contains `guest.log` and `source-images.json`. Use
+`--hash-members` to hash the original images before and after the guest
+run and verify the cloned bytes before import. This adds three passes over
+the image data. The ordinary run verifies the original device, inode,
+size, mode, link count, timestamps and block count before and after.
+
+Two exported pilot fixtures were verified on Alpine OpenZFS 2.4.5-1. Each
+had 1,233,333,333 payload bytes in 1,986 regular files and 14 directories,
+one final atomic save, and four readable FinderInfo values and resource
+forks. Both were `ONLINE` with zero read, write and checksum errors, and
+all source-member SHA-256 values matched after verification. The build 2452
+pilot showed 98 mode differences in the Finder branch. To reproduce that
+known mode error while validating the older fixture's contents, use
+`--allow-metadata-differences`. The repaired build 2453 pilot passed strict
+verification with zero mode and mtime differences.
