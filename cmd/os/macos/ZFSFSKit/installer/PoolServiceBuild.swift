@@ -41,11 +41,60 @@ enum PoolServiceBuild {
             throw InstallerError(.verifyPoolService)
         }
         if try !ModuleRuntime.runningMatches(host: host) {
-            let activator = host.appendingPathComponent("Contents/MacOS/ZFSFSKitActivator")
-            _ = try run(activator, ["probe-runtime"])
-            guard try ModuleRuntime.runningMatches(host: host) else { throw InstallerError(.verifyExtension) }
+            try probeExtension(host: host, helper: executable, run: run)
         }
 #endif
+    }
+
+    private static func probeExtension(host: URL, helper: URL, run: (URL, [String]) throws -> Data) throws {
+        let appex = host.appendingPathComponent("Contents/Extensions/ZFSFSKit.appex")
+        let path = appex.appendingPathComponent("Contents/MacOS/ZFSFSKit").path
+        let expected = try hash(appex).map { String(format: "%02x", $0) }.joined()
+        let nonce = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+        let challenge = "openzfs_runtime_" + nonce
+
+        let listener = Process(), cancel = Pipe(), ready = Pipe()
+        listener.executableURL = helper
+        listener.arguments = ["probe-extension", challenge, path, expected]
+        listener.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        listener.standardInput = cancel
+        listener.standardOutput = ready
+        listener.standardError = FileHandle.nullDevice
+        do {
+            try listener.run()
+        } catch {
+            throw InstallerError(.verifyExtension)
+        }
+        let input = cancel.fileHandleForWriting
+        let output = ready.fileHandleForReading
+        defer {
+            try? input.close()
+            try? output.close()
+            if listener.isRunning { listener.terminate() }
+            listener.waitUntilExit()
+        }
+        var started = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&started, 1, 5000) == 1, started.revents & Int16(POLLIN) != 0,
+              try output.read(upToCount: 6) == Data("ready\n".utf8) else {
+            throw InstallerError(.verifyExtension)
+        }
+        let activator = host.appendingPathComponent("Contents/MacOS/ZFSFSKitActivator")
+        do {
+            _ = try run(activator, ["probe-runtime", challenge])
+        } catch {
+            throw InstallerError(.verifyExtension)
+        }
+        // The helper checked the audit token while the FSKit task was alive.
+        // FSKit can dispose of the transient process immediately after reply.
+        try input.close()
+        var completed = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&completed, 1, 2000) == 1, completed.revents & Int16(POLLHUP) != 0 else {
+            throw InstallerError(.verifyExtension)
+        }
+        listener.waitUntilExit()
+        guard listener.terminationReason == .exit, listener.terminationStatus == 0 else {
+            throw InstallerError(.verifyExtension)
+        }
     }
 
     private static func hash(_ path: URL) throws -> Data {

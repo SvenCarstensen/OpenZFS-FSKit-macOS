@@ -12,12 +12,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "fskit_client.h"
+#include "RuntimeProbe.h"
 
 static const uint64_t fixture_guid = 42;
 static const uint64_t root_object = 34, child_object = 35;
 static const uint64_t second_child_object = 36;
 /* The parallel metadata fixture also uses this 19-byte file. */
 static const char replaced_data[] = "previous file bytes";
+static unsigned runtime_probe_count;
 static unsigned probe_count, open_count, close_count, export_count, reclaim_count;
 static unsigned remote_read_count, remote_write_count, remote_sync_count;
 static atomic_uint remote_getattr_count;
@@ -102,7 +104,9 @@ zfs_fskit_remote_probe(const char *pool, uint64_t *guid)
 	probe_count++;
 	if (probe_error != 0)
 		return (probe_error);
-	if (strcmp(pool, "Fixture") != 0)
+	if (fskit_runtime_probe_name(pool))
+		runtime_probe_count++;
+	else if (strcmp(pool, "Fixture") != 0)
 		return (ENOENT);
 	*guid = fixture_guid;
 	return (0);
@@ -809,7 +813,9 @@ test_url(FSTaskOptions *options)
 	for (NSString *invalid in @[@"zfs://example.invalid/Fixture", @"zfs://localhost/",
 	    @"zfs://localhost/Fixture%2Fchild", @"zfs://localhost:23/Fixture",
 	    @"zfs://someone@localhost/Fixture", @"zfs://localhost/Fixture?ro=1",
-	    @"zfs://localhost/Fixture%00", @"file://localhost/Fixture"]) {
+	    @"zfs://localhost/Fixture%00", @"file://localhost/Fixture",
+	    @"zfs://localhost/Fixture?openzfs-runtime=1",
+	    @"zfs://localhost/openzfs_runtime_0123456789abcdef0123456789abcdeg?openzfs-runtime=1"]) {
 		FSGenericURLResource *resource = [[FSGenericURLResource alloc]
 		    initWithURL:[NSURL URLWithString:invalid]];
 		[fs probeResource:resource replyHandler:^(FSProbeResult *result, NSError *error) {
@@ -817,6 +823,21 @@ test_url(FSTaskOptions *options)
 		}];
 		assert(probe_count == before);
 	}
+
+	/* A malicious or mistaken server could report a usable GUID. The
+	 * private runtime probe is still never exposed as a real volume. */
+	FSGenericURLResource *runtime = [[FSGenericURLResource alloc]
+	    initWithURL:[NSURL URLWithString:
+	    @"zfs://localhost/openzfs_runtime_0123456789abcdef0123456789abcdef?openzfs-runtime=1"]];
+	unsigned previous_open = open_count;
+	[fs probeResource:runtime replyHandler:^(FSProbeResult *result, NSError *error) {
+		assert(error == nil && result.result == FSMatchResultNotRecognized);
+	}];
+	[fs loadResource:runtime options:options replyHandler:^(FSVolume *volume, NSError *error) {
+		assert(volume == nil);
+		expect_error(error, ENODEV);
+	}];
+	assert(runtime_probe_count == 2 && open_count == previous_open);
 
 	FSGenericURLResource *resource = [[FSGenericURLResource alloc]
 	    initWithURL:[NSURL URLWithString:@"zfs://localhost/Fixture"]];

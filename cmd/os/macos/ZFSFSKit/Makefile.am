@@ -260,7 +260,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \
 	tests/fskit/test_installer_engine.swift tests/fskit/test_installer_process.c tests/fskit/test_installer.sh \
 	tests/fskit/test_menu.swift tests/fskit/test_menu.sh \
-	%D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
+	%D%/RuntimeProbe.h %D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements
 
 .PHONY: fskit-lab check-fskit check-fskit-disks check-fskit-installer
 fskit-lab: $(APPEX_PLIST) ZFSFSKitActivator zfs-fskit-pool zfs-fskit-files zfs-fskit-disks $(check_PROGRAMS)

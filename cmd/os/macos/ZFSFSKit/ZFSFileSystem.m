@@ -32,6 +32,7 @@ extern int NSExtensionMain(int argc, char *argv[]);
 
 #import "ZFSVolume.h"
 #import "MountURL.h"
+#include "RuntimeProbe.h"
 
 /* ---- ZFSFileSystem ---- */
 
@@ -63,8 +64,9 @@ extern int NSExtensionMain(int argc, char *argv[]);
 
 /* A generic URL selects only the pool name. The service endpoint is fixed. */
 static NSString *
-pool_from_resource(FSResource *resource)
+pool_from_resource(FSResource *resource, BOOL *runtime_probe)
 {
+	*runtime_probe = NO;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 	if (@available(macOS 26.0, *)) {
 		if (![resource isKindOfClass:[FSGenericURLResource class]])
@@ -76,11 +78,16 @@ pool_from_resource(FSResource *resource)
 		    [parts.scheme caseInsensitiveCompare:@"zfs"] != NSOrderedSame ||
 		    [parts.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame ||
 		    parts.port != nil || parts.user != nil || parts.password != nil ||
-		    !zfs_mount_url_query_valid(parts) ||
-		    ![parts.path hasPrefix:@"/"])
+		    parts.fragment != nil || ![parts.path hasPrefix:@"/"])
 			return (nil);
 		NSString *pool = [parts.path substringFromIndex:1];
 		const char *bytes = pool.UTF8String;
+		if ([parts.percentEncodedQuery isEqualToString:@FSKIT_RUNTIME_PROBE_QUERY]) {
+			*runtime_probe = fskit_runtime_probe_name(bytes);
+			return (*runtime_probe ? pool : nil);
+		}
+		if (!zfs_mount_url_query_valid(parts))
+			return (nil);
 		NSUInteger length = [pool lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 		if (bytes == NULL || length == 0 || length >= 256 ||
 		    !((*bytes >= 'a' && *bytes <= 'z') || (*bytes >= 'A' && *bytes <= 'Z')) ||
@@ -131,10 +138,15 @@ probe_block(FSBlockDeviceResource *block, char pool[256], uint64_t *guid)
                                 NSError *_Nullable error))reply
 {
 	if (![resource isKindOfClass:[FSBlockDeviceResource class]]) {
-		NSString *pool = pool_from_resource(resource);
+		BOOL runtime_probe;
+		NSString *pool = pool_from_resource(resource, &runtime_probe);
 		uint64_t guid = 0;
 		int rc = pool == nil ? ENODEV :
 		    zfs_fskit_remote_probe(pool.UTF8String, &guid);
+		if (runtime_probe) {
+			reply([FSProbeResult notRecognizedProbeResult], nil);
+			return;
+		}
 		if (rc != 0 && rc != ENODEV && rc != ENOENT) {
 			reply(nil, fs_errorForPOSIXError(rc));
 			return;
@@ -180,11 +192,14 @@ probe_block(FSBlockDeviceResource *block, char pool[256], uint64_t *guid)
 
 - (int)loadURL:(FSResource *)resource options:(FSTaskOptions *)options
 {
-	NSString *pool = pool_from_resource(resource);
+	BOOL runtime_probe;
+	NSString *pool = pool_from_resource(resource, &runtime_probe);
 	if (pool == nil)
 		return (EINVAL);
 	uint64_t guid = 0;
 	int rc = zfs_fskit_remote_probe(pool.UTF8String, &guid);
+	if (runtime_probe)
+		return (ENODEV);
 	if (rc != 0)
 		return (rc);
 	if (guid == 0)

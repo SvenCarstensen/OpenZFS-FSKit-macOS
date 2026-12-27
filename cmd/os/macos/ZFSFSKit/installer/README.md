@@ -34,8 +34,10 @@ old menu before updating to keep older workers from attempting to reconnect.
 The normal **Mount…** and automatic startup paths compare the running kernel
 code signature of the FSKit extension and the protected pool service with
 the installed bundle before opening a pool for writes. When macOS has yet to
-start the extension, OpenZFS makes a file-system request with no valid pool
-name. If macOS does not start a matching module, the connection stops before
+start the extension, OpenZFS asks FSKit to open a transient resource. The pool
+helper verifies the audit token and code signature of the FSKit process while
+it answers that request. The transient resource never mounts a volume or
+opens pool media. A missing or mismatched response stops the connection before
 import. Once the extension is running, a separate request is unnecessary.
 
 ## Startup and recovery

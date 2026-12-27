@@ -121,8 +121,13 @@ fskit_peer_matches_task(CFDictionaryRef info, const audit_token_t *token,
 	    CFDataGetBytePtr(hash), (size_t)CFDataGetLength(hash)));
 }
 
+struct fskit_pinned_extension {
+	const char *path;
+	unsigned char hash[20];
+};
+
 static bool
-fskit_verify_extension_peer(int fd)
+fskit_verify_extension_peer(int fd, const struct fskit_pinned_extension *pinned)
 {
 	audit_token_t token;
 	socklen_t length = sizeof (token);
@@ -162,6 +167,7 @@ fskit_verify_extension_peer(int fd)
 	/* Resolve the live executable with the same kernel token used for the
 	 * task check. The signed file's CDHash must match the running code. */
 	verified = proc_pidpath_audittoken(&token, peer_path, sizeof (peer_path)) > 0 &&
+	    (!pinned || !strcmp(peer_path, pinned->path)) &&
 	    (peer = fskit_peer_static_code(peer_path)) &&
 	    fskit_peer_matches(peer, team, extension) &&
 	    SecCodeCopySigningInformation(peer, kSecCSSigningInformation,
@@ -169,6 +175,12 @@ fskit_verify_extension_peer(int fd)
 	    fskit_peer_matches_task(peer_info, &token, team, extension) &&
 	    proc_pidpath_audittoken(&token, current_path, sizeof (current_path)) > 0 &&
 	    strcmp(peer_path, current_path) == 0;
+	if (verified && pinned) {
+		CFDataRef hash = CFDictionaryGetValue(peer_info, kSecCodeInfoUnique);
+		verified = hash && CFGetTypeID(hash) == CFDataGetTypeID() &&
+		    CFDataGetLength(hash) == sizeof (pinned->hash) &&
+		    !memcmp(pinned->hash, CFDataGetBytePtr(hash), sizeof (pinned->hash));
+	}
 
 out:
 	if (peer_info)
@@ -184,6 +196,7 @@ out:
 
 struct fskit_peer_check {
 	int fd;
+	const struct fskit_pinned_extension *pinned;
 	bool verified;
 };
 
@@ -191,15 +204,16 @@ static bool
 fskit_run_peer_check(void *context)
 {
 	struct fskit_peer_check *check = context;
-	check->verified = fskit_verify_extension_peer(check->fd);
+	check->verified = fskit_verify_extension_peer(check->fd, check->pinned);
 	return (true);
 }
 
 /* A rejected peer and a check that could not run are different outcomes. */
 static bool
-fskit_check_extension_peer(int fd, bool *verified)
+fskit_check_extension_peer(int fd, const struct fskit_pinned_extension *pinned,
+    bool *verified)
 {
-	struct fskit_peer_check check = { .fd = fd };
+	struct fskit_peer_check check = { .fd = fd, .pinned = pinned };
 	bool completed = fskit_security_run(fskit_run_peer_check, &check);
 	*verified = completed && check.verified;
 	return (completed);

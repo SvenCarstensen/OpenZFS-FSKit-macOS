@@ -25,6 +25,7 @@
 #include "fskit_disks.h"
 #include "fskit_endpoint.h"
 #include "fskit_rpc.h"
+#include "RuntimeProbe.h"
 #include "fskit_extension_peer.h"
 #include "fskit_macl_probe.h"
 
@@ -840,7 +841,7 @@ handshake(int fd, const char *pool, uint64_t guid, bool busy,
 		 * metadata capabilities. A probe needs no write authorization. */
 		if (q.op == FSR_OPEN) {
 			bool verified;
-			if (!fskit_check_extension_peer(fd, &verified))
+			if (!fskit_check_extension_peer(fd, NULL, &verified))
 				p.error = EAGAIN;
 			else
 				p.value[2] = verified;
@@ -1128,6 +1129,89 @@ endpoint_idle(bool hold)
 				err = n < 0 ? errno : EINVAL;
 		}
 	}
+	fskit_endpoint_close(&endpoint);
+	return (err);
+}
+
+/* Confirm the task FSKit chose without taking any device descriptors
+ * or creating a pool. An authenticated probe still reports no volume. */
+static int
+probe_extension(const char *challenge, const char *path, const char *hash)
+{
+	struct stat input;
+	struct fskit_pinned_extension pinned = { .path = path };
+	const char *hex = "0123456789abcdef";
+	if (!fskit_runtime_probe_name(challenge) || *path != '/' ||
+	    strlen(hash) != 2 * sizeof (pinned.hash) ||
+	    strspn(hash, hex) != strlen(hash) || getenv("ZFS_FSKIT_SOCKET") ||
+	    fstat(STDIN_FILENO, &input) || !S_ISFIFO(input.st_mode))
+		return (EINVAL);
+	for (size_t i = 0; i < sizeof (pinned.hash); i++) {
+		pinned.hash[i] = (strchr(hex, hash[2*i]) - hex) * 16 +
+		    (strchr(hex, hash[2*i + 1]) - hex);
+	}
+
+	fskit_endpoint_t endpoint;
+	int err = prepare_endpoint(&endpoint, FSKIT_ENDPOINT_SERVE);
+	if (err)
+		return (err);
+	err = fskit_endpoint_listen(&endpoint);
+	if (err)
+		goto out;
+	if (puts("ready") == EOF || fflush(stdout)) {
+		err = EIO;
+		goto out;
+	}
+
+	const hrtime_t deadline = gethrtime() + 10LL * NANOSEC;
+	struct pollfd fds[] = {
+		{ .fd = endpoint.listener, .events = POLLIN },
+		{ .fd = STDIN_FILENO, .events = POLLIN }
+	};
+	for (;;) {
+		hrtime_t remaining = deadline - gethrtime();
+		if (remaining <= 0) {
+			err = ETIMEDOUT;
+			break;
+		}
+		int events = poll(fds, 2, (int)((remaining + 999999) / 1000000));
+		if (events < 0 && errno == EINTR)
+			continue;
+		if (events <= 0 || fds[1].revents || !(fds[0].revents & POLLIN)) {
+			err = events < 0 ? errno : (events == 0 ? ETIMEDOUT :
+			    ECANCELED);
+			break;
+		}
+		int fd = accept(endpoint.listener, NULL, NULL);
+		if (fd < 0) {
+			err = errno;
+			break;
+		}
+		struct timeval timeout = { .tv_sec = 1 };
+		fsr_request_t q;
+		fsr_reply_t p = { .version = FSR_VERSION, .error = ENODEV };
+		if (fsr_check_peer(fd) || setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+		    &timeout, sizeof (timeout)) || setsockopt(fd, SOL_SOCKET,
+		    SO_SNDTIMEO, &timeout, sizeof (timeout)) ||
+		    fsr_recv(fd, &q, sizeof (q))) {
+			close(fd);
+			continue;
+		}
+		bool requested = q.version == FSR_VERSION && q.op == FSR_PROBE &&
+		    !q.length && !q.flags && !q.value &&
+		    !strncmp(q.name, challenge, sizeof (q.name));
+		bool verified = false;
+		if (requested && (!fskit_check_extension_peer(fd, &pinned,
+		    &verified) || !verified))
+			p.error = EPERM;
+		int reply = fsr_send(fd, &p, sizeof (p));
+		close(fd);
+		if (requested) {
+			err = reply ? reply : (verified ? 0 : EPERM);
+			break;
+		}
+	}
+out:
 	fskit_endpoint_close(&endpoint);
 	return (err);
 }
@@ -1699,6 +1783,12 @@ main(int argc, char **argv)
 	const char *op = argc > 1 ? argv[1] : "";
 	if (argc == 2 && !strcmp(op, "runtime-cdhash"))
 		return (print_running_cdhash());
+	if (argc == 5 && !strcmp(op, "probe-extension")) {
+		int rc = probe_extension(argv[2], argv[3], argv[4]);
+		if (rc)
+			fprintf(stderr, "%s: %s (%d)\n", op, strerror(rc), rc);
+		return (rc ? 1 : 0);
+	}
 	if (!strcmp(op, "endpoint-idle")) {
 		bool hold = argc == 3 && !strcmp(argv[2], "--hold");
 		int rc = argc == 2 || hold ? endpoint_idle(hold) : EINVAL;

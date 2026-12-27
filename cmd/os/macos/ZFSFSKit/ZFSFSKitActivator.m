@@ -19,6 +19,7 @@
 
 #import "VolumeLabel.h"
 #import "MountURL.h"
+#include "RuntimeProbe.h"
 
 static NSString *const defaultModuleID = @"org.openzfsonosx.filesystems.zfs.fsext";
 static NSString *const mountEntitlement = @"com.apple.developer.fskit.mount";
@@ -709,13 +710,13 @@ mount_cli(const char *address, BOOL readOnly, BOOL startup)
 }
 
 #ifndef ZFS_FSKIT_ACTIVATOR_TESTING
-/* Ask FSKit to start this module without giving it any usable pool name.
- * A leading dot is rejected by both the current and previous modules,
- * before they access the pool service or any device. */
+/* Ask FSKit to open a transient resource. The module sends its probe
+ * to the private service socket and refuses to publish a volume. */
 static int
-probe_module_cli(FSClient *client)
+probe_module_cli(FSClient *client, const char *challenge)
 {
-	if (!mount_available() || !client || !getuid() || geteuid() != getuid())
+	if (!mount_available() || !client || !getuid() || geteuid() != getuid() ||
+	    !fskit_runtime_probe_name(challenge))
 		return (1);
 	NSURL *extensionURL = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:
 	    @"Contents/Extensions/ZFSFSKit.appex"];
@@ -728,7 +729,8 @@ probe_module_cli(FSClient *client)
 	NSURLComponents *parts = [[NSURLComponents alloc] init];
 	parts.scheme = schemes.firstObject;
 	parts.host = @"localhost";
-	parts.path = @"/.openzfs-runtime-check";
+	parts.path = [@"/" stringByAppendingString:@(challenge)];
+	parts.percentEncodedQuery = @FSKIT_RUNTIME_PROBE_QUERY;
 	NSURL *url = parts.URL;
 	if (!url)
 		return (1);
@@ -742,7 +744,7 @@ probe_module_cli(FSClient *client)
 		request_mount(client, url, YES, ^(NSURL *path, NSError *error) {
 			dispatch_async(dispatch_get_main_queue(), ^{
 				/* Success here means none of our volumes was mounted.
-				 * The caller separately verifies the process's CDHash. */
+				 * The probe helper verifies the sending task while it is alive. */
 				if (status == -1)
 					status = path == nil && error != nil ? 0 : 1;
 			});
@@ -1613,8 +1615,8 @@ main(int argc, char *argv[])
 		}
 		if (argc == 2 && !strcmp(argv[1], "list"))
 			return (list_cli(FSClient.sharedInstance));
-		if (argc == 2 && !strcmp(argv[1], "probe-runtime"))
-			return (probe_module_cli(FSClient.sharedInstance));
+		if (argc == 3 && !strcmp(argv[1], "probe-runtime"))
+			return (probe_module_cli(FSClient.sharedInstance, argv[2]));
 		if ((argc == 3 || (argc == 4 && !strcmp(argv[3], "ro"))) &&
 		    !strcmp(argv[1], "mount"))
 			return (mount_cli(argv[2], argc == 4, NO));
@@ -1622,7 +1624,7 @@ main(int argc, char *argv[])
 			return (mount_cli(argv[2], NO, YES));
 		if (argc == 4 && !strcmp(argv[1], "refresh-finder"))
 			return (refresh_finder_cli(argv[2], argv[3]));
-		fprintf(stderr, "Usage: %s [list | probe-runtime | mount zfs://localhost/<pool> [ro] | refresh-finder POOL PATH]\n", argv[0]);
+		fprintf(stderr, "Usage: %s [list | probe-runtime CHALLENGE | mount zfs://localhost/<pool> [ro] | refresh-finder POOL PATH]\n", argv[0]);
 		return (1);
 	}
 }
