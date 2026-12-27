@@ -142,6 +142,10 @@ directory contains `guest.log` and `source-images.json`. Use
 run and verify the cloned bytes before import. This adds three passes over
 the image data. The ordinary run verifies the original device, inode,
 size, mode, link count, timestamps and block count before and after.
+During a long readback the guest reports progress after verified files,
+up to once every 30 seconds, and after every completed wave. If the guest
+reports no verification progress for 10 minutes, the launcher stops its
+VM, records the timeout in `guest.log`, and releases the temporary clones.
 
 Two exported pilot fixtures were verified on Alpine OpenZFS 2.4.5-1. Each
 had 1,233,333,333 payload bytes in 1,986 regular files and 14 directories,

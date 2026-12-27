@@ -3,6 +3,7 @@
 """Verify a cleanly exported signed scale fixture with released Linux OpenZFS."""
 
 import argparse
+import codecs
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import ctypes
@@ -15,11 +16,13 @@ from pathlib import Path
 import plistlib
 import re
 import resource
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from threading import Lock
 import time
 
 from scale_workload import (APPLEDOUBLE, APP_SIZE, FINDER_INFO, file_metadata, require,
@@ -28,6 +31,9 @@ from scale_workload import (APPLEDOUBLE, APP_SIZE, FINDER_INFO, file_metadata, r
 
 MIB = 1 << 20
 MEMBERS = tuple(f"{slot}.img" for slot in range(1, 5))
+GUEST_IDLE_TIMEOUT = 600
+PROGRESS_INTERVAL = 30
+PROGRESS_PREFIX = "Scale recovery progress: "
 GUEST_INIT = """#!/bin/sh
 set -eu
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
@@ -38,6 +44,7 @@ finish() {
     poweroff -f
 }
 trap finish EXIT
+echo "Scale recovery progress: guest init started"
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -47,6 +54,7 @@ modprobe virtiofs
 modprobe zfs zfs_arc_max=536870912
 uname -r
 mount -t virtiofs -o ro fskit-members /members
+echo "Scale recovery progress: Linux modules and member share ready"
 python3 -B /scale-recovery/test_upstream_scale_recovery.py verify{metadata_option}
 umount /members
 """
@@ -125,7 +133,7 @@ def mac_xattr(path, name, expected):
     return 1
 
 
-def verify_branch(root, metadata, row, branch, seed):
+def verify_branch(root, metadata, row, branch, seed, progress):
     directory = root / branch.name
     require(stat.S_ISDIR(directory.lstat().st_mode), f"Expected a directory at {directory}")
     extras = listing(directory, {name for name, _ in branch.entries()}, sidecars=True)
@@ -153,6 +161,7 @@ def verify_branch(root, metadata, row, branch, seed):
                     fork = mac_xattr(path, "ResourceFork", resource_fork(seed, branch.index))
                 logical += size
                 files += 1
+                progress(row["wave"], branch.name, logical)
         require(not manifest.read(1), f"Trailing SHA-256 records in {manifest_path}")
     require((logical, files) == (branch.logical, branch.files), f"Wrong inventory in {directory}")
     return (logical, files, branch.directories + 1, extras, mode_differences, mtime_differences,
@@ -167,14 +176,27 @@ def verify_tree(root, metadata, state, plan):
     listing(saves, {f"save-{row['wave']:05d}.bin" for row in state["waves"]})
     totals = [0] * 8
     modes_by_copy = {"finder": 0, "rsync": 0}
-    start = time.monotonic()
+    start = last_report = time.monotonic()
+    report_lock = Lock()
+
+    def progress(wave, branch, verified_bytes):
+        nonlocal last_report
+        if time.monotonic() - last_report < PROGRESS_INTERVAL:
+            return
+        with report_lock:
+            now = time.monotonic()
+            if now - last_report >= PROGRESS_INTERVAL:
+                print(f"{PROGRESS_PREFIX}wave {wave}, {branch}, {verified_bytes} branch bytes verified",
+                      flush=True)
+                last_report = now
+
     with ThreadPoolExecutor(max_workers=4) as readers:
         for row, branches in zip(state["waves"], plan):
             saved = saves / f"save-{row['wave']:05d}.bin"
             actual, _ = read_file(saved, APP_SIZE)
             require(actual.hex() == row["app_sha256"], f"Wrong SHA-256 for {saved}")
             results = readers.map(lambda branch: verify_branch(root, metadata, row, branch,
-                                                               state["config"]["seed"]), branches)
+                                                               state["config"]["seed"], progress), branches)
             for branch, result in zip(branches, results):
                 modes_by_copy["finder" if branch.finder else "rsync"] += result[4]
                 totals = [total + count for total, count in zip(totals, result)]
@@ -232,6 +254,7 @@ def verify_guest(allow_metadata_differences):
             root = Path(run("zfs", "get", "-H", "-o", "value", "mountpoint", pool).strip())
             require(root.is_relative_to(Path(temporary)), "Unexpected mount path")
             require_readonly(root)
+            print(f"{PROGRESS_PREFIX}pool mounted; verifying payload", flush=True)
             differences = verify_tree(root, metadata, state, plan)
             status = run("zpool", "status", "-P", pool)
             print(status, end="", flush=True)
@@ -329,18 +352,39 @@ def build_guest(work, fixture, plan, initramfs, allow_metadata_differences):
     return runner, ramdisk
 
 
-def boot_guest(runner, kernel, ramdisk, share, log):
-    with log.open("x") as output, subprocess.Popen([runner, kernel, ramdisk, share],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace") as guest:
+def boot_guest(runner, kernel, ramdisk, share, log, *, idle_timeout=GUEST_IDLE_TIMEOUT):
+    with log.open("xb") as output, subprocess.Popen([runner, kernel, ramdisk, share],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as guest:
         accepted = stopped = False
+        success = b"Independent OpenZFS scale readback passed"
+        shutdown = b"Guest exit status: 0"
+        progress_markers = (PROGRESS_PREFIX.encode(), b"Verified exported labels for pool ",
+                            b'{"phase": "verified-wave",', b'{"phase": "verified-content",')
+        deadline = time.monotonic() + idle_timeout
+        pending = b""
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
-            for line in guest.stdout:
-                print(line, end="", flush=True)
-                output.write(line)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([guest.stdout], [], [], remaining)[0]:
+                    message = f"Guest made no progress for {idle_timeout:g}s. See {log}"
+                    output.write(f"\nHost watchdog: {message}\n".encode())
+                    raise TimeoutError(message)
+                chunk = os.read(guest.stdout.fileno(), 64 * 1024)
+                if not chunk:
+                    print(decoder.decode(b"", final=True), end="", flush=True)
+                    break
+                output.write(chunk)
                 output.flush()
-                accepted |= line.rstrip() == "Independent OpenZFS scale readback passed"
-                stopped |= line.rstrip() == "Guest exit status: 0"
+                print(decoder.decode(chunk), end="", flush=True)
+                *lines, pending = (pending + chunk).split(b"\n")
+                pending = pending[-4096:]
+                for line in lines:
+                    line = line.rstrip()
+                    accepted |= line == success
+                    stopped |= line == shutdown
+                    if line.startswith(progress_markers) or line in (success, shutdown):
+                        deadline = time.monotonic() + idle_timeout
             require(guest.wait(timeout=30) == 0 and accepted and stopped, f"Guest verification failed. See {log}")
         finally:
             if guest.poll() is None:
@@ -370,13 +414,15 @@ def verify_host(fixture, kernel, initramfs, base, hash_members, allow_metadata_d
                 "Invalid fixture controller lock")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state, plan = checkpoint(fixture)
-        share = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="members.", dir=work)))
+        clones = tempfile.TemporaryDirectory(prefix="members.", dir=work)
+        share = Path(stack.enter_context(clones))
         sources, digests = clone_members(fixture, share, state, stack, hash_members)
         log = work / "guest.log"
         try:
             runner, ramdisk = build_guest(work, fixture, plan, initramfs, allow_metadata_differences)
             boot_guest(runner, kernel, ramdisk, share, log)
         finally:
+            clones.cleanup()
             unchanged = {}
             for name, fd, original in sources:
                 require(identity(os.fstat(fd)) == identity((fixture / name).lstat()) == original,
