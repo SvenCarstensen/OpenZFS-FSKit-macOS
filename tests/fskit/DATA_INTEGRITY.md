@@ -21,6 +21,23 @@ be lost with the enclosure.
    pool GUID and logs. Avoid forced ejection, reinitialization and repeated
    replacement attempts. Use read-only recovery where available.
 
+## Development build 2453
+
+On build 2452 Finder created destination files with mode 0644. The FSKit
+handler rejected its subsequent permission update because the macOS copy
+service ran as root on behalf of the mounting user. Copying APFS files
+with modes 0600 and 0640 reproduced the problem both in normal Finder
+copies and with Finder's exact-copy option. On APFS and with rsync's
+permission-preservation option, the same files retained their modes.
+
+The handler now accepts the copy service's ordinary POSIX mode request.
+The pool worker checks the inode owner and existing protection flags in
+the same mutation that sets the mode. The test compares normal Finder
+copies, exact Finder copies and rsync on APFS and the mounted Lab volume,
+then repeats the Lab comparisons after read-only reimport. It checks both
+modes, timestamps, data, FinderInfo and resource forks.
+[Finder mode regression](test_signed_finder_modes.py)
+
 ## Development build 2452
 
 On a signed, separately mounted four-member RAIDZ1 laboratory pool, the
