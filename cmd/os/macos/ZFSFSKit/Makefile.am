@@ -227,6 +227,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_signed_archive.py tests/fskit/test_signed_volume_label.py \
 	tests/fskit/test_upstream_recovery.py tests/fskit/UPSTREAM_RECOVERY.md \
 	tests/fskit/test_signed_copy_workload.py tests/fskit/test_signed_enospc.py \
+	tests/fskit/test_signed_scale_workload.py tests/fskit/test_signed_finder_modes.py \
 	tests/fskit/test_signed_menu_recovery.py tests/fskit/test_signed_menu_recovery.swift \
 	tests/fskit/test_signed_posix_sync.py tests/fskit/test_signed_live_scrub.py \
 	tests/fskit/test_mac_metadata.py tests/fskit/test_mac_restore.py \

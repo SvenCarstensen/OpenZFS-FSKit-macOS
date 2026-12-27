@@ -645,6 +645,50 @@ check its publication receipts. On success the test removes its fixtures. On
 failure it reports the retained fixtures and any helper still running. Use
 `--work-dir` to select another private APFS workspace.
 
+## Optional signed Lab copy qualification
+
+Use the enabled `zfslab` app and an existing test directory on a writable
+external APFS data volume. Set `app` and `work` to those paths. The test owns
+four newly created, reserved image files and uses the private Lab App Group.
+It requires 120 GiB of free space beyond the image reservation and staging
+budget. Start with the small pilot and check its measured ZFS space use
+before choosing the image size for a larger run.
+
+```sh
+python3 -B tests/fskit/test_signed_scale_workload.py "$app" --work-dir "$work" \
+  --logical-bytes 1233333333 --objects 2000 --waves 1 --member-mib 768 --keep-pool
+
+python3 -B tests/fskit/test_signed_scale_workload.py "$app" --work-dir "$work" \
+  --logical-bytes 1480000000000 --objects 2400000 --waves 300 --member-mib 108544 \
+  --finder-percent 5 --rsync-jobs 3 --keep-pool
+```
+
+The configured object count includes the copied regular files and directories.
+Finder and rsync copy ordinary, fully materialized files while a separate
+writer saves through `fsync` and atomic rename. Unique deterministic data tiles
+and high-entropy blocks keep data reproducible and allow ZFS to compress the
+fixture. The report includes logical file bytes, ZFS block accounting and APFS
+reservation separately. Sources are staged in waves below 8 GiB. One read-only
+reimport reads the entire retained inventory and checks SHA-256, POSIX file mode
+and modification time. A file in every branch also has byte-for-byte checks
+for FinderInfo and a nonempty resource fork. Metadata mismatches are counted
+by copy method and the test returns a failure after reading every data file.
+
+Send the controller `SIGINT` or `SIGTERM` for a controlled pause at a wave
+boundary. Its output gives the fixture path for `--resume "$fixture"`. Use the
+same app and work directory. `--verify-only --resume "$fixture"` verifies the
+committed inventory of an exported fixture. Writable resume requires a completed
+checkpoint or a wave interrupted during source preparation. If the checkpoint
+shows a pending copy, cancel or wait for Finder, use a normal unmount and
+test-service export, then check the committed prefix with `--verify-only`.
+
+The two-file mode check reproduces Finder's default and exact-copy behavior
+and rsync's metadata preservation on APFS and the signed Lab app.
+
+```sh
+python3 -B tests/fskit/test_signed_finder_modes.py "$app" --work-dir "$work"
+```
+
 ## Coverage limits
 
 The callback tests invoke FSKit directly. The in-process volume test
