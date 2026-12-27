@@ -913,7 +913,8 @@ static void
 test_mount(BOOL readOnly)
 {
 	ZFSFileSystem *fs = [ZFSFileSystem new];
-	NSURL *url = [NSURL URLWithString:@"zfs://localhost/fskit_lab"];
+	NSURL *url = [NSURL URLWithString:readOnly ? @"zfs://localhost/fskit_lab" :
+	    @"zfs://localhost/fskit_lab?mount=EB8B2415-849B-4D47-91BD-0634F1F28C39"];
 	FSGenericURLResource *resource = [[FSGenericURLResource alloc] initWithURL:url];
 	TestOptions *options = [TestOptions new];
 	options.taskOptions = readOnly ? @[@"-o", @"ro"] : @[];

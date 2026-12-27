@@ -441,13 +441,13 @@ need to survive a copy. [Comparison details](cmd/os/macos/ZFSFSKit/installer/REA
 
 ### Restore a macOS directory tree with its permissions
 
-Before a direct Finder or rsync copy, select **macOS archives → Check permissions before copying** in the menu bar, or inspect the original from the command line.
+Before a direct Finder or rsync copy, select **macOS archives → Check source before copying** in the menu bar, or inspect the original from the command line.
 
 ```sh
 zfs-fskit archive check-source "/path/to/original"
 ```
 
-The check counts entries with native ACLs, owners or groups different from the mounting user, special mode bits, BSD flags that require deferred restoration or are unsupported, and regular files with resource forks of 256 KiB or more. It also counts other extended attributes larger than the native 64 KiB limit. It reports unreadable entries, skipped subtrees and volumes that ignore ownership. It reads metadata without following symlinks or crossing mount points. Exit status 1 means the scan found a limitation or could not verify the source. Use `zfs-fskit compare` after copying to check the resulting data and metadata.
+The check reports native ACLs, owners or groups different from the mounting user, special mode bits, BSD flags requiring special handling, special files, and resource forks of 256 KiB or more. It checks extended-attribute names against the mount's native list even for small values, and reports incompatible values and known size limits. macOS can store some non-native attributes using `._` AppleDouble companions. Use `zfs-fskit compare` to verify the transfer and the attributes visible at the destination. The scan reports macOS-managed provenance separately and exits with status 1 for a detected copy limit or incomplete inspection. It stays on the source filesystem and inspects symbolic links themselves. Unreadable entries, nested mounts and ignored ownership are reported.
 
 Build 2443 can store a directory from a native macOS source as an Apple Archive on a mounted pool. Select a new archive outside the source tree. Use a new destination directory on an ACL-capable filesystem for restore. The CLI returns success after comparing the archive manifest with the restored tree.
 
@@ -456,11 +456,11 @@ zfs-fskit archive create "/path/to/original" "/Volumes/POOL/Documents.aar"
 zfs-fskit archive restore "/Volumes/POOL/Documents.aar" "/path/to/new-restore"
 ```
 
-The example restores the original directory as `/path/to/new-restore/original`. Its enclosing directory is private so the original root can carry an immutable flag or an ACL that denies deletion. The archive carries numeric owners and groups, POSIX modes, ACLs, BSD flags, xattrs, data forks, hard links and symbolic links.
+The example restores the original directory as `/path/to/new-restore/original`. Its enclosing directory is private so the original root can carry an immutable flag or an ACL that denies deletion. The archive carries numeric owners and groups, POSIX modes, ACLs, BSD flags, creation and modification times, xattrs, data forks, hard links and symbolic links. Archive creation refuses special files and nested mounts. Archive a nested volume separately from its own root.
 
 Build 2445 restores all hard-link names before it reapplies immutable or append-only flags. It verifies the staged tree against the archive before publication. This also applies to archives created with build 2444.
 
-Use the FSKit CLI to restore the supplementary symlink permission record. It stores each link's permissions independently of its target. An archive can hold up to 256 MiB of these records. A larger inventory fails during capture. Creation stays on the source filesystem.
+Use the FSKit CLI to restore the supplementary symlink permission record. It stores each link's permissions independently of its target. An archive can hold up to 256 MiB of these records. A larger inventory fails during capture.
 
 Use a stable original and a trusted archive. macOS must permit each ownership and permission change. Use volumes with ownership enabled to preserve distinctions between users. A restore failure reports the staging directory for inspection. ACL identities on the destination Mac must represent the intended principals.
 

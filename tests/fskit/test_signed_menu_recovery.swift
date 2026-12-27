@@ -76,6 +76,46 @@ private struct LabRecovery {
                                     currentRecord: checkedRecord, catalog: catalog, connect: connect)
     }
 
+    func publish() throws {
+        _ = try checkedRecord()
+        let lock = try BootPlan(record).openPoolLock()
+        defer { close(lock) }
+        guard try BootPlan.lockIfAvailable(lock), try mounts().isEmpty, try Catalog.exportPending(record) else {
+            throw PoolFailure("Lab mount preparation")
+        }
+        let source = try Catalog.beginMount(record, scheme: scheme)
+        let volume = try mount(source)
+        try FileHandle.standardOutput.write(contentsOf: Data((volume.path + "\n").utf8))
+        // Stop here until the test kills this worker, or allow it to cover a
+        // second crash after the exact mount identity has been recorded.
+        if readLine() == "remember" {
+            try Catalog.rememberMount(record, volume: volume, source: source)
+            try FileHandle.standardOutput.write(contentsOf: Data("remembered\n".utf8))
+            _ = readLine()
+        }
+    }
+
+    func delayedSource() throws {
+        _ = try checkedRecord()
+        let lock = try BootPlan(record).openPoolLock()
+        defer { close(lock) }
+        guard try BootPlan.lockIfAvailable(lock), try mounts().isEmpty else { throw PoolFailure("Lab mount preparation") }
+        let source = try Catalog.beginMount(record, scheme: scheme)
+        // Inject the earlier clean-export observation while the fixture's
+        // private backend stays available to publish a real FSKit mount later.
+        try Session(tools: .installed, record: record).completeExport(attached: nil, listMounts: mounts)
+        try FileHandle.standardOutput.write(contentsOf: Data((source + "\n").utf8))
+    }
+
+    private func mount(_ source: String) throws -> Mounted {
+        let path = try command(activator, ["mount", source]).trimmingCharacters(in: .newlines)
+        let volumes = try mounts()
+        guard path == "/Volumes/\(record.pool)", volumes.count == 1, let volume = volumes.first,
+              volume.path == path, volume.pool == record.pool, !volume.readOnly,
+              volume.identity.source == source else { throw PoolFailure("The Lab mount did not retain its tagged resource URL") }
+        return volume
+    }
+
     private func command(_ executable: URL, _ args: [String]) throws -> String {
         let task = Session.poolService(), output = Pipe()
         task.executableURL = executable
@@ -125,20 +165,17 @@ private struct LabRecovery {
             guard service.isRunning, ProcessInfo.processInfo.systemUptime < deadline else { throw PoolFailure(log.path) }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        let path = try command(activator, ["mount", url]).trimmingCharacters(in: .newlines)
-        let volumes = try mounts()
-        guard path == "/Volumes/\(record.pool)", volumes.count == 1, let volume = volumes.first,
-              volume.path == path, volume.pool == record.pool else { throw PoolFailure("The recovered Lab mount changed") }
-        try Catalog.rememberMount(record, volume: volume)
-        try FileHandle.standardOutput.write(contentsOf: Data((path + "\n").utf8))
+        let source = try Catalog.beginMount(record, scheme: scheme)
+        let volume = try mount(source)
+        try Catalog.rememberMount(record, volume: volume, source: source)
+        try FileHandle.standardOutput.write(contentsOf: Data((volume.path + "\n").utf8))
         _ = FileHandle.standardInput.readDataToEndOfFile()
         try volume.eject()
         guard try mounts().isEmpty else { throw PoolFailure("The recovered Lab mount is still present") }
         service.terminate()
         service.waitUntilExit()
         guard service.terminationReason == .exit, service.terminationStatus == 0 else { throw PoolFailure(log.path) }
-        try Catalog.clearExportPending(record)
-        Catalog.clearMountReceipt(record)
+        try Session(tools: .installed, record: record).completeExport(attached: volume, listMounts: mounts)
     }
 }
 
@@ -152,6 +189,8 @@ struct SignedMenuRecovery {
             let fixture = try LabRecovery(Array(args.dropFirst()))
             switch action {
             case "prepare", "remember": try fixture.prepare(action)
+            case "publish": try fixture.publish()
+            case "delayed-source": try fixture.delayedSource()
             case "recover": try fixture.recover()
             default: throw PoolFailure("Lab recovery action")
             }

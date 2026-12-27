@@ -93,7 +93,7 @@ before running `zfs-fskit-files`.
 Use the installed menu's **Rebuild on replacement drive…** action or the
 installed `zfs-fskit` command for a registered, exported disk pool. The
 workflow requires one missing member, three healthy survivors and a new
-dedicated GPT partition. The original GPT partition UUID must be absent
+dedicated GPT partition for a four-member RAIDZ1 pool. The original GPT partition UUID must be absent
 from the live IORegistry. The replacement needs its own unused GPT UUID
 and at least the registered size of the failed partition. Its ZFS label and
 filesystem header areas must be zeroed.
@@ -136,10 +136,13 @@ zfs-fskit zpool replace POOL OLD_UUID NEW_UUID --finalize
 ```
 
 Finalization requires a healthy four-member reimport and a completed,
-error-free scrub. An interruption that leaves an in-progress replacement
-on disk falls outside this workflow. The blank-target checks reject a
-partly written replacement, and an in-progress ZFS replacement topology
-can prevent ordinary imports.
+error-free scrub. If a replacement is still in progress, keep the same
+survivors, replacement partition and local recovery journal. Leave the old
+partition disconnected. Run the original preview with the same UUIDs, then
+repeat it with `--confirm-replace` after a successful preview. The service
+uses the recorded replacement and resumes the resilver or runs the remaining
+verification scrub. If the read-only preview rejects the member identities
+or the pool state, preserve the media and journal for inspection.
 
 ## Destroy a pool
 
@@ -195,6 +198,23 @@ verified read-only access with a missing member, a read-only replacement
 plan, native resilver onto a fifth image, a clean scrub and payload readback
 after full reimport. It also checked that rejected operations left image
 digests intact and that normal import refused the destroyed test pool.
-Physical drive swaps and destruction were outside these tests. The
+The separate CLI regression runs a native resilver on five disposable HDI
+images, stops its own pool service while resilvering, and retries with the
+same UUIDs and the same journal. It requires a completed scrub and read-only
+reimport before publishing the replacement registration. A separate
+read-only session compares every test file against its SHA-256 manifest.
+Run with matching in-tree tools or a signed app bundle.
+
+```sh
+python3 -B tests/fskit/test_rebuild_resume.py
+python3 -B tests/fskit/test_rebuild_resume.py --signed-app "$CANDIDATE_APP"
+```
+
+The runner compiles the CLI with its existing test configuration to use a
+private registry and broker adapter. Signed mode uses the packaged broker,
+pool service and file CLI. The test uses a private socket and leaves the
+installed app and system helper untouched.
+
+Physical drive swaps and destruction were outside the HDI tests. The
 [verification summary](README.md) lists the separate physical checks and
 coverage limits.

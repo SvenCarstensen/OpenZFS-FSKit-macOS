@@ -269,7 +269,6 @@ enum Request {
                 try session.note("mount", "running")
                 do {
                     try session.connect(manualStartup: send)
-                    try session.note("mount", "done")
                 } catch {
                     session.noteFailure(error)
                     throw error
@@ -294,13 +293,15 @@ enum Request {
               BootPlan.eligible(row, record: record, pending: current.pending[record.pool], reconnecting: true) else {
             throw failure
         }
-        if let volume = row.mount {
+        if let volume = try Mounted.all(scheme: scheme).first {
             try Tools.withIdleEndpoint(endpointHelper) {
                 let mounts = try Mounted.all(scheme: scheme)
-                guard try currentRecord() == record, mounts == [volume],
+                guard try currentRecord() == record, mounts.count == 1, let latest = mounts.first,
+                      latest.identity.sameVolume(as: volume.identity),
                       Catalog.interruptedMount(record, mounts: mounts) else { throw failure }
-                try volume.ejectInterrupted()
+                try latest.ejectInterrupted()
                 guard try Mounted.all(scheme: scheme).isEmpty else { throw failure }
+                Catalog.clearMountReceipt(record, volume: latest)
             }
         }
         guard try Mounted.all(scheme: scheme).isEmpty else { throw failure }

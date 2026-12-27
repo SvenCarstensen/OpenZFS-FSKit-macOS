@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2451) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2452) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -212,7 +212,7 @@ archive and choose a new output path. The app uses the same verified archive
 workflow as the CLI. **Finder metadata and permissions…** lists the mounted
 volume’s ACL and resource-fork limits.
 
-Choose **macOS archives → Check permissions before copying** to inspect the original folder. The CLI equivalent is `zfs-fskit archive check-source SOURCE_DIR`. It reports native ACLs, ownership and mode restrictions, BSD flags requiring special handling, oversize attributes, and entries it could not inspect.
+Choose **macOS archives → Check source before copying** to inspect the original folder. The CLI equivalent is `zfs-fskit archive check-source SOURCE_DIR`. It reports native ACLs, ownership and mode restrictions, BSD flags requiring special handling, special files, and entries it could not inspect. It also checks for extended attributes outside the mount's native list, incompatible values, and known size limits. The menu shows example paths and the command reports all detected paths. macOS manages provenance separately. Run `zfs-fskit compare SOURCE_DIR DESTINATION_DIR` after copying to verify the result.
 
 Use `zfs-fskit archive create SOURCE_DIR NEW_ARCHIVE` to capture the original directory into a new archive. Use `zfs-fskit archive restore TRUSTED_ARCHIVE NEW_DIR` to restore the source directory under its original name inside `NEW_DIR` on a native volume. The enclosing directory is private. Both operations verify the Apple Archive manifest and require a new destination. Keep the original until the restored permissions and file data have been verified. See the [permission and identity requirements](../../../../../README.md#restore-a-macos-directory-tree-with-its-permissions).
 
@@ -221,6 +221,9 @@ have ownership enabled. Use the original on an ACL-capable filesystem such
 as APFS, which also supports restoring native macOS ACLs. A mounted OpenZFS
 pool can store the `.aar` file. Capture from the original because FSKit cannot
 expose native macOS ACLs from a directory on the pool.
+Archive creation supports directories, regular files, hard links and symbolic
+links. It refuses special files and nested mounts. Archive each nested volume
+from its own root if its contents are needed.
 
 Build 2444 synchronizes the staged data and the final directory entry. On a
 mounted OpenZFS destination it requires an acknowledgment from the active pool

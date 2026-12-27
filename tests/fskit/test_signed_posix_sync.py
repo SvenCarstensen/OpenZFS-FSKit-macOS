@@ -50,6 +50,9 @@ class SyncFixture(Fixture):
     def seed_protection(self):
         pass
 
+    def request_mount(self, read_only):
+        return command(self.host, "mount", self.url, *(["ro"] if read_only else [])).removesuffix(b"\n")
+
     def start_mount(self, read_only=False, log_name=None):
         self.require_absent()
         stale = self.bound_socket if self.crashed and read_only else None
@@ -75,7 +78,7 @@ class SyncFixture(Fixture):
             require(not os.path.samestat(self.bound_socket, stale),
                     "The read-only service did not replace the crashed writer's socket.")
         self.require_absent()
-        target = command(self.host, "mount", self.url, *(["ro"] if read_only else [])).removesuffix(b"\n")
+        target = self.request_mount(read_only)
         require(re.fullmatch(rb"/Volumes/fskit_smoke_[0-9a-f]{24}", target)
                 and target == os.fsencode(f"/Volumes/{self.pool}"),
                 "The host did not report this fixture's private mount path.")

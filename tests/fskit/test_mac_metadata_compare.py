@@ -7,6 +7,7 @@ import ctypes
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,15 @@ def times(path, *, birth_time=TIME, modified=TIME):
     os.utime(path, ns=(TIME, modified), follow_symlinks=False)
 
 
+def birth_time_ns(path):
+    attrs = AttrList(bitmapcount=5, common=CRTIME)
+    # getattrlist aligns attributes on 4-byte boundaries after the byte count.
+    value = ctypes.create_string_buffer(20)
+    checked(LIBC.getattrlist(os.fsencode(path), ctypes.byref(attrs), value, ctypes.sizeof(value), NOFOLLOW))
+    seconds, nanoseconds = struct.unpack_from("=qq", value, 4)
+    return seconds * 1_000_000_000 + nanoseconds
+
+
 def tree(root, native):
     root.mkdir()
     (root / "dir").mkdir()
@@ -78,6 +88,7 @@ def compare(cli, source, destination, status):
 
 
 def exercise(cli, work):
+    os.chown(work, -1, os.getgid())
     source, destination = work / "original", work / "copy"
     native = NativeMetadata()
     tree(source, native)
@@ -95,6 +106,39 @@ def exercise(cli, work):
     clean.mkdir()
     (clean / "only-data").write_bytes(b"copy")
     subprocess.run([cli, "archive", "check-source", clean], check=True, timeout=30)
+    entry = clean / "only-data"
+    native.set_xattr(entry, TEST_ATTR, b"small custom metadata")
+    result = subprocess.run([cli, "archive", "check-source", clean], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1 and '"only-data"\textended attribute "org.openzfs.test" has no native storage' in result.stdout, result
+    result = subprocess.run([cli, "--gui", "archive", "check-source", clean],
+                            capture_output=True, check=True, timeout=30)
+    summary = json.loads(result.stdout)
+    assert summary["nonNativeExtendedAttributes"] == 1 and summary["largeExtendedAttributes"] == 0, summary
+    assert summary["examples"] == ['"only-data"'], summary
+    checked(LIBC.removexattr(os.fsencode(entry), TEST_ATTR, NOFOLLOW))
+    comment = b"com.apple.metadata:kMDItemFinderComment"
+    keywords = b"com.apple.metadata:kMDItemKeywords"
+    native.set_xattr(entry, comment, b"c" * 32768)
+    native.set_xattr(entry, keywords, b"k" * 32768)
+    result = subprocess.run([cli, "--gui", "archive", "check-source", clean],
+                            capture_output=True, check=True, timeout=30)
+    summary = json.loads(result.stdout)
+    assert (summary["nonNativeExtendedAttributes"], summary["largeExtendedAttributes"],
+            summary["oversizedNativeAttributeSets"]) == (0, 0, 1), summary
+    checked(LIBC.removexattr(os.fsencode(entry), comment, NOFOLLOW))
+    checked(LIBC.removexattr(os.fsencode(entry), keywords, NOFOLLOW))
+    native.set_xattr(entry, comment, b"c" * 65470)
+    result = subprocess.run([cli, "--gui", "archive", "check-source", clean],
+                            capture_output=True, check=True, timeout=30)
+    summary = json.loads(result.stdout)
+    assert (summary["largeExtendedAttributes"], summary["oversizedNativeAttributeSets"]) == (0, 1), summary
+    checked(LIBC.removexattr(os.fsencode(entry), comment, NOFOLLOW))
+    os.mkfifo(clean / "pipe")
+    result = subprocess.run([cli, "--gui", "archive", "check-source", clean],
+                            capture_output=True, check=True, timeout=30)
+    summary = json.loads(result.stdout)
+    assert (summary["specialFiles"], summary["unchecked"]) == (1, 0), summary
+    (clean / "pipe").unlink()
     for length in (262143, 262144):
         native.set_xattr(clean / "only-data", RESOURCE_FORK, b"r" * length)
         result = subprocess.run([cli, "archive", "check-source", clean], capture_output=True, text=True)
@@ -104,10 +148,9 @@ def exercise(cli, work):
                              capture_output=True, check=True, timeout=30)
     summary = json.loads(limited.stdout)
     assert summary["entries"] == 3 and summary["nativeACLs"] == 0, summary
-    entry = clean / "only-data"
     entry.chmod(0o4755)
     os.chflags(entry, stat.UF_OPAQUE)
-    native.set_xattr(entry, b"com.apple.metadata:kMDItemFinderComment", b"x" * 65537)
+    native.set_xattr(entry, comment, b"x" * 65537)
     result = subprocess.run([cli, "--gui", "archive", "check-source", clean],
                             capture_output=True, check=True, timeout=30)
     summary = json.loads(result.stdout)
@@ -128,7 +171,7 @@ def exercise(cli, work):
     native.set_xattr(destination / "file", FINDER_INFO, b"BINAtxtt" + bytes(24))
     native.set_xattr(destination / "file", RESOURCE_FORK, FORK[:-1] + b"!")
     native.set_xattr(destination / "file", TEST_ATTR, b"other value")
-    (destination / "file").chmod(0o600)
+    (destination / "file").chmod(0o640)
     os.chflags(destination / "file", stat.UF_NODUMP)
     times(destination / "file", birth_time=TIME + 1, modified=TIME + 2)
     subprocess.run(["/bin/chmod", "-N", destination / "file", destination / "missing-acl"], check=True)

@@ -144,14 +144,19 @@ enum MacLinkPermissions {
             guard validComponent(name) else { throw LinkPermissionsError("Invalid directory entry name.") }
             try withName(name) { component in
                 let info = try attributes(fd, component)
-                // Match Apple Archive's -x. A link pointing to a mounted
-                // filesystem still belongs to the device of the link inode.
-                guard info.st_dev == device else { return }
                 let kind = info.st_mode & S_IFMT
-                guard kind == S_IFDIR || kind == S_IFLNK else { return }
                 var path = prefix
                 if !path.isEmpty { path.append(0x2f) }
                 path.append(name)
+                // Refuse to publish a tree that silently excludes a mount or a
+                // special file. A symbolic link itself stays on this device.
+                guard info.st_dev == device else {
+                    throw LinkPermissionsError("Archive a nested mount separately at \(display(path)).")
+                }
+                guard kind == S_IFDIR || kind == S_IFLNK || kind == S_IFREG else {
+                    throw LinkPermissionsError("The archive cannot preserve the special file at \(display(path)).")
+                }
+                if kind == S_IFREG { return }
                 guard path.count <= pathLimit else {
                     throw LinkPermissionsError("A symbolic link manifest path is too long.")
                 }
@@ -426,8 +431,12 @@ enum MacLinkPermissions {
     }
 
     private static func changed(_ path: Data) -> LinkPermissionsError {
+        LinkPermissionsError("Symbolic link manifest mismatch at \(display(path)).")
+    }
+
+    private static func display(_ path: Data) -> String {
         let name = path.isEmpty ? "." : String(decoding: path, as: UTF8.self)
-        return LinkPermissionsError("Symbolic link manifest mismatch at \(String(reflecting: name)).")
+        return String(reflecting: name)
     }
 
     private static func invalidManifest() -> LinkPermissionsError {

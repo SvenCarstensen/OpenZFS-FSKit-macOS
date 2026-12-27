@@ -353,23 +353,60 @@ struct BootPlan: Sendable {
         }
     }
 
+    static func verifyMountedService(_ volume: Mounted, mounts: () throws -> [Mounted] = { try Mounted.all() },
+                                     status: () throws -> Void, pause: (TimeInterval) -> Void = Thread.sleep(forTimeInterval:)) throws -> Mounted {
+        func currentMount() throws -> Mounted {
+            let current = try mounts()
+            guard current.count == 1, let latest = current.first,
+                  latest.identity.sameVolume(as: volume.identity) else { throw PoolFailure("Mount changed") }
+            return latest
+        }
+
+        let delays: [TimeInterval] = [0.05, 0.1, 0.2, 0.4]
+        for attempt in 0...delays.count {
+            _ = try currentMount()
+            do {
+                try status()
+            } catch {
+                let retryable = [EBUSY, EAGAIN, EINTR].contains { code in
+                    if let posix = error as? POSIXError { return posix.code.rawValue == code }
+                    guard let process = error as? GUIProcessError, process.status == 1 else { return false }
+                    return process.reason.split(whereSeparator: \.isNewline).contains {
+                        $0.hasPrefix("live-status: ") && $0.hasSuffix(" (\(code))")
+                    }
+                }
+                guard retryable, attempt < delays.count else { throw error }
+                pause(delays[attempt])
+                continue
+            }
+            return try currentMount()
+        }
+        throw PoolFailure("OpenZFS – live status")
+    }
+
     func reconnectAndWait() throws -> Mounted {
         guard installed else { throw PoolFailure("OpenZFS – startup selection changed") }
         let requested = Date()
         let mounts = try Mounted.all()
         if let volume = mounts.first(where: { $0.pool == record.pool }),
-           !Catalog.interruptedMount(record, mounts: mounts) { return volume }
+           !Catalog.interruptedMount(record, mounts: mounts) {
+            return try Self.verifyMountedService(volume) { _ = try Tools.installed.liveStatus(record) }
+        }
         try reconnect()
         // The login worker can wait for external drives for up to 210 seconds.
         let deadline = ProcessInfo.processInfo.systemUptime + 220
         var retry = Retry()
         repeat {
-            if let volume = try Mounted.all().first(where: { $0.pool == record.pool }) {
+            let current = try Mounted.all()
+            if current.count == 1, let volume = current.first, volume.pool == record.pool,
+               !Catalog.interruptedMount(record, mounts: current),
+               (try? Tools.installed.liveStatus(record)) != nil, try Mounted.all() == current {
                 return volume
             }
             if let event = try? Catalog.read(Catalog.statusFile(record.pool), as: Activity.self),
-               event.guid == record.guid, event.operation == "mount",
-               event.timestamp >= requested, event.state == "failed" { break }
+               event.guid == record.guid, event.timestamp >= requested,
+               (event.operation == "mount" && event.state == "failed") ||
+               (event.operation == "export" && ["done", "failed"].contains(event.state)) { break }
             let delay = retry.delay(remaining: deadline - ProcessInfo.processInfo.systemUptime)
             guard delay > 0 else { break }
             Thread.sleep(forTimeInterval: delay)
@@ -561,7 +598,6 @@ struct BootPlan: Sendable {
                             log.notice("FSKit extension and read-only pool checks ready elapsed_ms=\(elapsed, privacy: .public)")
                             try session.note("mount", "running")
                             try session.connect(startup: startup)
-                            try session.note("mount", "done")
                             return
                         } catch is Session.StartupMediaUnavailable {
                             log.notice("An approved drive became unavailable during the read-only status check")

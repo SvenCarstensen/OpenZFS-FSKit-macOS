@@ -31,6 +31,7 @@ extern int NSExtensionMain(int argc, char *argv[]);
 #include <sys/fskit_posix.h>
 
 #import "ZFSVolume.h"
+#import "MountURL.h"
 
 /* ---- ZFSFileSystem ---- */
 
@@ -75,7 +76,7 @@ pool_from_resource(FSResource *resource)
 		    [parts.scheme caseInsensitiveCompare:@"zfs"] != NSOrderedSame ||
 		    [parts.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame ||
 		    parts.port != nil || parts.user != nil || parts.password != nil ||
-		    parts.query != nil || parts.fragment != nil ||
+		    !zfs_mount_url_query_valid(parts) ||
 		    ![parts.path hasPrefix:@"/"])
 			return (nil);
 		NSString *pool = [parts.path substringFromIndex:1];

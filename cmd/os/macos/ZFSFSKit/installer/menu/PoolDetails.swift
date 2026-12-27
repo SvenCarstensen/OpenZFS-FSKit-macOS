@@ -76,7 +76,9 @@ struct PoolDetails: View {
             return Status(title: word("Austausch offen", "Replacement pending", "Remplacement en attente", "Sustitución pendiente"),
                           icon: "arrow.triangle.2.circlepath", color: .orange)
         }
-        if row.interruptedMount { return Status(title: row.status, icon: "exclamationmark.triangle.fill", color: .orange) }
+        if row.interruptedMount || row.activity?.exportUnconfirmed == true {
+            return Status(title: row.status, icon: "exclamationmark.triangle.fill", color: .orange)
+        }
         if row.warning || live?.healthy == false { return Status(title: word("Prüfung erforderlich", "Check required", "Vérification nécessaire", "Se necesita revisión"), icon: "exclamationmark.triangle.fill", color: .orange) }
         if row.mount?.readOnly == true { return Status(title: row.status, icon: "lock.fill", color: .orange) }
         if online {

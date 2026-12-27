@@ -8,8 +8,8 @@ import uuid
 from zlib import crc32
 
 
-def fixture(path: Path):
-    sectors = 192 * 2048
+def fixture(path: Path, size_mib=192):
+    sectors = size_mib * 2048
     partition = uuid.uuid4()
     guid = uuid.uuid4()
     table = bytearray(128 * 128)

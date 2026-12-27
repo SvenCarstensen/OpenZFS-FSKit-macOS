@@ -14,6 +14,7 @@ from urllib.parse import quote
 import uuid
 
 from test_mac_metadata import NativeMetadata, chmod_ace, FINDER_INFO, RESOURCE_FORK
+from test_mac_metadata_compare import TIME, birth_time_ns, times
 from test_mac_permissions import alternate_group
 
 
@@ -437,6 +438,8 @@ def main():
         native.set_xattr(document, FINDER_INFO, b"TEXTttxt"+bytes(24))
         # Cover the archive path for a fork larger than the file RPC limit.
         native.set_xattr(document, RESOURCE_FORK, bytes(range(251)) * 4300)
+        custom_attribute = b"org.openzfs.archive.test"
+        native.set_xattr(document, custom_attribute, b"small non-native metadata")
         os.link(document, source / "alias")
         make_symlink_with_acl(native, source / "symbolic", "Dir/Développement")
         dangling = source / "dangling"
@@ -450,12 +453,22 @@ def main():
         locked = source / "locked"
         locked.write_bytes(b"immutable file fixture\n")
         os.chflags(locked, stat.UF_IMMUTABLE)
+        for entry in (document, dangling, groupdir):
+            times(entry, birth_time=TIME + 1, modified=TIME + 2)
 
         def run(*args, fail=False):
             proc = subprocess.run([cli, "archive", *args], capture_output=True, text=True,
                                   errors="replace", timeout=60, env={**os.environ, "LC_ALL": "C"})
             assert (proc.returncode != 0) == fail, (args, proc.returncode, proc.stdout, proc.stderr)
             return proc
+
+        special = root / "Special"
+        special.mkdir(mode=0o700)
+        os.mkfifo(special / "named pipe")
+        rejected_special = output / "Special.aar"
+        result = run("create", special, rejected_special, fail=True)
+        assert 'special file at "named pipe"' in result.stderr, result.stderr
+        assert not rejected_special.exists()
 
         chmod_ace(source, 0, "everyone deny delete")
         os.chflags(source, stat.UF_IMMUTABLE)
@@ -474,6 +487,11 @@ def main():
         assert {path.name for path in target.iterdir()} == {source.name}
         contents = target / source.name
         verify_tree(native, source, contents)
+        assert native.xattr(contents / "Dir" / document.name, custom_attribute) == b"small non-native metadata"
+        for rel in (Path("Dir") / document.name, Path("dangling"), Path("Dir")):
+            restored = contents / rel
+            actual_times = birth_time_ns(restored), restored.lstat().st_mtime_ns
+            assert actual_times == (TIME + 1, TIME + 2), (rel, actual_times)
         assert native.acl(document) is not None
         assert (contents / "alias").stat().st_ino == (contents / "Dir" / document.name).stat().st_ino
         assert (contents / "alias").stat().st_nlink == 2

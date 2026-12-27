@@ -48,7 +48,9 @@ def digest(path):
 
 class ScopedStatFS(StatFS):
     def has_pool_source(self, pool):
-        return (self.source == f"{self.scheme}://localhost/{pool}".encode()
+        plain = f"{self.scheme}://localhost/{pool}".encode()
+        token = rb"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}"
+        return (self.source == plain or re.fullmatch(re.escape(plain) + rb"\?mount=" + token, self.source) is not None
                 or (self.fstype == self.scheme.encode() and self.source == pool.encode()))
 
 

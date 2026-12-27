@@ -284,12 +284,15 @@ check_urls(void)
 {
 	assert([pool_in_url(resource_url(@"Test-Pool_1.2: A")) isEqualToString:@"Test-Pool_1.2: A"]);
 	assert([pool_in_url([NSURL URLWithString:@"ZFS://LOCALHOST/Tank"]) isEqualToString:@"Tank"]);
+	assert([pool_in_url([NSURL URLWithString:@"zfs://localhost/Tank?mount=EB8B2415-849B-4D47-91BD-0634F1F28C39"])
+	    isEqualToString:@"Tank"]);
 	assert(resource_url(@"1pool") == nil);
 	assert(resource_url(@"mirror") == nil);
 	assert(resource_url([@"x" stringByPaddingToLength:240 withString:@"z" startingAtIndex:0]) == nil);
 	for (NSString *invalid in @[@"zfs://localhost", @"https://localhost/Tank", @"zfs://example.org/Tank",
 	    @"zfs://localhost.evil/Tank", @"zfs://localhost:23/Tank", @"zfs://localhost:/Tank",
 	    @"zfs://user@localhost/Tank", @"zfs://localhost/Tank?rw", @"zfs://localhost/Tank#part",
+	    @"zfs://localhost/Tank?mount=wrong", @"zfs://localhost/Tank?mount=EB8B2415-849B-4D47-91BD-0634F1F28C39&other=1",
 	    @"zfs://localhost/Tank/Snapshot", @"zfs://localhost/Tank%2fother", @"zfs://localhost/Tank%00"]) {
 		assert(pool_in_url([NSURL URLWithString:invalid]) == nil);
 	}
@@ -751,6 +754,11 @@ check_refresh_finder_cli(void)
 	strlcpy(fixture_mount.f_mntfromname, "zfs://localhost/%50ool", sizeof (fixture_mount.f_mntfromname));
 	assert(refresh_finder_cli("Pool", fixture_path) == 1);
 	assert(finder_insert_requests == changes);
+	strlcpy(fixture_mount.f_mntfromname, "zfs://localhost/Pool?mount=EB8B2415-849B-4D47-91BD-0634F1F28C39",
+	    sizeof (fixture_mount.f_mntfromname));
+	assert(refresh_finder_cli("Pool", fixture_path) == 0);
+	changes++;
+	assert(finder_insert_requests == changes && finder_entries.count == 1);
 	strlcpy(fixture_mount.f_mntfromname, "Pool", sizeof (fixture_mount.f_mntfromname));
 	assert(refresh_finder_cli("Pool", fixture_path) == 0);
 	changes++;

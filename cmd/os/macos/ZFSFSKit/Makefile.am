@@ -18,7 +18,7 @@ check_PROGRAMS = fskit-mutations-test fskit-pool-test fskit-remote-test \
 	fskit-rpc-write-stream-test fskit-taskq-test fskit-endpoint-test
 
 fskit_ui = %D%/ZFSFileSystem.m %D%/ZFSVolume.m %D%/ZFSVolume.h %D%/VolumeLabel.h \
-	%D%/DirectoryRemainder.h \
+	%D%/DirectoryRemainder.h %D%/NativeXattrs.h %D%/MountURL.h \
 	%D%/XattrDiagnostics.h
 fskit_volume_test_SOURCES = $(fskit_ui) $(fskit_engine) $(fskit_client) tests/fskit/test_volume.m
 fskit_volume_test_CPPFLAGS = $(fskit_flags) -DZFS_FSKIT_NO_EXTENSION_MAIN
@@ -32,7 +32,7 @@ fskit_frontend_test_CPPFLAGS = -DFSKIT -DZFS_FSKIT_NO_EXTENSION_MAIN \
 fskit_frontend_test_OBJCFLAGS = -fobjc-arc
 fskit_frontend_test_LDFLAGS = -framework Foundation -framework FSKit
 
-ZFSFSKitActivator_SOURCES = %D%/ZFSFSKitActivator.m $(fskit_client)
+ZFSFSKitActivator_SOURCES = %D%/ZFSFSKitActivator.m %D%/MountURL.h $(fskit_client)
 ZFSFSKitActivator_CPPFLAGS = -I$(srcdir)/%D% -DFSKIT_EXTENSION=1 $(fskit_group)
 ZFSFSKitActivator_CFLAGS = -Wall -Wextra -std=gnu99
 ZFSFSKitActivator_OBJCFLAGS = -fobjc-arc
@@ -223,6 +223,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	scripts/fskit-disks.py tests/fskit/test_disks.py tests/fskit/DISKS.md \
 	tests/fskit/README.md tests/fskit/DATA_INTEGRITY.md \
 	tests/fskit/block_fixture.py tests/fskit/test_virtual_disks.py tests/fskit/test_signed_mount.py \
+	tests/fskit/test_rebuild_resume.py \
 	tests/fskit/test_signed_archive.py tests/fskit/test_signed_volume_label.py \
 	tests/fskit/test_upstream_recovery.py tests/fskit/UPSTREAM_RECOVERY.md \
 	tests/fskit/test_signed_copy_workload.py \
@@ -272,5 +273,6 @@ check-fskit-installer:
 # Separate opt-in because this attaches temporary, unmounted disk images.
 check-fskit-disks: fskit-lab
 	python3 -B $(srcdir)/tests/fskit/test_virtual_disks.py
+	python3 -B $(srcdir)/tests/fskit/test_rebuild_resume.py
 
 endif # BUILD_FSKIT

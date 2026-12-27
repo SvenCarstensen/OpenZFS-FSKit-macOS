@@ -18,6 +18,7 @@
 #endif
 
 #import "VolumeLabel.h"
+#import "MountURL.h"
 
 static NSString *const defaultModuleID = @"org.openzfsonosx.filesystems.zfs.fsext";
 static NSString *const mountEntitlement = @"com.apple.developer.fskit.mount";
@@ -62,7 +63,7 @@ pool_in_url(NSURL *url)
 		return (nil);
 	NSURLComponents *parts = [NSURLComponents componentsWithURL:url
 	    resolvingAgainstBaseURL:NO];
-	if (parts.query != nil || parts.fragment != nil || ![parts.path hasPrefix:@"/"])
+	if (!zfs_mount_url_query_valid(parts) || ![parts.path hasPrefix:@"/"])
 		return (nil);
 	NSString *pool = [parts.path substringFromIndex:1];
 	return (valid_pool(pool) ? pool : nil);
@@ -592,9 +593,15 @@ refresh_finder_cli(const char *pool_name, const char *path)
 		return (1);
 	}
 	struct statfs entry;
-	if (find_mount(url, pool, NULL, &entry) != 0 ||
-	    (strcmp(entry.f_mntfromname, resource_url(pool).absoluteString.UTF8String) != 0 &&
-	    (strcmp(entry.f_fstypename, "zfs") != 0 || strcmp(entry.f_mntfromname, pool.UTF8String) != 0))) {
+	if (find_mount(url, pool, NULL, &entry) != 0) {
+		fputs("No matching FSKit pool at the specified mount path.\n", stderr);
+		return (1);
+	}
+	NSString *source = @(entry.f_mntfromname);
+	NSString *canonical = resource_url(pool).absoluteString;
+	if (![source isEqualToString:canonical] &&
+	    ![source hasPrefix:[canonical stringByAppendingString:@"?mount="]] &&
+	    (strcmp(entry.f_fstypename, "zfs") != 0 || ![source isEqualToString:pool])) {
 		fputs("No matching FSKit pool at the specified mount path.\n", stderr);
 		return (1);
 	}

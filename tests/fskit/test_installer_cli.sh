@@ -580,6 +580,9 @@ zfs list testpool > "$out"
 match $'testpool\t573440\t204800\t/Volumes/FSKit test\t-\t-\t-\t-\t-' "$out"
 zfs list otherpool > "$out"
 match $'otherpool\t-\t-\t/Volumes/Other\t-\t-\t-\t-\t-' "$out"
+tagged_mounts='[{"source":"zfs://localhost/testpool?mount=EB8B2415-849B-4D47-91BD-0634F1F28C39","type":"zfs","path":"/Volumes/FSKit test","flags":0,"extendedFlags":2,"blockSize":4096,"blocks":200,"freeBlocks":60,"availableBlocks":50}]'
+TERRACLI_TEST_MOUNTS="$tagged_mounts" zfs list testpool > "$out"
+match $'testpool\t573440\t204800\t/Volumes/FSKit test\t-\t-\t-\t-\t-' "$out"
 
 menu="$base/.menu"
 activity="$menu/testpool.json"

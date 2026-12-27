@@ -291,7 +291,7 @@ struct RenameOffer: Codable, Sendable {
     func matches(_ row: Row, now: Date = Date()) -> Bool {
         label.pool == record.pool && label.name != record.pool && row.record == record &&
             row.mount == nil && !row.warning && row.missing.isEmpty &&
-            row.activity?.operation == "mount" && row.activity?.state == "done" &&
+            row.activity?.operation == "export" && row.activity?.state == "done" &&
             row.activity?.guid == record.guid && (row.activity?.timestamp ?? .distantPast) >= timestamp &&
             (0...600).contains(now.timeIntervalSince(timestamp))
     }
@@ -321,7 +321,16 @@ struct MountReceipt: Codable, Sendable {
     let record: PoolRecord
     let boot: UUID
     let worker: ProcessIdentity
-    let mount: Mounted.Identity
+    let mount: Mounted.Identity?
+    let source: String?
+
+    init(record: PoolRecord, boot: UUID, worker: ProcessIdentity, mount: Mounted.Identity?, source: String? = nil) {
+        self.record = record
+        self.boot = boot
+        self.worker = worker
+        self.mount = mount
+        self.source = source
+    }
 
     static func bootID() throws -> UUID {
         var bytes = [CChar](repeating: 0, count: 37)
@@ -336,7 +345,12 @@ struct MountReceipt: Codable, Sendable {
     func interrupted(_ record: PoolRecord, mounts: [Mounted], boot: UUID,
                      observe: (Int32) -> ProcessIdentity.Observation = ProcessIdentity.observe) -> Bool {
         guard self.record == record, self.boot == boot, worker.uid == getuid(), worker.pid > 1,
-              mounts.count == 1, mounts[0].identity == mount, mount.pool == record.pool, !mount.readOnly else { return false }
+              mounts.count == 1, let volume = mounts.first, volume.pool == record.pool, !volume.readOnly else { return false }
+        if let mount {
+            guard source == nil, volume.identity.sameVolume(as: mount) else { return false }
+        } else {
+            guard source == volume.identity.source, volume.mountToken != nil else { return false }
+        }
         switch observe(worker.pid) {
         case .running(let current): return current != worker
         case .gone: return true
@@ -390,24 +404,79 @@ struct Catalog: Sendable {
 
     private static func mountFile(_ pool: String) -> URL { activityDir.appendingPathComponent(pool + ".mount.json") }
 
-    static func rememberMount(_ record: PoolRecord, volume: Mounted) throws {
-        guard volume.pool == record.pool, !volume.readOnly, let worker = ProcessIdentity.current else {
+    private static let mountAttemptPrefix = "mount-attempt-"
+
+    private static func mountAttemptFile(_ boot: UUID, _ token: UUID) -> URL {
+        activityDir.appendingPathComponent(mountAttemptPrefix + boot.uuidString + "." + token.uuidString + ".json")
+    }
+
+    private static func pruneOlderMountAttempts(boot: UUID) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: activityDir.path) else { return }
+        for name in names where name.hasPrefix(mountAttemptPrefix) {
+            let parts = name.dropFirst(mountAttemptPrefix.count).split(separator: ".")
+            guard parts.count == 3, parts[2] == "json", let oldBoot = UUID(uuidString: String(parts[0])), oldBoot != boot,
+                  let token = UUID(uuidString: String(parts[1])), oldBoot.uuidString == parts[0],
+                  token.uuidString == parts[1] else { continue }
+            _ = unlink(mountAttemptFile(oldBoot, token).path)
+        }
+    }
+
+    static func beginMount(_ record: PoolRecord, scheme: String = "zfs") throws -> String {
+        guard try exportPending(record), let worker = ProcessIdentity.current else { throw PoolFailure("OpenZFS – mount receipt") }
+        let boot = try MountReceipt.bootID()
+        let token = UUID()
+        let source = "\(scheme)://localhost/\(record.pool)?mount=\(token.uuidString)"
+        let receipt = MountReceipt(record: record, boot: boot, worker: worker, mount: nil, source: source)
+        // The activator can time out independently of FSKit. Keep an attempt
+        // until its mount is observed and then removed, or this boot ends.
+        pruneOlderMountAttempts(boot: boot)
+        try writeDurably(receipt, to: mountAttemptFile(boot, token))
+        return source
+    }
+
+    static func rememberMount(_ record: PoolRecord, volume: Mounted, source: String? = nil) throws {
+        guard volume.pool == record.pool, !volume.readOnly, try exportPending(record),
+              (source != nil) == (volume.mountToken != nil), let worker = ProcessIdentity.current else {
             throw PoolFailure("OpenZFS – mount receipt")
         }
-        let receipt = MountReceipt(record: record, boot: try MountReceipt.bootID(), worker: worker, mount: volume.identity)
-        try JSONEncoder().encode(receipt).write(to: mountFile(record.pool), options: .atomic)
+        let boot = try MountReceipt.bootID()
+        let path: URL
+        if let source, let token = volume.mountToken {
+            path = mountAttemptFile(boot, token)
+            let intent = try read(path, as: MountReceipt.self)
+            guard intent.record == record, intent.boot == boot, intent.worker == worker, intent.mount == nil,
+                  intent.source == source, volume.identity.source == source else {
+                throw PoolFailure("OpenZFS – mount receipt")
+            }
+        } else {
+            path = mountFile(record.pool)
+        }
+        let receipt = MountReceipt(record: record, boot: boot, worker: worker, mount: volume.identity)
+        try writeDurably(receipt, to: path)
     }
 
     static func interruptedMount(_ record: PoolRecord, mounts: [Mounted]) -> Bool {
-        guard mounts.count == 1, mounts[0].pool == record.pool,
-              (try? exportPending(record)) == true,
-              let receipt = try? read(mountFile(record.pool), as: MountReceipt.self),
-              let boot = try? MountReceipt.bootID() else { return false }
+        guard mounts.count == 1, let volume = mounts.first, volume.pool == record.pool,
+              let pending = try? exportPending(record), let boot = try? MountReceipt.bootID() else { return false }
+        let path: URL
+        if let token = volume.mountToken {
+            // A confirmed export can precede publication of a submitted mount.
+            path = mountAttemptFile(boot, token)
+        } else {
+            guard pending else { return false }
+            path = mountFile(record.pool)
+        }
+        guard let receipt = try? read(path, as: MountReceipt.self) else { return false }
         return receipt.interrupted(record, mounts: mounts, boot: boot)
     }
 
-    static func clearMountReceipt(_ record: PoolRecord) {
-        _ = unlink(mountFile(record.pool).path)
+    static func clearMountReceipt(_ record: PoolRecord, volume: Mounted?) {
+        if let token = volume?.mountToken {
+            guard let boot = try? MountReceipt.bootID() else { return }
+            _ = unlink(mountAttemptFile(boot, token).path)
+        } else {
+            _ = unlink(mountFile(record.pool).path)
+        }
     }
 
     private static func exportFile(_ record: PoolRecord) -> URL {
@@ -426,8 +495,11 @@ struct Catalog: Sendable {
     }
 
     static func markExportPending(_ record: PoolRecord) throws {
-        let path = exportFile(record)
-        try JSONEncoder().encode(record.guid).write(to: path, options: .atomic)
+        try writeDurably(record.guid, to: exportFile(record))
+    }
+
+    private static func writeDurably<T: Encodable>(_ value: T, to path: URL) throws {
+        try JSONEncoder().encode(value).write(to: path, options: .atomic)
         let directory = open(activityDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard directory >= 0 else { throw PoolFailure(path.lastPathComponent) }
         defer { close(directory) }
@@ -441,7 +513,14 @@ struct Catalog: Sendable {
 
     static func clearExportPending(_ record: PoolRecord) throws {
         let path = exportFile(record)
-        if unlink(path.path) != 0 && errno != ENOENT { throw PoolFailure(path.lastPathComponent) }
+        let directory = open(activityDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard directory >= 0 else { throw PoolFailure(path.lastPathComponent) }
+        defer { close(directory) }
+        if unlinkat(directory, path.lastPathComponent, 0) != 0 {
+            if errno == ENOENT { return }
+            throw PoolFailure(path.lastPathComponent)
+        }
+        guard fsync(directory) == 0 else { throw PoolFailure(path.lastPathComponent) }
     }
 
     static func createRecoveryFile(_ pool: String) -> URL {
@@ -587,27 +666,43 @@ struct Session {
         }
     }
 
+    struct MountFailureAfterExport: LocalizedError {
+        let cause: Error
+        var errorDescription: String? { cause.localizedDescription }
+    }
+
     func noteFailure(_ error: Error) {
-        if error is UnconfirmedExport {
+        if error is MountFailureAfterExport { return }
+        if error is UnconfirmedExport || (try? Catalog.exportPending(record)) != false {
             try? note("export", "failed")
         } else {
             try? note("mount", "failed")
         }
     }
 
-    func completeExport(attached: Mounted?, listMounts: () throws -> [Mounted] = { try Mounted.all() }) throws {
-        let mounts: [Mounted]
-        do { mounts = try listMounts() }
+    @discardableResult
+    func completeExport(attached: Mounted?, listMounts: (() throws -> [Mounted])? = nil) throws -> Date {
+        let mounted: Bool
+        do {
+            if let listMounts {
+                mounted = try listMounts().contains { $0.pool == pool || $0.id == attached?.id || $0.path == attached?.path }
+            } else {
+                mounted = try Mounted.blocksExport(pool, attached: attached)
+            }
+        }
         catch { throw UnconfirmedExport(detail: error.localizedDescription) }
-        guard !mounts.contains(where: { $0.pool == pool || $0.id == attached?.id }) else {
+        guard !mounted else {
             throw UnconfirmedExport(detail: word("Der Pool steht noch in der Mount-Tabelle.",
                                                 "The pool is still listed in the mount table.",
                                                 "Le pool figure encore dans la table des montages.",
                                                 "El pool sigue en la tabla de montajes."))
         }
-        try Catalog.clearExportPending(record)
-        Catalog.clearMountReceipt(record)
-        try? note("export", "done")
+        do { try Catalog.clearExportPending(record) }
+        catch { throw UnconfirmedExport(detail: error.localizedDescription) }
+        Catalog.clearMountReceipt(record, volume: attached)
+        let confirmed = Date()
+        try? note("export", "done", timestamp: confirmed)
+        return confirmed
     }
 
     private func checkAbsent() throws {
@@ -821,10 +916,11 @@ struct Session {
             try checkStopping()
             try checkAbsent()
             if try tools.record(pool) != record { throw PoolFailure("OpenZFS – configuration") }
+            let source = try Catalog.beginMount(record)
             let path: String
             do {
                 let mode = background == nil ? "mount" : "mount-startup"
-                let args = [mode, "zfs://localhost/\(pool)"]
+                let args = [mode, source]
                 bootLog?.notice("Requesting FSKit mount")
                 let data = manual ? try Tools.runGUIProcess(tools.activator, args) :
                     try capture(tools.activator, args, qualityOfService: background == nil ? nil : .userInitiated)
@@ -833,16 +929,18 @@ struct Session {
                 bootLog?.error("FSKit mount command failed")
                 // A late FSKit completion may already have published the volume.
                 let current = try Mounted.all()
-                guard background != nil || manual, current.count == 1, current[0].pool == pool else { throw error }
+                guard background != nil || manual, current.count == 1, current[0].identity.source == source else { throw error }
                 path = current[0].path
             }
-            guard let volume = try Mounted.all().first(where: { $0.pool == pool && $0.path == path }) else {
+            let mounts = try Mounted.all()
+            guard mounts.count == 1, let volume = mounts.first, volume.pool == pool, !volume.readOnly,
+                  volume.identity.source == source, volume.path == path else {
                 bootLog?.error("FSKit mount verification failed")
                 throw PoolFailure("FSKit mount verification")
             }
             attached.withLock { $0 = volume }
             if stopping.withLock({ $0 }) { try? volume.eject(); try checkStopping() }
-            try Catalog.rememberMount(record, volume: volume)
+            try Catalog.rememberMount(record, volume: volume, source: source)
             if background != nil {
                 // Timestamp the successful mount before the separate launchd
                 // query, which may race with login or take time to return.
@@ -908,10 +1006,18 @@ struct Session {
                 Thread.sleep(forTimeInterval: 1)
             }
         }
+        func finishExport() throws {
+            let confirmed = try completeExport(attached: attached.withLock { $0 })
+            bootLog?.notice("Pool export completed")
+            if let problem { throw MountFailureAfterExport(cause: problem) }
+            if let label = tools.label(record), label.change != priorLabel?.change, label.name != pool {
+                let offer = RenameOffer(record: record, label: label, timestamp: confirmed)
+                try? JSONEncoder().encode(offer).write(to: RenameOffer.path(pool), options: .atomic)
+            }
+        }
         guard service.isRunning else {
             if serving && service.terminationReason == .exit && service.terminationStatus == 0 {
-                try completeExport(attached: attached.withLock { $0 })
-                if let problem { throw problem }
+                try finishExport()
                 return
             }
             let context = recent()
@@ -954,15 +1060,7 @@ struct Session {
             }
             throw UnconfirmedExport(detail: context)
         }
-        try completeExport(attached: attached.withLock { $0 })
-        bootLog?.notice("Pool export completed")
-        if let problem { throw problem }
-        // Never ask about a rename while requests are in flight. A local
-        // display label is only a suggestion after clean export.
-        if let label = tools.label(record), label.change != priorLabel?.change, label.name != pool {
-            let offer = RenameOffer(record: record, label: label, timestamp: Date())
-            try? JSONEncoder().encode(offer).write(to: RenameOffer.path(pool), options: .atomic)
-        }
+        try finishExport()
         if !manual {
             print("✓ \(pool) " + word("wurde exportiert.", "exported.", "exporté.", "exportado."))
         }

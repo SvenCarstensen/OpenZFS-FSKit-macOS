@@ -6,6 +6,7 @@
 #import "ZFSVolume.h"
 #import "VolumeLabel.h"
 #import "DirectoryRemainder.h"
+#import "NativeXattrs.h"
 #import "XattrDiagnostics.h"
 #include <errno.h>
 #include <limits.h>
@@ -1478,23 +1479,11 @@ record_attribute_event(atomic_uint_fast64_t *counter, const char *event)
 	static NSArray<FSFileName *> *names;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		names = @[
-		    [FSFileName nameWithCString:"com.apple.FinderInfo"],
-		    [FSFileName nameWithCString:ZFS_FSKIT_RESOURCE_FORK],
-		    [FSFileName nameWithCString:"com.apple.metadata:_kMDItemUserTags"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemFinderComment"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemWhereFroms"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemDownloadedDate"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemTextContentLanguage"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemKeywords"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemIsScreenCapture"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemScreenCaptureType"],
-		    [FSFileName nameWithCString:"com.apple.metadata:kMDItemScreenCaptureGlobalRect"],
-		    [FSFileName nameWithCString:"com.apple.TextEncoding"],
-		    [FSFileName nameWithCString:"com.apple.lastuseddate#PS"],
-		    [FSFileName nameWithCString:"com.apple.quarantine"],
-		    [FSFileName nameWithCString:ZFS_FSKIT_PROVENANCE]
-		];
+		NSMutableArray<FSFileName *> *native = [NSMutableArray array];
+		const char *name;
+		for (size_t i = 0; (name = fskit_native_xattr_name(i)) != NULL; i++)
+			[native addObject:[FSFileName nameWithCString:name]];
+		names = [native copy];
 	});
 	return (names);
 }

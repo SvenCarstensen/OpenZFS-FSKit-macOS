@@ -13,7 +13,7 @@ private struct ArchiveError: LocalizedError {
 // Apple Archive records native macOS ACLs, hard links and symlink metadata.
 // Keep the manifest derived from the exact archive used for the restore.
 enum MacArchive {
-    private static let fields = "uid,gid,mod,flg,acl,xat,sh2"
+    private static let fields = "uid,gid,mod,flg,mtm,ctm,acl,xat,sh2"
     private static let protectionFlags = UInt32(UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND)
     private static let aclBlobLimit = 1024 * 1024
 
@@ -414,6 +414,9 @@ enum MacArchive {
         guard !isMountedOpenZFS(fs) else {
             throw ArchiveError("The OpenZFS FSKit source at \(source.path) cannot expose native macOS ACLs. Choose the original on an ACL-capable volume.")
         }
+        guard fpathconf(fd, _PC_EXTENDED_SECURITY_NP) == 1 else {
+            throw ArchiveError("Native macOS ACLs are unavailable on the source volume at \(source.path). Choose the original on an ACL-capable volume.")
+        }
     }
 
     static func run(_ args: [String], isMountedOpenZFS: (statfs) -> Bool) throws -> Bool {
@@ -449,7 +452,7 @@ enum MacArchive {
         let poolDestination = isMountedOpenZFS(fs)
         if !isCreation {
             try requireOwnership(fs, at: parent, purpose: "restore destination")
-            guard !poolDestination, fpathconf(parentFD, _PC_EXTENDED_SECURITY_NP) != 0 else {
+            guard !poolDestination, fpathconf(parentFD, _PC_EXTENDED_SECURITY_NP) == 1 else {
                 throw ArchiveError("The restore destination at \(parent.path) does not support native macOS ACLs. Choose an ACL-capable volume.")
             }
         }

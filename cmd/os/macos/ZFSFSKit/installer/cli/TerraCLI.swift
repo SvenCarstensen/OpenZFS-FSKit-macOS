@@ -649,7 +649,13 @@ private struct Mount: Decodable {
         if type == "zfs", validPool(source) { return source }
         guard source.lowercased().hasPrefix("zfs://localhost/"),
               let parts = URLComponents(string: source),
-              parts.query == nil, parts.fragment == nil, parts.path.hasPrefix("/") else { return nil }
+              parts.fragment == nil, parts.path.hasPrefix("/") else { return nil }
+        if let query = parts.percentEncodedQuery {
+            let prefix = "mount="
+            guard query.hasPrefix(prefix) else { return nil }
+            let raw = query.dropFirst(prefix.count)
+            guard let token = UUID(uuidString: String(raw)), token.uuidString == raw else { return nil }
+        }
         let name = String(parts.path.dropFirst())
         return validPool(name) ? name : nil
     }
@@ -1661,7 +1667,12 @@ private struct Commands {
         if !readOnly, let session { try store.markExportPending(record, in: session.directory) }
         _ = try broker(readOnly ? "serve-ro-checked" : "serve-checked", pool: name, members: members, extra: [record.guid],
                        capture: false, termination: termination)
-        if !readOnly, let session { try store.clearExportPending(record, in: session.directory) }
+        if !readOnly, let session {
+            guard try runtime.mountedPools()[record.pool] == nil else {
+                throw CLIError("Sauberer Export nicht bestätigt. Das Volume ist noch in der Mount-Tabelle eingetragen.")
+            }
+            try store.clearExportPending(record, in: session.directory)
+        }
     }
 
     private func checkManualStartup(_ record: PoolRecord, in poolFD: Descriptor) throws {

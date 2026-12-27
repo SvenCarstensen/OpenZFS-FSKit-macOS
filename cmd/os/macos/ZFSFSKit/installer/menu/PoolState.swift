@@ -484,6 +484,11 @@ struct Mounted: Equatable, Sendable {
         let filesystem: String
         let source: String
         let owner: uid_t
+
+        func sameVolume(as other: Identity) -> Bool {
+            pool == other.pool && id == other.id && readOnly == other.readOnly &&
+                filesystem == other.filesystem && source == other.source && owner == other.owner
+        }
     }
 
     let identity: Identity
@@ -493,6 +498,7 @@ struct Mounted: Equatable, Sendable {
     var id: [Int32] { identity.id }
     var readOnly: Bool { identity.readOnly }
     private var scheme: String { identity.source.components(separatedBy: "://")[0] }
+    var mountToken: UUID? { Self.resource(identity.source, scheme: scheme)?.token }
 
     init(pool: String, path: String, id: [Int32], readOnly: Bool, usage: VolumeUsage? = nil,
          filesystem: String = "zfs", source: String? = nil, owner: uid_t = 0) {
@@ -517,22 +523,47 @@ struct Mounted: Equatable, Sendable {
         try mountTable { $0.compactMap { observed($0, scheme: scheme) } }
     }
 
+    static func blocksExport(_ pool: String, attached: Mounted?, scheme: String = "zfs") throws -> Bool {
+        try mountTable { entries in
+            entries.contains { entry in
+                let path = field(entry.f_mntonname)
+                let source = field(entry.f_mntfromname)
+                if path == attached?.path || [entry.f_fsid.val.0, entry.f_fsid.val.1] == attached?.id ||
+                    (source == pool && field(entry.f_fstypename) == "zfs") { return true }
+                guard let url = URLComponents(string: source) else { return false }
+                return url.scheme?.lowercased() == scheme && url.host?.lowercased() == "localhost" && url.path == "/\(pool)"
+            }
+        }
+    }
+
     private static func field<T>(_ value: T) -> String {
         withUnsafeBytes(of: value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    static func resource(_ source: String, scheme: String) -> (pool: String, token: UUID?)? {
+        let prefix = "\(scheme)://localhost/"
+        guard source.hasPrefix(prefix) else { return nil }
+        let fields = source.dropFirst(prefix.count).split(separator: "?", omittingEmptySubsequences: false)
+        guard let name = fields.first else { return nil }
+        let pool = String(name)
+        guard nameOK(pool) else { return nil }
+        if fields.count == 1 { return (pool, nil) }
+        guard fields.count == 2, fields[1].hasPrefix("mount=") else { return nil }
+        let raw = fields[1].dropFirst("mount=".count)
+        guard let token = UUID(uuidString: String(raw)), token.uuidString == raw else { return nil }
+        return (pool, token)
     }
 
     private static func observed(_ v: statfs, scheme: String = "zfs") -> Mounted? {
         let source = field(v.f_mntfromname)
         let filesystem = field(v.f_fstypename)
-        let prefix = "\(scheme)://localhost/"
         guard v.f_flags_ext & UInt32(MNT_EXT_FSKIT) != 0, v.f_flags & UInt32(MNT_ROOTFS) == 0,
-              filesystem == "zfs", source.hasPrefix(prefix) else { return nil }
-        let pool = String(source.dropFirst(prefix.count))
+              filesystem == "zfs", let resource = resource(source, scheme: scheme) else { return nil }
         let path = field(v.f_mntonname)
         let components = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard nameOK(pool), components.count == 3, components[0].isEmpty, components[1] == "Volumes",
+        guard components.count == 3, components[0].isEmpty, components[1] == "Volumes",
               !components[2].isEmpty, components[2] != ".", components[2] != ".." else { return nil }
-        return Mounted(pool: pool, path: path, id: [v.f_fsid.val.0, v.f_fsid.val.1],
+        return Mounted(pool: resource.pool, path: path, id: [v.f_fsid.val.0, v.f_fsid.val.1],
                        readOnly: v.f_flags & UInt32(MNT_RDONLY) != 0, usage: VolumeUsage.from(v),
                        filesystem: filesystem, source: source, owner: v.f_owner)
     }

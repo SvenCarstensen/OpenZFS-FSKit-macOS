@@ -12,6 +12,12 @@ tests establish and what still requires verification on separate hardware.
 The [independent recovery test](UPSTREAM_RECOVERY.md) checks an exported
 file-vdev pool and its snapshot with released OpenZFS in a separate Linux guest.
 
+## Build 2452 mount recovery and interrupted replacement
+
+On the separate signed Lab extension, run `python3 -B tests/fskit/test_signed_menu_recovery.py "$LAB_APP" --stage all`. The three cases exercise interruption before the final mount receipt, after the receipt, and publication of a tagged mount after an earlier observation found the mount table empty. Each compares the synchronized payloads after reconnecting and after a read-only import. The menu unit tests exercise delayed publication across retries, conflicting identities and transient status errors.
+
+For a signed build, run `python3 -B tests/fskit/test_rebuild_resume.py --signed-app "$SIGNED_APP"` to test an interrupted replacement with disposable HDI storage. The test records the replacement in a private registry, observes resilver progress, interrupts its own worker, and retries with the same partition identifiers. It checks the completed scrub and the original file hashes after a read-only import. See the [replacement guide](DISKS.md) for the operator workflow.
+
 ## Build 2451 menu recovery and copy tests
 
 Use the separately signed and enabled Lab app with its dedicated App Group and

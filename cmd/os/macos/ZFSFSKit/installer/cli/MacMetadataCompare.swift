@@ -2,6 +2,7 @@
 
 import Darwin
 import Foundation
+import MacArchiveACL
 
 private enum CompareReadError: Error {
     case system(String, Int32)
@@ -245,6 +246,17 @@ private struct CompareRoot {
 final class MacMetadataCompare {
     private static let finderInfo = Data("com.apple.FinderInfo".utf8)
     private static let resourceFork = Data("com.apple.ResourceFork".utf8)
+    private static let provenance = Data("com.apple.provenance".utf8)
+    private static let nativeAttributeLimit = Int(UInt16.max)
+    private static let nativeXattrs: Set<Data> = {
+        var names: Set<Data> = []
+        var index = 0
+        while let name = fskit_native_xattr_name(index) {
+            names.insert(Data(bytes: name, count: strlen(name)))
+            index += 1
+        }
+        return names
+    }()
     private static let blockSize = 1024 * 1024
 
     private struct Entry {
@@ -643,20 +655,33 @@ final class MacMetadataCompare {
     }
 }
 
-// Inspect the original before copying it to an FSKit volume. A reported count
-// is a count of directory entries, including each name of a hard-linked inode.
+// Inspect the original before copying it to an FSKit volume. Each hard-link
+// name is inspected independently.
 extension MacMetadataCompare {
     struct CopyAssessment: Encodable {
         var entries = 0
         var specialModes = 0
         var limitedFlags = 0
         var largeExtendedAttributes = 0
+        var nonNativeExtendedAttributes = 0
+        var systemManagedExtendedAttributes = 0
+        var incompatibleExtendedAttributes = 0
+        var oversizedNativeAttributeSets = 0
         var nativeACLs = 0
         var largeResourceForks = 0
         var differentOwners = 0
+        var specialFiles = 0
         var unchecked = 0
+        var examples: [String] = []
         let ownershipEnabled: Bool
         let aclReadable: Bool
+
+        var hasLimitations: Bool {
+            !ownershipEnabled || !aclReadable ||
+                [specialModes, limitedFlags, largeExtendedAttributes, nonNativeExtendedAttributes,
+                 incompatibleExtendedAttributes, oversizedNativeAttributeSets,
+                 nativeACLs, largeResourceForks, differentOwners, specialFiles, unchecked].contains { $0 > 0 }
+        }
     }
 
     static func assessCopy(_ path: String, gui: Bool, isOpenZFS: (statfs) -> Bool) throws -> Int32 {
@@ -667,13 +692,18 @@ extension MacMetadataCompare {
         var report = CopyAssessment(ownershipEnabled: root.ownershipEnabled, aclReadable: aclReadable)
         var ancestors = Set<CompareIdentity>()
         func issue(_ name: Data, _ detail: String) {
-            if !gui { print("\(name.isEmpty ? "\".\"" : displayName(name))\t\(detail)") }
+            let path = name.isEmpty ? "\".\"" : displayName(name)
+            if gui {
+                if report.examples.count < 8 && !report.examples.contains(path) { report.examples.append(path) }
+            } else {
+                print("\(path)\t\(detail)")
+            }
         }
         func scan(_ entry: Entry, path: Data) throws {
             report.entries += 1
             if root.ownershipEnabled && (entry.info.st_uid != geteuid() || entry.info.st_gid != getegid()) {
                 report.differentOwners += 1
-                issue(path, "owner or group differs from the mounting user")
+                issue(path, "owner or group differs from the mounting user (source \(entry.info.st_uid):\(entry.info.st_gid), current user \(geteuid()):\(getegid()))")
             }
             let specialMode = entry.info.st_mode & (entry.kind == S_IFDIR ? 0o6000 : 0o7000)
             if specialMode != 0 {
@@ -686,20 +716,45 @@ extension MacMetadataCompare {
                 report.limitedFlags += 1
                 issue(path, "BSD flags require deferred restoration or are unsupported on the mount")
             }
-            for key in try entry.file.xattrNames() where key != resourceFork {
+            let names = try entry.file.xattrNames()
+            // XDR list header and terminator, followed by byte-array pairs.
+            // This excludes provenance and other inode attributes, which can require more space.
+            var packedNativeBytes = 20
+            func xdrAligned(_ size: Int) -> Int { (size + 3) & ~3 }
+            for key in names where key != resourceFork {
                 guard let count = try entry.file.xattrSize(key) else { throw CompareReadError.changed("extended attribute") }
+                if !nativeXattrs.contains(key) {
+                    report.nonNativeExtendedAttributes += 1
+                    issue(path, "extended attribute \(displayName(key)) has no native storage on the mount")
+                } else if key == provenance {
+                    report.systemManagedExtendedAttributes += 1
+                } else {
+                    let name = xdrAligned("macos:".utf8.count + key.count)
+                    packedNativeBytes += 20 + name + xdrAligned(min(count, 65536))
+                }
                 if count > 65536 {
                     report.largeExtendedAttributes += 1
-                    issue(path, "extended attribute " + displayName(key) + " exceeds 64 KiB")
+                    issue(path, "extended attribute \(displayName(key)) exceeds 64 KiB")
                 }
+                if key == finderInfo && count != 32 {
+                    report.incompatibleExtendedAttributes += 1
+                    issue(path, "extended attribute \(displayName(key)) requires a 32-byte value")
+                }
+            }
+            if packedNativeBytes > nativeAttributeLimit {
+                report.oversizedNativeAttributeSets += 1
+                issue(path, "native extended attributes cannot fit in the item's ZFS system attribute storage")
             }
             if aclReadable, try entry.file.acl() != nil {
                 report.nativeACLs += 1
                 issue(path, "native ACL")
             }
-            if entry.kind == S_IFREG, let fork = try entry.resourceFork(), fork.length >= 262144 {
+            if entry.kind != S_IFREG && names.contains(resourceFork) {
+                report.incompatibleExtendedAttributes += 1
+                issue(path, "the mount stores native resource forks only on regular files")
+            } else if entry.kind == S_IFREG, let fork = try entry.resourceFork(), fork.length >= 262144 {
                 report.largeResourceForks += 1
-                issue(path, "resource fork of \(fork.length) bytes")
+                issue(path, "resource fork of \(fork.length) bytes exceeds the tested limit of 262143 bytes")
             }
             if entry.kind == S_IFDIR {
                 let identity = CompareIdentity(entry.info)
@@ -715,7 +770,11 @@ extension MacMetadataCompare {
                         case S_IFDIR: flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW
                         case S_IFREG: flags = O_EVTONLY | O_NOFOLLOW | O_NONBLOCK
                         case S_IFLNK: flags = O_EVTONLY | O_SYMLINK
-                        default: throw CompareReadError.unsupported("special file")
+                        default:
+                            report.entries += 1
+                            report.specialFiles += 1
+                            issue(childPath, "special file cannot be copied as a filesystem entry or included in a verified .aar archive")
+                            continue
                         }
                         let file = try entry.file.child(name, flags: flags, matching: info)
                         try scan(Entry(file: file, info: info, parent: entry.file, name: name), path: childPath)
@@ -743,13 +802,20 @@ extension MacMetadataCompare {
             FileHandle.standardOutput.write(try JSONEncoder().encode(report))
             return 0
         }
-        print("Scanned \(report.entries) entries; native ACLs \(report.nativeACLs), large resource forks \(report.largeResourceForks), different owners/groups \(report.differentOwners), special modes \(report.specialModes), entries with restricted BSD flags \(report.limitedFlags), large extended attributes \(report.largeExtendedAttributes), unchecked entries or subtrees \(report.unchecked).")
+        print("Scanned \(report.entries) entries; native ACLs \(report.nativeACLs), large resource forks \(report.largeResourceForks), different owners/groups \(report.differentOwners), special modes \(report.specialModes), entries with restricted BSD flags \(report.limitedFlags), large extended attributes \(report.largeExtendedAttributes), non-native extended attributes \(report.nonNativeExtendedAttributes), system-managed extended attributes \(report.systemManagedExtendedAttributes), incompatible extended attributes \(report.incompatibleExtendedAttributes), oversized native attribute sets \(report.oversizedNativeAttributeSets), special files \(report.specialFiles), unchecked entries or subtrees \(report.unchecked).")
         if !aclReadable { print("Native ACLs could not be assessed on this source volume.") }
         if !root.ownershipEnabled { print("macOS is ignoring ownership on this source volume.") }
-        let clear = aclReadable && root.ownershipEnabled && report.nativeACLs == 0 &&
-            report.largeResourceForks == 0 && report.differentOwners == 0 && report.specialModes == 0 &&
-            report.limitedFlags == 0 && report.largeExtendedAttributes == 0 && report.unchecked == 0
-        if !clear { print("For a faithful backup, use archive create on the ownership-enabled original and verify a restore on APFS.") }
-        return clear ? 0 : 1
+        if report.systemManagedExtendedAttributes > 0 {
+            print("macOS can supply its own com.apple.provenance value when copying a file. The scan counts these values separately.")
+        }
+        if report.specialFiles > 0 || report.unchecked > 0 {
+            print("Inspect special files and inaccessible entries or subtrees before relying on a copy or archive.")
+        }
+        if report.hasLimitations {
+            print("For supported files and metadata, archive the ownership-enabled original and compare a test restore on APFS.")
+        } else {
+            print("No known mount limits found in the inspected metadata. Use zfs-fskit compare after copying to verify what was transferred.")
+        }
+        return report.hasLimitations ? 1 : 0
     }
 }

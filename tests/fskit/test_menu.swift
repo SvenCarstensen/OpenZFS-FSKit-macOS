@@ -727,21 +727,71 @@ private func testInterruptedMount(_ record: PoolRecord) throws {
                 !receipt.interrupted(record, mounts: [volume], boot: boot, observe: { _ in .unavailable }),
                 "a live or unverifiable worker prevents recovery")
     let other = Mounted(pool: "other", path: "/Volumes/other", id: [30, 50], readOnly: false)
+    let renamed = Mounted(pool: volume.pool, path: volume.path + "-renamed", id: volume.id, readOnly: false)
     let changed = [
-        Mounted(pool: volume.pool, path: volume.path + "-1", id: volume.id, readOnly: false),
         Mounted(pool: volume.pool, path: volume.path, id: [42, 65], readOnly: false),
         Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: true),
         Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: false, filesystem: "zfslab"),
         Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: false, source: volume.pool),
         Mounted(pool: volume.pool, path: volume.path, id: volume.id, readOnly: false, owner: worker.uid),
     ]
+    try require(receipt.interrupted(record, mounts: [renamed], boot: boot),
+                "the mount path can change while its filesystem, source and owner remain the same")
     try require(changed.allSatisfy { !receipt.interrupted(record, mounts: [$0], boot: boot) },
-                "a different path, filesystem ID, mode, scheme, source or owner prevents recovery")
+                "a different filesystem ID, mode, scheme, source or owner prevents recovery")
+
+    var statusCalls = 0
+    var pauses = 0
+    let validated = try BootPlan.verifyMountedService(volume, mounts: { [renamed] }, status: {
+        statusCalls += 1
+        if statusCalls == 1 {
+            throw GUIProcessError(status: 1, output: Data(), reason: "Unable to read pool\nlive-status: Resource busy (\(EBUSY))")
+        }
+    }, pause: { _ in pauses += 1 })
+    try require(validated == renamed && statusCalls == 2 && pauses == 1, "retry EBUSY and return the same live mount")
+    var originalStillMounted = true
+    do {
+        _ = try BootPlan.verifyMountedService(volume, mounts: { originalStillMounted ? [volume] : [other] }, status: {
+            throw POSIXError(.EBUSY)
+        }, pause: { _ in originalStillMounted = false })
+        throw TestFailure(message: "live-status retry must reject a replacement mount")
+    } catch let error as PoolFailure {
+        try require(error.reason == "Mount changed", "verify identity again after a busy response")
+    }
     let differentPool = PoolRecord(pool: record.pool, members: record.members, sizes: record.sizes, guid: "91")
     try require(!receipt.interrupted(differentPool, mounts: [volume], boot: boot) &&
                 !receipt.interrupted(record, mounts: [volume], boot: UUID()) &&
                 !receipt.interrupted(record, mounts: [volume, other], boot: boot),
                 "a different registration, boot or additional mount prevents recovery")
+
+    let token = UUID()
+    let source = "\(volume.identity.source)?mount=\(token.uuidString)"
+    let published = Mounted(pool: record.pool, path: volume.path, id: volume.id, readOnly: false, source: source)
+    let intent = MountReceipt(record: record, boot: boot, worker: previous, mount: nil, source: source)
+    let decodedIntent = try JSONDecoder().decode(MountReceipt.self, from: JSONEncoder().encode(intent))
+    try require(Mounted.resource(source, scheme: "zfs")?.pool == record.pool &&
+                Mounted.resource(source, scheme: "zfs")?.token == token &&
+                Mounted.resource(volume.identity.source, scheme: "zfs")?.token == nil,
+                "the optional mount token must not change the pool name")
+    for query in ["mount=", "other=\(token.uuidString)", "mount=\(token.uuidString)&other=1",
+                  "mount=\(token.uuidString)#fragment"] {
+        try require(Mounted.resource("\(volume.identity.source)?\(query)", scheme: "zfs") == nil,
+                    "reject malformed mount token queries")
+    }
+    let differentToken = Mounted(pool: record.pool, path: volume.path, id: volume.id, readOnly: false,
+                                 source: "\(volume.identity.source)?mount=\(UUID().uuidString)")
+    let readOnlyToken = Mounted(pool: record.pool, path: volume.path, id: volume.id, readOnly: true, source: source)
+    try require(decodedIntent.interrupted(record, mounts: [published], boot: boot) &&
+                !decodedIntent.interrupted(record, mounts: [published], boot: boot, observe: { _ in .running(previous) }) &&
+                !decodedIntent.interrupted(record, mounts: [published], boot: boot, observe: { _ in .unavailable }) &&
+                !decodedIntent.interrupted(record, mounts: [published], boot: UUID()) &&
+                !decodedIntent.interrupted(differentPool, mounts: [published], boot: boot) &&
+                !decodedIntent.interrupted(record, mounts: [published, other], boot: boot),
+                "a pre-publication intent requires the same registration and boot, an exited worker and one matching mount")
+    for other in [volume, differentToken, readOnlyToken] {
+        try require(!decodedIntent.interrupted(record, mounts: [other], boot: boot),
+                    "a legacy, read-only or differently tagged mount cannot fall back to an intent")
+    }
 
     let devices = Dictionary(uniqueKeysWithValues: record.members.enumerated().map { ($0.element, "disk\($0.offset)s1") })
     let row = Row(pool: record.pool, record: record, mount: volume, missing: [], mismatch: false,
@@ -820,7 +870,7 @@ private func testRenameOffer(_ record: PoolRecord) throws {
                 decoded.label.change == label.change && decoded.timestamp == time,
                 "persist the Finder suggestion and the full registered pool identity")
 
-    func activity(_ operation: String = "mount", _ state: String = "done",
+    func activity(_ operation: String = "export", _ state: String = "done",
                   guid: String = guid, at timestamp: Date = exported) -> Activity {
         Activity(guid: guid, operation: operation, pid: getpid(), timestamp: timestamp, state: state)
     }
@@ -855,6 +905,7 @@ private func testRenameOffer(_ record: PoolRecord) throws {
         ("changed members under the same GUID", row(activity(), registration: changedMembers)),
         ("a missing completion", row(nil)),
         ("a running export", row(activity("export", "running"))),
+        ("a mount completion without a confirmed export", row(activity("mount", "done"))),
         ("a failed mount session", row(activity("mount", "failed"))),
         ("completion from a different operation", row(activity("scrub"))),
         ("completion for a different GUID", row(activity(guid: differentPool.guid))),
@@ -1556,6 +1607,17 @@ private func testArchiveAction() throws {
         _ = try ArchiveAction.receipt(Data())
         throw TestFailure(message: "accepted archive completion without a receipt")
     } catch is PoolFailure {}
+    let findings = Data(#"""
+        {"entries":3,"nativeACLs":0,"largeResourceForks":0,"differentOwners":0,"unchecked":0,
+         "specialModes":0,"limitedFlags":0,"largeExtendedAttributes":0,"specialFiles":1,
+         "nonNativeExtendedAttributes":1,"systemManagedExtendedAttributes":2,
+         "incompatibleExtendedAttributes":0,"oversizedNativeAttributeSets":0,
+         "ownershipEnabled":true,"aclReadable":true,"examples":["\"only-data\"","\"named pipe\""]}
+        """#.utf8)
+    let report = try JSONDecoder().decode(CopyAssessmentView.self, from: findings).description
+    try require(report.contains("\"only-data\"") && report.contains("\"named pipe\"") &&
+                report.contains("zfs-fskit archive check-source") && report.contains("APFS"),
+                "the localized source report shows affected paths and follow-up checks")
 }
 
 private func testCreateRecoveryReceipt() throws {
@@ -1662,11 +1724,12 @@ private func testBootImportReservation(_ mode: String) throws {
         let attached = Mounted(pool: pool, path: "/Volumes/menu-test", id: [42, 64], readOnly: false)
         let mountedPool = Mounted(pool: pool, path: attached.path + "-1", id: [43, 64], readOnly: false)
         let sameID = Mounted(pool: "other-pool", path: "/Volumes/other-pool", id: attached.id, readOnly: false)
+        let samePath = Mounted(pool: "other-pool", path: attached.path, id: [43, 64], readOnly: false)
         let unrelated = Mounted(pool: "other-pool", path: sameID.path, id: [44, 64], readOnly: false)
         let receipt = Catalog.activityDir.appendingPathComponent(pool + ".mount.json")
         try Catalog.rememberMount(plan.record, volume: attached)
         let unverified: [() throws -> [Mounted]] = [
-            { [mountedPool] }, { [sameID] }, { throw PoolFailure("getmntinfo") },
+            { [mountedPool] }, { [sameID] }, { [samePath] }, { throw PoolFailure("getmntinfo") },
         ]
         for listMounts in unverified {
             do {
@@ -1677,10 +1740,43 @@ private func testBootImportReservation(_ mode: String) throws {
                         "both recovery records must survive an unverified unmount")
         }
         try session.completeExport(attached: attached) { [unrelated] }
+        session.noteFailure(Session.MountFailureAfterExport(cause: PoolFailure("mount command failed after export")))
         let done = try Catalog.read(Catalog.statusFile(pool), as: Activity.self)
         try require(try !Catalog.exportPending(plan.record) && !FileManager.default.fileExists(atPath: receipt.path) &&
                     done.operation == "export" && done.state == "done",
                     "a confirmed export of the unmounted pool clears both recovery records")
+        session.noteFailure(PoolFailure("next attempt failed its read-only preflight"))
+        let failed = try Catalog.read(Catalog.statusFile(pool), as: Activity.self)
+        try require(failed.operation == "mount" && failed.state == "failed",
+                    "a prior clean export cannot hide a new preflight failure")
+    case "late-intents":
+        let session = Session(tools: .installed, record: plan.record)
+        var sources = Set<String>()
+        for _ in 0..<2 {
+            try require(try !Catalog.exportPending(plan.record), "a confirmed export enables a new mount attempt")
+            try Catalog.markExportPending(plan.record)
+            sources.insert(try Catalog.beginMount(plan.record))
+            try session.completeExport(attached: nil, listMounts: { [] })
+        }
+        try require(sources.count == 2 && !Catalog.exportPending(plan.record),
+                    "a later attempt can proceed before an earlier FSKit request publishes")
+    case "late-publish":
+        let files = try FileManager.default.contentsOfDirectory(at: Catalog.activityDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("mount-attempt-") }
+        try require(files.count == 2 && !Catalog.exportPending(plan.record),
+                    "confirmed absence and subsequent retries keep each unresolved mount intent")
+        for path in files {
+            let intent = try Catalog.read(path, as: MountReceipt.self)
+            guard let source = intent.source else { throw TestFailure(message: "missing tagged source") }
+            let late = Mounted(pool: pool, path: "/Volumes/menu-test-late-renamed", id: [42, 64], readOnly: false, source: source)
+            let untagged = Mounted(pool: pool, path: late.path, id: late.id, readOnly: false)
+            try require(Catalog.interruptedMount(plan.record, mounts: [late]) &&
+                        !Catalog.interruptedMount(plan.record, mounts: [untagged]),
+                        "a late mount after worker exit must match its own tagged intent")
+            Catalog.clearMountReceipt(plan.record, volume: late)
+            Catalog.clearMountReceipt(plan.record, volume: late)
+            try require(!Catalog.interruptedMount(plan.record, mounts: [late]), "retire only the detached attempt")
+        }
     case "preflight":
         let finished = DispatchSemaphore(value: 0)
         let module = BootPlan.ModuleProbe(check: {

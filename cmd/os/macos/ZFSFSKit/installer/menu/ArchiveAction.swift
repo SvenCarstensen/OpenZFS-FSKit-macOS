@@ -132,12 +132,15 @@ enum ArchiveAction: String, Sendable {
 
 struct CopyAssessmentView: Decodable {
     let entries, nativeACLs, largeResourceForks, differentOwners, unchecked: Int
-    let specialModes, limitedFlags, largeExtendedAttributes: Int
+    let specialModes, limitedFlags, largeExtendedAttributes, specialFiles: Int
+    let nonNativeExtendedAttributes, systemManagedExtendedAttributes: Int
+    let incompatibleExtendedAttributes, oversizedNativeAttributeSets: Int
     let ownershipEnabled, aclReadable: Bool
+    let examples: [String]
 
     static var title: String {
-        word("Kopierbarkeit von Berechtigungen prüfen", "Check permissions before copying",
-             "Vérifier les permissions avant la copie", "Comprobar los permisos antes de copiar")
+        word("Quelle vor dem Kopieren prüfen", "Check source before copying",
+             "Vérifier la source avant la copie", "Comprobar el origen antes de copiar")
     }
 
     @MainActor static func selectFolder() -> URL? {
@@ -150,16 +153,20 @@ struct CopyAssessmentView: Decodable {
     }
 
     var description: String {
-        var lines = [
-            word("\(entries) Einträge geprüft", "\(entries) entries inspected", "\(entries) entrées examinées", "\(entries) entradas examinadas"),
-            word("Mit nativer ACL", "With native ACLs", "Avec ACL native", "Con ACL nativas") + "  \(nativeACLs)",
-            word("Resource Forks ab 256 KiB", "Resource forks of 256 KiB or more", "Branches de ressources de 256 Kio ou plus", "Bifurcaciones de recursos de 256 KiB o más") + "  \(largeResourceForks)",
-            word("Abweichende Eigentümer oder Gruppen", "Different owners or groups", "Propriétaires ou groupes différents", "Propietarios o grupos diferentes") + "  \(differentOwners)",
-            word("Mit besonderen Modusbits", "With special permission bits", "Avec bits de permission spéciaux", "Con bits de permiso especiales") + "  \(specialModes)",
-            word("Mit eingeschränkt kopierbaren BSD-Flags", "With BSD flags requiring special handling", "Avec indicateurs BSD nécessitant un traitement particulier", "Con indicadores BSD que requieren tratamiento especial") + "  \(limitedFlags)",
-            word("Weitere erweiterte Attribute über 64 KiB", "Other extended attributes over 64 KiB", "Autres attributs étendus de plus de 64 Kio", "Otros atributos extendidos de más de 64 KiB") + "  \(largeExtendedAttributes)",
-            word("Ungeprüfte Einträge oder Teilbäume", "Unchecked entries or subtrees", "Entrées ou sous-arbres non vérifiés", "Entradas o subárboles sin comprobar") + "  \(unchecked)"
+        let counts = [
+            (nativeACLs, word("Mit nativer ACL", "With native ACLs", "Avec ACL native", "Con ACL nativas")),
+            (largeResourceForks, word("Resource Forks ab 256 KiB", "Resource forks of 256 KiB or more", "Branches de ressources de 256 Kio ou plus", "Bifurcaciones de recursos de 256 KiB o más")),
+            (differentOwners, word("Abweichende Eigentümer oder Gruppen", "Different owners or groups", "Propriétaires ou groupes différents", "Propietarios o grupos diferentes")),
+            (specialModes, word("Mit besonderen Modusbits", "With special permission bits", "Avec bits de permission spéciaux", "Con bits de permiso especiales")),
+            (limitedFlags, word("Mit eingeschränkt kopierbaren BSD-Flags", "With BSD flags requiring special handling", "Avec indicateurs BSD nécessitant un traitement particulier", "Con indicadores BSD que requieren tratamiento especial")),
+            (largeExtendedAttributes, word("Erweiterte Attribute über 64 KiB", "Extended attributes over 64 KiB", "Attributs étendus de plus de 64 Kio", "Atributos extendidos de más de 64 KiB")),
+            (nonNativeExtendedAttributes, word("Erweiterte Attribute ohne native Unterstützung", "Extended attributes without native support", "Attributs étendus sans prise en charge native", "Atributos extendidos sin compatibilidad nativa")),
+            (incompatibleExtendedAttributes, word("Erweiterte Attribute mit inkompatiblen Werten oder Dateitypen", "Extended attributes with incompatible values or file types", "Attributs étendus avec des valeurs ou types de fichiers incompatibles", "Atributos extendidos con valores o tipos de archivo incompatibles")),
+            (oversizedNativeAttributeSets, word("Einträge mit zu großen Attributsätzen", "Entries with oversized attribute sets", "Entrées avec trop de données d’attributs", "Entradas con conjuntos de atributos demasiado grandes")),
+            (specialFiles, word("Spezialdateien außerhalb der Kopier- und Archivunterstützung", "Special files unsupported by copy and archive", "Fichiers spéciaux non pris en charge par la copie et l’archivage", "Archivos especiales que la copia y el archivado no admiten")),
+            (unchecked, word("Ungeprüfte Einträge oder Teilbäume", "Unchecked entries or subtrees", "Entrées ou sous-arbres non vérifiés", "Entradas o subárboles sin comprobar"))
         ]
+        var lines = counts.compactMap { count, title in count > 0 ? "\(title)  \(count)" : nil }
         if !ownershipEnabled {
             lines.append(word("Das Quellvolume ignoriert Eigentümer.", "The source volume ignores ownership.",
                               "Le volume source ignore les propriétaires.", "El volumen de origen ignora la propiedad."))
@@ -168,13 +175,37 @@ struct CopyAssessmentView: Decodable {
             lines.append(word("Native ACLs der Quelle sind nicht prüfbar.", "Native ACLs could not be assessed on this source.",
                               "Les ACL natives de cette source ne sont pas vérifiables.", "No se pudieron comprobar las ACL nativas del origen."))
         }
-        if [nativeACLs, largeResourceForks, differentOwners, specialModes, limitedFlags,
-            largeExtendedAttributes, unchecked].contains(where: { $0 > 0 }) || !ownershipEnabled || !aclReadable {
-            lines.append(word("Für eine originalgetreue Sicherung archiviere den Originalordner mit aktivierter Eigentümerschaft und prüfe eine Wiederherstellung auf APFS.",
-                              "For a faithful backup, archive the original folder with ownership enabled and verify a restore on APFS.",
-                              "Pour une sauvegarde fidèle, archivez le dossier original avec gestion des propriétaires et vérifiez une restauration sur APFS.",
-                              "Para una copia fiel, archiva la carpeta original con la propiedad activada y verifica una restauración en APFS."))
+        if lines.isEmpty {
+            lines.append(word("In den geprüften Metadaten wurden keine bekannten Grenzen gefunden. Prüfe nach dem Kopieren mit zfs-fskit compare, was übertragen wurde.",
+                              "No known limits were found in the inspected metadata. Use zfs-fskit compare after copying to verify what was transferred.",
+                              "Aucune limite connue n’a été détectée dans les métadonnées examinées. Après la copie, utilisez zfs-fskit compare pour vérifier les éléments transférés.",
+                              "No se detectaron límites conocidos en los metadatos examinados. Usa zfs-fskit compare después de copiar para comprobar qué se transfirió."))
+        } else {
+            if !examples.isEmpty {
+                lines.append(word("Beispielpfade · Vollständige Details mit zfs-fskit archive check-source",
+                                  "Example paths · Full details with zfs-fskit archive check-source",
+                                  "Exemples de chemins · Détails avec zfs-fskit archive check-source",
+                                  "Rutas de ejemplo · Detalles con zfs-fskit archive check-source"))
+                lines.append(contentsOf: examples)
+            }
+            if specialFiles > 0 || unchecked > 0 {
+                lines.append(word("Kläre Spezialdateien und ungeprüfte Pfade vor einer Kopie oder Archivierung.",
+                                  "Inspect special files and unchecked paths before copying or archiving.",
+                                  "Examinez les fichiers spéciaux et les chemins non vérifiés avant de copier ou d’archiver.",
+                                  "Revisa los archivos especiales y las rutas sin comprobar antes de copiar o archivar."))
+            }
+            lines.append(word("Archiviere unterstützte Dateien und Metadaten aus dem Originalordner mit aktivierter Eigentümerschaft und prüfe eine Wiederherstellung auf APFS.",
+                              "Archive supported files and metadata from the original folder with ownership enabled, then verify a restore on APFS.",
+                              "Archivez les fichiers et métadonnées pris en charge à partir du dossier original avec la gestion des propriétaires activée, puis vérifiez une restauration sur APFS.",
+                              "Archiva los archivos y metadatos compatibles de la carpeta original con la propiedad activada y verifica una restauración en APFS."))
         }
+        if systemManagedExtendedAttributes > 0 {
+            lines.append(word("macOS kann beim Kopieren einen eigenen Herkunftswert setzen. Solche Attribute in der Quelle · \(systemManagedExtendedAttributes)",
+                              "macOS can assign its own provenance when copying. Provenance attributes on the source · \(systemManagedExtendedAttributes)",
+                              "macOS peut attribuer sa propre provenance lors de la copie. Attributs de provenance sur la source · \(systemManagedExtendedAttributes)",
+                              "macOS puede asignar su propio valor de procedencia al copiar. Atributos de procedencia en el origen · \(systemManagedExtendedAttributes)"))
+        }
+        lines.insert(word("\(entries) Einträge erfasst", "\(entries) entries scanned", "\(entries) entrées recensées", "\(entries) entradas examinadas"), at: 0)
         return lines.joined(separator: "\n")
     }
 }
