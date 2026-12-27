@@ -256,19 +256,51 @@ struct Tools: Sendable {
 struct PoolScanProgress: Equatable, Sendable {
     let resilvering: Bool
     let examined: UInt64
-    let total: UInt64
+    let estimated: UInt64
+    let processed: UInt64
 
     static func parse(_ line: String, pool: String) -> PoolScanProgress? {
         let prefix = pool + ": "
         guard line.hasPrefix(prefix) else { return nil }
         let fields = line.dropFirst(prefix.count).split(separator: " ")
         guard fields.count == 9, fields[2] == "of", fields[4] == "bytes", fields[5] == "examined,",
-              fields[7] == "bytes", let examined = UInt64(fields[1]), let total = UInt64(fields[3]),
-              total > 0, examined <= total, UInt64(fields[6]) != nil else { return nil }
+              fields[7] == "bytes", [1, 3, 6].allSatisfy({ fields[$0].utf8.allSatisfy { (48...57).contains($0) } }),
+              let examined = UInt64(fields[1]), let estimated = UInt64(fields[3]),
+              let processed = UInt64(fields[6]) else { return nil }
         switch (fields[0], fields[8]) {
-        case ("resilver:", "resilvered"): return PoolScanProgress(resilvering: true, examined: examined, total: total)
-        case ("scrub:", "repaired"): return PoolScanProgress(resilvering: false, examined: examined, total: total)
+        case ("resilver:", "resilvered"):
+            return PoolScanProgress(resilvering: true, examined: examined, estimated: estimated, processed: processed)
+        case ("scrub:", "repaired"):
+            return PoolScanProgress(resilvering: false, examined: examined, estimated: estimated, processed: processed)
         default: return nil
+        }
+    }
+
+    func text(language: InstallLanguage = .preferred, locale: Locale = .current) -> String {
+        // Keep the byte counters exact so that completed writes remain visible
+        // when the examined count is unchanged at a multi-terabyte value.
+        let unit = language == .fr ? "o" : "B"
+        func amount(_ bytes: UInt64) -> String { "\(bytes.formatted(.number.locale(locale))) \(unit)" }
+        let examinedBytes = amount(examined)
+        let estimatedBytes = amount(estimated)
+        let processedBytes = amount(processed)
+        switch language {
+        case .de:
+            let phase = resilvering ? "Wiederaufbau" : "Datenprüfung"
+            let estimate = estimated == 0 ? "Keine ZFS-Schätzung verfügbar" : "\(estimatedBytes) von ZFS geschätzt"
+            return "\(phase)\n\(examinedBytes) untersucht · \(estimate)\n\(processedBytes) \(resilvering ? "rekonstruiert" : "repariert")"
+        case .en:
+            let phase = resilvering ? "Rebuild" : "Scrub"
+            let estimate = estimated == 0 ? "No ZFS estimate available" : "\(estimatedBytes) estimated by ZFS"
+            return "\(phase)\n\(examinedBytes) examined · \(estimate)\n\(processedBytes) \(resilvering ? "reconstructed" : "repaired")"
+        case .fr:
+            let phase = resilvering ? "Reconstruction" : "Vérification des données"
+            let estimate = estimated == 0 ? "Pas d’estimation ZFS" : "\(estimatedBytes) estimés par ZFS"
+            return "\(phase)\n\(examinedBytes) examinés · \(estimate)\n\(processedBytes) \(resilvering ? "reconstruits" : "réparés")"
+        case .es:
+            let phase = resilvering ? "Reconstrucción" : "Verificación de datos"
+            let estimate = estimated == 0 ? "Estimación de ZFS no disponible" : "\(estimatedBytes) estimados por ZFS"
+            return "\(phase)\n\(examinedBytes) examinados · \(estimate)\n\(processedBytes) \(resilvering ? "reconstruidos" : "reparados")"
         }
     }
 }

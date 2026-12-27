@@ -714,14 +714,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private static func showScanProgress(_ update: PoolScanProgress, in label: NSTextField, window: NSWindow) {
-        guard window.isVisible, let stack = label.superview as? NSStackView,
-              let examined = Int64(exactly: update.examined), let total = Int64(exactly: update.total) else { return }
-        let phase = update.resilvering ?
-            word("Wiederaufbau", "Rebuild", "Reconstruction", "Reconstrucción") :
-            word("Datenprüfung", "Scrub", "Vérification des données", "Verificación de datos")
-        let scannedSize = ByteCountFormatter.string(fromByteCount: examined, countStyle: .file)
-        let totalSize = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
-        label.stringValue = "\(phase) · \(scannedSize) / \(totalSize)"
+        guard window.isVisible, let stack = label.superview as? NSStackView else { return }
+        label.stringValue = update.text()
         let size = stack.fittingSize
         let width = max(window.contentView?.bounds.width ?? 0, size.width + 48)
         window.setContentSize(NSSize(width: width, height: size.height + 40))
@@ -747,6 +741,8 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              "Vérification du pool et des disques…", "Comprobando el pool y las unidades…")
         }
         let label = NSTextField(labelWithString: text)
+        label.cell?.usesSingleLineMode = false
+        label.maximumNumberOfLines = 3
         let progress = progressWindow(pool, text: text, label: label)
         let report: String
         do {

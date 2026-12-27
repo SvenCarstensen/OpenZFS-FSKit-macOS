@@ -116,7 +116,10 @@ missing leaf by its ZFS vdev GUID. The replacement partition stays outside
 the active vdev registry until attach.
 
 Native ZFS resilvering reconstructs the missing member from the three
-survivors. The service reports phases and scan byte counts in Terminal.
+survivors. The menu and CLI report the bytes examined, the estimated scan
+size and the bytes reconstructed. Examined bytes can exceed the estimate
+while reconstruction continues. During the verification scrub, the last
+counter reports bytes repaired.
 It waits for resilvering and detachment of the old leaf, completes a
 verification scrub, exports, and verifies a healthy read-only reimport of
 all four members. The installed command updates the registered UUID and

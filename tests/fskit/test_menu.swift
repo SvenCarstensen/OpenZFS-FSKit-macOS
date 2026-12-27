@@ -1651,17 +1651,47 @@ private func testCreateRecoveryReceipt() throws {
 }
 
 private func testGUIProgress() throws {
-    let resilver = PoolScanProgress(resilvering: true, examined: 10, total: 25)
-    let scrub = PoolScanProgress(resilvering: false, examined: 10, total: 25)
+    let resilver = PoolScanProgress(resilvering: true, examined: 10, estimated: 25, processed: 3)
+    let scrub = PoolScanProgress(resilvering: false, examined: 10, estimated: 25, processed: 3)
     try require(PoolScanProgress.parse("\(pool): resilver: 10 of 25 bytes examined, 3 bytes resilvered",
                                        pool: pool) == resilver, "retain a checked resilver progress update")
     try require(PoolScanProgress.parse("\(pool): scrub: 10 of 25 bytes examined, 3 bytes repaired",
                                        pool: pool) == scrub, "retain a checked scrub progress update")
+    let locale = Locale(identifier: "en_US")
+    let rebuilt = ["3 B rekonstruiert", "3 B reconstructed", "3 o reconstruits", "3 B reconstruidos"]
+    let repaired = ["3 B repariert", "3 B repaired", "3 o réparés", "3 B reparados"]
+    let examinedAndEstimate = ["10 B untersucht · 25 B von ZFS geschätzt", "10 B examined · 25 B estimated by ZFS",
+                               "10 o examinés · 25 o estimés par ZFS", "10 B examinados · 25 B estimados por ZFS"]
+    let unknown = ["Keine ZFS-Schätzung verfügbar", "No ZFS estimate available",
+                   "Pas d’estimation ZFS", "Estimación de ZFS no disponible"]
+    let initial = PoolScanProgress.parse("\(pool): scrub: 0 of 0 bytes examined, 0 bytes repaired", pool: pool)
+    for (index, language) in InstallLanguage.allCases.enumerated() {
+        let rebuildText = resilver.text(language: language, locale: locale)
+        let scrubText = scrub.text(language: language, locale: locale)
+        try require(rebuildText.contains(examinedAndEstimate[index]) && rebuildText.hasSuffix(rebuilt[index]) &&
+                    scrubText.contains(examinedAndEstimate[index]) && scrubText.hasSuffix(repaired[index]) &&
+                    !rebuildText.contains("%") && !scrubText.contains("%"),
+                    "label the exact counters and ZFS estimate separately in \(language)")
+        try require(initial?.text(language: language, locale: locale).contains(unknown[index]) == true,
+                    "display counters when the ZFS estimate is unavailable in \(language)")
+    }
+    let phase = "\(pool): resilver: 8800000000000 of 7800000000000 bytes examined,"
+    let earlier = PoolScanProgress.parse(phase + " 999999999999 bytes resilvered", pool: pool)
+    let later = PoolScanProgress.parse(phase + " 1000000000000 bytes resilvered", pool: pool)
+    try require(earlier?.examined == 8_800_000_000_000 && earlier?.estimated == 7_800_000_000_000 &&
+                later?.examined == earlier?.examined && later?.estimated == earlier?.estimated &&
+                earlier?.text(language: .en, locale: locale).hasSuffix("999,999,999,999 B reconstructed") == true &&
+                later?.text(language: .en, locale: locale).hasSuffix("1,000,000,000,000 B reconstructed") == true,
+                "show increments in reconstructed bytes after the examined count exceeds the estimate and stops changing")
+    let maximum = PoolScanProgress.parse("\(pool): scrub: \(UInt64.max) of 1 bytes examined, \(UInt64.max) bytes repaired", pool: pool)
+    try require(maximum?.text(language: .en, locale: locale).hasSuffix("18,446,744,073,709,551,615 B repaired") == true,
+                "format the full unsigned byte count exactly")
     for line in ["wrong-pool: scrub: 10 of 25 bytes examined, 3 bytes repaired",
                  "\(pool): scrub: 10 of 25 bytes examined, 3 bytes resilvered",
                  "\(pool): scrub: -1 of 25 bytes examined, 3 bytes repaired",
-                 "\(pool): scrub: 26 of 25 bytes examined, 3 bytes repaired",
-                 "\(pool): scrub: 0 of 0 bytes examined, 0 bytes repaired"] {
+                 "\(pool): scrub: +1 of 25 bytes examined, 3 bytes repaired",
+                 "\(pool): scrub: 10 of 25 bytes examined, -1 bytes repaired",
+                 "\(pool): scrub: 10 of 25 bytes examined, 18446744073709551616 bytes repaired"] {
         try require(PoolScanProgress.parse(line, pool: pool) == nil,
                     "reject malformed or unrelated pool progress: \(line)")
     }

@@ -251,14 +251,16 @@ class RebuildTest(VirtualDiskTests):
                     trace = log.read_text()
                     samples = pattern.findall(trace)
                     pid = self.rebuild_child(cli, pid_file) if samples else None
-                    if pid is not None and 0 <= int(samples[-1][0]) < int(samples[-1][1]):
+                    # The expected scan size is an estimate. A running scan may
+                    # exceed it while the replacement is still receiving writes.
+                    if pid is not None and int(samples[-1][0]) > 0:
                         os.kill(pid, signal.SIGSTOP)
                         killed = False
                         try:
                             wait_stopped(pid)
                             trace = log.read_text()
                             examined, total = map(int, pattern.findall(trace)[-1])
-                            require(examined < total and 'starting verification scrub' not in trace and
+                            require('starting verification scrub' not in trace and
                                     'exporting' not in trace,
                                     'Rebuild passed the interruption point before the worker stopped')
                             journal = self.journal.read_bytes()
