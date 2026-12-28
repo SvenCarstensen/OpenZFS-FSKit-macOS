@@ -83,18 +83,43 @@ extension BootPlan {
         "'" + text.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    static func authorize(_ script: String, prompt: String? = nil) throws {
+    enum AuthorizationPrompt {
+        case startup, access, maintenance
+
+        var text: String {
+            switch self {
+            case .startup:
+                word("OpenZFS FSKit – Autostart für dieses Benutzerkonto ändern.",
+                     "OpenZFS FSKit – Change automatic startup for this user account.",
+                     "OpenZFS FSKit – Modifier le démarrage automatique pour ce compte.",
+                     "OpenZFS FSKit – Cambiar el inicio automático de esta cuenta.")
+            case .access:
+                word("OpenZFS FSKit – Poolverwaltung für dieses Benutzerkonto einrichten.",
+                     "OpenZFS FSKit – Set up pool management for this user account.",
+                     "OpenZFS FSKit – Configurer la gestion des pools pour ce compte.",
+                     "OpenZFS FSKit – Configurar la gestión de pools para esta cuenta.")
+            case .maintenance:
+                word("OpenZFS FSKit – Systemdienst für die Poolverwaltung warten.",
+                     "OpenZFS FSKit – Service the system component for pool management.",
+                     "OpenZFS FSKit – Effectuer la maintenance du service système des pools.",
+                     "OpenZFS FSKit – Realizar el mantenimiento del servicio del sistema de pools.")
+            }
+        }
+    }
+
+    static func authorizationArguments(_ script: String, prompt: AuthorizationPrompt) -> [String] {
         let source = """
             on run args
                 do shell script (item 1 of args) with prompt (item 2 of args) with administrator privileges
             end run
             """
-        let message = prompt ?? word("OpenZFS FSKit – Autostart für dieses Benutzerkonto ändern.",
-                                     "OpenZFS FSKit – Change automatic startup for this user account.",
-                                     "OpenZFS FSKit – Modifier le démarrage automatique pour ce compte.",
-                                     "OpenZFS FSKit – Cambiar el inicio automático de esta cuenta.")
+        return ["-e", source, script, prompt.text]
+    }
+
+    static func authorize(_ script: String, prompt: AuthorizationPrompt = .startup) throws {
         do {
-            _ = try Tools.runGUIProcess(URL(fileURLWithPath: "/usr/bin/osascript"), ["-e", source, script, message])
+            _ = try Tools.runGUIProcess(URL(fileURLWithPath: "/usr/bin/osascript"),
+                                        authorizationArguments(script, prompt: prompt))
         } catch {
             let summary = word("Der Systemdienst konnte nicht eingerichtet werden.",
                                "The system service could not be set up.",
@@ -433,10 +458,6 @@ enum AccessPlan {
         let contents = tools.host.appendingPathComponent("Contents")
         let hostID = String(identifier.dropLast(5))
         if enrolled {
-            let prompt = word("OpenZFS FSKit – Systemdienst für die Poolverwaltung warten.",
-                              "OpenZFS FSKit – Service the system component for pool management.",
-                              "OpenZFS FSKit – Effectuer la maintenance du service système des pools.",
-                              "OpenZFS FSKit – Realizar el mantenimiento del servicio del sistema de pools.")
             if !currentPayload {
                 var lock: Int32?
                 defer { if let lock { close(lock) } }
@@ -449,11 +470,11 @@ enum AccessPlan {
                       let previousListener = try protectedPlist(listener),
                       let previousStartup = try protectedPlist(startup) else { throw PoolFailure(ejectBeforeSetup) }
                 try BootPlan.authorize(updateScript(contents: contents, team: team, identifier: hostID,
-                                                     previous: (previousListener, previousStartup)), prompt: prompt)
+                                                     previous: (previousListener, previousStartup)), prompt: .maintenance)
             } else if !jobLoaded(label) || !jobLoaded(startupLabel) {
                 guard let previousListener = try protectedPlist(listener),
                       let previousStartup = try protectedPlist(startup) else { throw PoolFailure(unavailable) }
-                try BootPlan.authorize(repairScript(previous: (previousListener, previousStartup)), prompt: prompt)
+                try BootPlan.authorize(repairScript(previous: (previousListener, previousStartup)), prompt: .maintenance)
             }
             guard ready else { throw PoolFailure(unavailable) }
             try refreshStartupAgentsLocked(tools: tools, account: account, starting: false)
@@ -491,11 +512,7 @@ enum AccessPlan {
                                        migration: legacy.map { ($0.listener, $0.startup) })
         if let legacy { try BootPlan.writeSelection(legacy.plan.record) }
         do {
-            let prompt = word("OpenZFS FSKit – Poolverwaltung für dieses Benutzerkonto einrichten.",
-                              "OpenZFS FSKit – Set up pool management for this user account.",
-                              "OpenZFS FSKit – Configurer la gestion des pools pour ce compte.",
-                              "OpenZFS FSKit – Configurar la gestión de pools para esta cuenta.")
-            try BootPlan.authorize(script, prompt: prompt)
+            try BootPlan.authorize(script, prompt: .access)
         } catch {
             if let legacy, !enrolled, (try? BootPlan.readSelection()) == legacy.plan.record {
                 try? BootPlan.removeSelection()

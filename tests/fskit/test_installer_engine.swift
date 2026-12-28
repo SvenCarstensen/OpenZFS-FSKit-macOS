@@ -47,6 +47,7 @@ private struct Fixture {
     }
 
     func transaction(language: InstallLanguage = .de,
+                     checkExisting: @escaping (URL) throws -> Void = { _ in },
                      inactive: @escaping () throws -> Void = {},
                      otherApps: @escaping (URL) throws -> Void = { _ in },
                      prepare: @escaping (ExtensionReplacement) throws -> Void = { _ in },
@@ -64,10 +65,11 @@ private struct Fixture {
                 return ["Signierter Testbuild"]
             },
             verifyExisting: { url in
+                try checkExisting(url)
                 guard let version = try? self.version(at: url), ["new", "old"].contains(version) else {
                     throw InstallerError("Test-Signatur ungültig.")
                 }
-                return []
+                return Data(version.utf8)
             },
             prepareExtension: { _, _, phase, _ in try inactive(); try prepare(phase) },
             checkOtherApps: otherApps, copy: copy, updateRegistration: register, verifyPublished: published
@@ -87,6 +89,137 @@ private struct Fixture {
         for directory in [home, applications] where fm.fileExists(atPath: directory.path) {
             let files = try fm.contentsOfDirectory(atPath: directory.path)
             try expect(!files.contains { $0.hasPrefix(".openzfs-fskit.") }, "staging should be removed")
+        }
+    }
+}
+
+private func checkAppMetadataChanges(_ root: URL) throws {
+    let attribute = "org.openzfsonosx.installer-test"
+    func setMarker(_ app: URL) throws {
+        var value: UInt8 = 1
+        try expect(setxattr(app.path, attribute, &value, 1, 0, XATTR_NOFOLLOW) == 0, "set fixture marker")
+    }
+    func touchStatusTime(_ app: URL) throws {
+        var before = stat(), after = stat()
+        try expect(lstat(app.path, &before) == 0, "stat original fixture")
+        try setMarker(app)
+        try expect(removexattr(app.path, attribute, XATTR_NOFOLLOW) == 0, "remove fixture marker")
+        try expect(lstat(app.path, &after) == 0 && before.st_ino == after.st_ino &&
+                   before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec &&
+                   before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec &&
+                   (before.st_ctimespec.tv_sec != after.st_ctimespec.tv_sec ||
+                    before.st_ctimespec.tv_nsec != after.st_ctimespec.tv_nsec), "isolated directory ctime drift")
+    }
+    func addACL(_ app: URL) throws {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        task.arguments = ["+a", "everyone allow readattr", app.path]
+        try task.run()
+        task.waitUntilExit()
+        try expect(task.terminationStatus == 0, "add ACL to disposable fixture")
+    }
+
+    let refreshed = try Fixture(root, name: "app-status-refresh")
+    try refreshed.previous()
+    try addACL(refreshed.app)
+    let update = refreshed.transaction(prepare: { phase in
+        if phase == .preview || phase == .publish { try touchStatusTime(refreshed.app) }
+    })
+    _ = try update.install(includeCLI: false, updatePath: false) { _, _ in }
+    try expect(try refreshed.version() == "new", "update tolerates incidental status time changes")
+    try refreshed.assertNoStage()
+
+    let mutations: [(String, (URL) throws -> Void)] = [
+        ("access-mode", { try fm.setAttributes([.posixPermissions: 0o711], ofItemAtPath: $0.path) }),
+        ("acl", addACL),
+        ("user-attribute", setMarker),
+        ("other-valid-build", { app in
+            // Editing a child in place does not update the directory timestamps.
+            try Data("new".utf8).write(to: app.appendingPathComponent("fixture-signer"))
+        }),
+        ("replaced-directory", { app in
+            try fm.moveItem(at: app, to: app.appendingPathExtension("original"))
+            try fm.createDirectory(at: app, withIntermediateDirectories: false)
+            try Data("old".utf8).write(to: app.appendingPathComponent("fixture-signer"))
+        })
+    ]
+    for (name, mutate) in mutations {
+        let fixture = try Fixture(root, name: "app-change-" + name)
+        try fixture.previous()
+        let guarded = fixture.transaction(prepare: { phase in
+            if phase == .publish { try mutate(fixture.app) }
+        })
+        try mustFail(containing: EngineMessage.destinationChanged.text(.de)) {
+            _ = try guarded.install(includeCLI: false, updatePath: false) { _, _ in }
+        }
+        try expect(try fixture.version() == (name == "other-valid-build" ? "new" : "old"), "preserve changed app: " + name)
+        try fixture.assertNoStage()
+    }
+
+    let swapped = try Fixture(root, name: "changed-displaced-app")
+    try swapped.previous()
+    var checkedBackup = false
+    let lateChange = swapped.transaction(checkExisting: { url in
+        if url != swapped.app {
+            // The swap moved the original here. Model an edit through an open descriptor.
+            try Data("new".utf8).write(to: url.appendingPathComponent("fixture-signer"))
+            checkedBackup = true
+        }
+    })
+    try mustFail(containing: EngineMessage.concurrentDestinationChange.text(.de)) {
+        _ = try lateChange.install(includeCLI: false, updatePath: false) { _, _ in }
+    }
+    try expect(checkedBackup && (try swapped.version()) == "new", "restore the concurrently changed original")
+    try expect(!fm.fileExists(atPath: swapped.app.appendingPathComponent("Contents").path), "restore its exact directory")
+    try swapped.assertNoStage()
+
+    let damaged = try Fixture(root, name: "status-refresh-invalid-signature")
+    try damaged.previous()
+    let recheck = damaged.transaction(prepare: { phase in
+        if phase == .publish {
+            try touchStatusTime(damaged.app)
+            try Data("invalid".utf8).write(to: damaged.app.appendingPathComponent("fixture-signer"))
+        }
+    })
+    try mustFail(containing: "Signatur ungültig") {
+        _ = try recheck.install(includeCLI: false, updatePath: false) { _, _ in }
+    }
+    try expect(try damaged.version() == "invalid", "preserve concurrent edit after signature check")
+    try damaged.assertNoStage()
+}
+
+private func checkModulePaths() throws {
+    let userTemporaryDirectory = fm.temporaryDirectory
+    for parent in [URL(fileURLWithPath: "/private/tmp"), userTemporaryDirectory] {
+        let root = parent.appendingPathComponent("fskit-path-test-" + UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("Fixture.app")
+        let binary = app.appendingPathComponent(InstallEngine.extensionExecutable)
+        try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: binary)
+        guard let ptr = realpath(app.path, nil) else { throw InstallerError("Fixture path unavailable") }
+        let physical = String(cString: ptr)
+        free(ptr)
+        let physicalURL = URL(fileURLWithPath: physical)
+        let expected = physicalURL.appendingPathComponent(InstallEngine.extensionRelativePath)
+        let paths = physical.hasPrefix("/private/tmp/") || physical.hasPrefix("/private/var/")
+            ? [physical, String(physical.dropFirst("/private".count))] : [physical]
+        for path in paths {
+            try expect(try InstallEngine.checkedModuleBundle(in: URL(fileURLWithPath: path)).path == expected.path,
+                       "accept physical module and standard system aliases")
+        }
+        let alias = root.appendingPathComponent("Redirect.app")
+        try fm.createSymbolicLink(at: alias, withDestinationURL: app)
+        try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
+            _ = try InstallEngine.checkedModuleBundle(in: alias)
+        }
+        try fm.removeItem(at: binary)
+        let other = root.appendingPathComponent("other-binary")
+        try Data().write(to: other)
+        try fm.createSymbolicLink(at: binary, withDestinationURL: other)
+        try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
+            _ = try InstallEngine.checkedModuleBundle(in: app)
         }
     }
 }
@@ -209,15 +342,26 @@ private struct RunningProbe {
 private func checkProcessShutdown(_ root: URL) throws {
     let old = root.appendingPathComponent("fixture-old")
     let new = root.appendingPathComponent("fixture-new")
-    let stopped = try RunningProbe(old, mode: "term")
+    let module = root.appendingPathComponent("ZFSFSKit")
+    try fm.copyItem(at: old, to: module)
+    let stopped = try RunningProbe(module, mode: "term")
     defer { stopped.close() }
+    let ps = Process(), psOutput = Pipe()
+    ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+    ps.arguments = ["-p", String(stopped.identity.pid), "-ww", "-o", "pid=,uid=,comm="]
+    ps.standardOutput = psOutput
+    try ps.run()
+    let staleRow = String(decoding: psOutput.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    ps.waitUntilExit()
+    try expect(ps.terminationStatus == 0 && staleRow.hasSuffix("\(module.path)\n"), "capture actual module row")
+    let stoppedHash = try stopped.identity.codeDirectoryHash()
     try ExtensionShutdown.stop(stopped.identity, recheck: { [stopped.identity] }, grace: 0.3)
     stopped.child.waitUntilExit()
     try expect(stopped.child.terminationReason == .uncaughtSignal &&
                stopped.child.terminationStatus == SIGTERM, "ordinary termination comes first")
     let exitedPID = stopped.identity.pid
     let beforeAudit = try ModuleRuntime.readIfRunning(pid: exitedPID) {
-        try ExtensionProcess(pid: exitedPID, path: old.path, requireLaunchd: false)
+        try ExtensionProcess(pid: exitedPID, path: module.path, requireLaunchd: false)
     }
     try expect(beforeAudit == nil, "a process that exits after enumeration allows a cold probe")
     let beforeHash = try ModuleRuntime.readIfRunning(pid: exitedPID) {
@@ -225,10 +369,52 @@ private func checkProcessShutdown(_ root: URL) throws {
     }
     try expect(beforeHash == nil, "a process that exits after audit-token lookup allows a cold probe")
 
+    let otherRow = "\(getpid()) \(getuid()) /tmp/installer-engine-test\n"
+    let id = "org.example.openzfs"
+    for checkWorkers in [true, false] {
+        let scanned = try InstallEngine.scanExtensionProcesses(otherRow + staleRow, id: id, path: module.path,
+                                                                checkWorkers: checkWorkers)
+        try expect(scanned.isEmpty, "discard the actual row of a reaped extension")
+    }
+    let workspaceOnly = try InstallEngine.scanExtensionProcesses(otherRow, id: id, path: module.path,
+                                                                  checkWorkers: true, listedExtensionPIDs: [exitedPID])
+    try expect(workspaceOnly.isEmpty, "discard a vanished Workspace extension missing from ps")
+    let staleWorker = "\(exitedPID) \(getuid()) /tmp/zfs-fskit-pool\n"
+    let workspaceWorker = try InstallEngine.scanExtensionProcesses(otherRow + staleWorker, id: id, path: module.path,
+                                                                    checkWorkers: true, listedPoolPIDs: [exitedPID])
+    try expect(workspaceWorker.isEmpty, "discard a vanished worker from both snapshots")
+    try mustFail(containing: EngineMessage.extensionResources.text(.preferred)) {
+        _ = try InstallEngine.scanExtensionProcesses(otherRow, id: id, path: module.path,
+                                                     checkWorkers: true, lease: stopped.identity)
+    }
+    try expect(try !InstallEngine.verifyRunningProcesses([stopped.identity], hash: stoppedHash),
+               "a reaped module after enumeration leaves verification pending")
+    try expect(try InstallEngine.stoppableProcesses([stopped.identity], path: module.path, previousHash: stoppedHash,
+                                                    incomingHash: nil, phase: .publish).isEmpty,
+               "replacement skips a module that exits before hash and resource inspection")
+
     let stubborn = try RunningProbe(old, mode: "ignore")
     defer { stubborn.close() }
     let foreign = try RunningProbe(new, mode: "ignore")
     defer { foreign.close() }
+    let foreignRow = "\(foreign.identity.pid) \(getuid()) \(module.path)\n"
+    try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
+        _ = try InstallEngine.scanExtensionProcesses(otherRow + foreignRow, id: id, path: module.path,
+                                                     checkWorkers: true)
+    }
+    try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
+        _ = try InstallEngine.scanExtensionProcesses(otherRow, id: id, path: module.path, checkWorkers: true,
+                                                     listedExtensionPIDs: [foreign.identity.pid])
+    }
+    try mustFail(containing: EngineMessage.runningApp.text(.preferred)) {
+        _ = try InstallEngine.scanExtensionProcesses(otherRow, id: id, path: module.path, checkWorkers: true,
+                                                     listedPoolPIDs: [foreign.identity.pid])
+    }
+    try expect(try InstallEngine.verifyRunningProcesses([stopped.identity, stubborn.identity], hash: stoppedHash),
+               "verification still accepts a matching live module")
+    try mustFail(containing: EngineMessage.verifyExtension.text(.preferred)) {
+        _ = try InstallEngine.verifyRunningProcesses([stubborn.identity, foreign.identity], hash: stoppedHash)
+    }
     try mustFail(containing: EngineMessage.extensionIdentity.text(.preferred)) {
         _ = try ModuleRuntime.readIfRunning(pid: stubborn.identity.pid) {
             try ExtensionProcess(pid: stubborn.identity.pid, path: new.path, requireLaunchd: false)
@@ -260,6 +446,10 @@ private func checkProcessShutdown(_ root: URL) throws {
 
     let active = try RunningProbe(old, mode: "active")
     defer { active.close() }
+    try mustFail(containing: EngineMessage.extensionResources.text(.preferred)) {
+        _ = try InstallEngine.stoppableProcesses([active.identity], path: old.path, previousHash: stoppedHash,
+                                                 incomingHash: nil, phase: .publish)
+    }
     try mustFail(containing: EngineMessage.extensionResources.text(.preferred)) {
         try ExtensionShutdown.stop(active.identity, recheck: {
             try active.identity.checkResources()
@@ -309,6 +499,8 @@ private struct InstallerEngineTests {
         try expect(!accepts(lines, pid: 321), "a client of the same executable must exit")
         try expect(!accepts(lines.filter { !$0.contains("--access-listener") }), "verify the listener role")
         try expect(InstallEngine.listenerJob(for: "/tmp/zfs-fskit-disks") == nil, "only fixed system paths")
+        try checkModulePaths()
+        try checkAppMetadataChanges(root)
         try checkProfiles()
         try checkLanguages(root)
         try checkProcessShutdown(root)
@@ -409,10 +601,10 @@ private struct InstallerEngineTests {
 
         let tampered = try Fixture(root, name: "tampered")
         try tampered.previous()
-        let modifiesCopy = tampered.transaction { } copy: { source, target in
+        let modifiesCopy = tampered.transaction(copy: { source, target in
             try fm.copyItem(at: source, to: target)
             try Data("tampered".utf8).write(to: target.appendingPathComponent("fixture-signer"))
-        }
+        })
         try mustFail(containing: "Signatur ungültig") {
             _ = try modifiesCopy.install(includeCLI: true, updatePath: true) { _, _ in }
         }

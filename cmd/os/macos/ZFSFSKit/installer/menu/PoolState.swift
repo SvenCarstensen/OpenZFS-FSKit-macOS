@@ -10,7 +10,7 @@ struct PoolFailure: LocalizedError {
 }
 
 func word(_ de: String, _ en: String, _ fr: String, _ es: String) -> String {
-    switch InstallLanguage.preferred {
+    switch MenuSetupLanguage.current {
     case .de: de
     case .en: en
     case .fr: fr

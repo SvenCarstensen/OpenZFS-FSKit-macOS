@@ -12,11 +12,20 @@ enum InstallerEntry {
         screenshot()
 #else
         let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.first == "--check" {
+        // Launch Services can pass a legacy process serial number.
+        let launchServicesArgument = arguments.count == 1 && arguments[0].range(
+            of: #"\A-psn_[0-9]+_[0-9]+\z"#, options: .regularExpression) != nil
+
+        switch arguments {
+        case _ where arguments.isEmpty || launchServicesArgument:
+            OpenZFSInstaller.main()
+        case ["--help"], ["-h"]:
+            print(UIString.installerUsage.text(.preferred))
+        case _ where arguments.first == "--check":
             runCheck(Array(arguments.dropFirst()))
-        } else if arguments == ["--install"] {
+        case ["--install"]:
             runInstall()
-        } else if arguments == ["--verify-extension"] {
+        case ["--verify-extension"]:
             do {
                 let active = try InstallEngine.verifyRunningExtension()
                 print((active ? EngineMessage.extensionVerified : .extensionPending).text(.preferred))
@@ -25,11 +34,11 @@ enum InstallerEntry {
                 writeError(error.localizedDescription)
                 exit(1)
             }
-        } else if arguments == ["--enable-access"] {
-            do { try MenuHelper.enableAccess() }
+        case ["--enable-access"]:
+            do { try MenuHelper.enableAccess(language: .preferred) }
             catch { writeError(error.localizedDescription); exit(1) }
-        } else {
-            OpenZFSInstaller.main()
+        default:
+            usageError(arguments)
         }
 #endif
     }
@@ -99,8 +108,7 @@ enum InstallerEntry {
                   let requested = InstallLanguage(rawValue: arguments[1]) {
             language = requested
         } else {
-            writeError(UIString.checkUsage.text(.preferred))
-            exit(2)
+            usageError(["--check"] + arguments)
         }
 
         do {
@@ -111,6 +119,14 @@ enum InstallerEntry {
             writeError(error.localizedDescription)
             exit(1)
         }
+    }
+
+    private static func usageError(_ arguments: [String]) -> Never {
+        let language = InstallLanguage.preferred
+        let supplied = arguments.map { String(reflecting: $0) }.joined(separator: " ")
+        writeError("\(UIString.invalidInstallerArguments.text(language)) \(supplied)\n\n"
+            + UIString.installerUsage.text(language))
+        exit(2)
     }
 #endif
 
@@ -192,33 +208,37 @@ private enum AccessStatus {
 }
 
 private enum MenuHelper {
-    static func registeredPools() throws -> [String] {
-        let data = try run(["--list-registered-pools"], captureOutput: true)
+    static func registeredPools(language: InstallLanguage) throws -> [String] {
+        let data = try run(["--list-registered-pools"], language: language, captureOutput: true)
         return try JSONDecoder().decode([String].self, from: data)
     }
 
-    static func enable(for pool: String) throws {
-        _ = try run(["--enable-boot", pool], captureOutput: false)
+    static func enable(for pool: String, language: InstallLanguage) throws {
+        _ = try run(["--enable-boot", pool], language: language, captureOutput: false)
     }
 
-    static func accessReady() -> Bool {
-        (try? run(["--access-ready"], captureOutput: false)) != nil
+    static func accessReady(language: InstallLanguage) -> Bool {
+        (try? run(["--access-ready"], language: language, captureOutput: false)) != nil
     }
 
-    static func enableAccess() throws {
-        _ = try run(["--enable-access"], captureOutput: false)
+    static func enableAccess(language: InstallLanguage) throws {
+        _ = try run(["--enable-access"], language: language, captureOutput: false)
     }
 
-    private static func run(_ arguments: [String], captureOutput: Bool) throws -> Data {
+    private static func run(_ arguments: [String], language: InstallLanguage, captureOutput: Bool) throws -> Data {
         let process = Process()
         let output = captureOutput ? Pipe() : nil
         let error = Pipe()
-        process.executableURL = try InstallEngine.verifiedMenuExecutable()
-        process.arguments = arguments
+        process.arguments = MenuSetupLanguage.arguments(arguments, language: language)
         process.standardInput = FileHandle.nullDevice
         process.standardError = error
         process.standardOutput = output.map { $0 as Any } ?? FileHandle.nullDevice
-        try process.run()
+        do {
+            process.executableURL = try InstallEngine.verifiedMenuExecutable(language: language)
+            try process.run()
+        } catch {
+            throw InstallerError.localized(error, for: language, fallback: .menuHelperFailed)
+        }
         let data = output?.fileHandleForReading.readDataToEndOfFile() ?? Data()
         let diagnostics = error.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
@@ -226,7 +246,7 @@ private enum MenuHelper {
             let detail = String(decoding: diagnostics, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !detail.isEmpty { throw MenuFailure(detail) }
-            throw CocoaError(.executableLoad)
+            throw InstallerError(.menuHelperFailed, language: language)
         }
         return data
     }
@@ -375,7 +395,7 @@ private final class InstallerModel: ObservableObject {
             progress = 1
             step = .complete
             await launchMenuBarApp()
-            let ready = await Task.detached(priority: .utility) { MenuHelper.accessReady() }.value
+            let ready = await Task.detached(priority: .utility) { MenuHelper.accessReady(language: language) }.value
             accessStatus = ready ? .enabled : .needed
             await loadStartupPools()
         }
@@ -399,9 +419,10 @@ private final class InstallerModel: ObservableObject {
     }
 
     private func loadStartupPools() async {
+        let language = language
         do {
             startupPools = .available(try await Task.detached(priority: .utility) {
-                try MenuHelper.registeredPools()
+                try MenuHelper.registeredPools(language: language)
             }.value)
         } catch {
             startupPools = .unavailable
@@ -410,11 +431,14 @@ private final class InstallerModel: ObservableObject {
 
     func configureAccess() {
         guard step == .complete, !isBusy, accessStatus == .needed || accessStatus == .failed else { return }
+        let language = language
         accessStatus = .configuring
         accessFailure = nil
         Task {
             do {
-                try await Task.detached(priority: .userInitiated) { try MenuHelper.enableAccess() }.value
+                try await Task.detached(priority: .userInitiated) {
+                    try MenuHelper.enableAccess(language: language)
+                }.value
                 accessStatus = .enabled
                 await loadStartupPools()
             } catch {
@@ -427,11 +451,12 @@ private final class InstallerModel: ObservableObject {
     func configureStartup() {
         guard step == .complete, canConfigureStartup, let pool = startupPool,
               case .available(let pools) = startupPools, pools.contains(pool) else { return }
+        let language = language
         startupStatus = .configuring
         Task {
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try MenuHelper.enable(for: pool)
+                    try MenuHelper.enable(for: pool, language: language)
                 }.value
                 startupStatus = .enabled
             } catch {

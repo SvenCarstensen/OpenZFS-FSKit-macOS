@@ -90,7 +90,8 @@ enum UIString {
     case note
     case notes
     case checkPassed
-    case checkUsage
+    case installerUsage
+    case invalidInstallerArguments
     case ok
 
     func text(_ language: InstallLanguage) -> String {
@@ -728,12 +729,59 @@ enum UIString {
                 "Vérifications d’installation réussies.",
                 "Comprobaciones de instalación superadas."
             )
-        case .checkUsage:
+        case .installerUsage:
             (
-                "Usage: OpenZFSInstaller --check [--language de|en|fr|es]",
-                "Aufruf: OpenZFSInstaller --check [--language de|en|fr|es]",
-                "Utilisation : OpenZFSInstaller --check [--language de|en|fr|es]",
-                "Uso: OpenZFSInstaller --check [--language de|en|fr|es]"
+                """
+                Usage: OpenZFSInstaller [command]
+                Run without arguments to open the installer window.
+
+                  --help, -h           Show this help.
+                  --check [--language de|en|fr|es]
+                                       Check the installation requirements.
+                  --install            Install the app and CLI for the current user.
+                  --verify-extension   Verify the running filesystem extension.
+                  --enable-access      Set up pool access for the current user.
+                """,
+                """
+                Aufruf: OpenZFSInstaller [Befehl]
+                Ohne Argumente öffnet sich das Installationsfenster.
+
+                  --help, -h           Diese Hilfe anzeigen.
+                  --check [--language de|en|fr|es]
+                                       Die Installationsvoraussetzungen prüfen.
+                  --install            App und Kommandozeilenwerkzeuge für den aktuellen Benutzer installieren.
+                  --verify-extension   Die laufende Dateisystemerweiterung überprüfen.
+                  --enable-access      Den Pool-Zugriff für den aktuellen Benutzer einrichten.
+                """,
+                """
+                Utilisation : OpenZFSInstaller [commande]
+                Sans argument, la fenêtre d’installation s’ouvre.
+
+                  --help, -h           Afficher cette aide.
+                  --check [--language de|en|fr|es]
+                                       Vérifier la configuration requise pour l’installation.
+                  --install            Installer l’app et les outils en ligne de commande pour l’utilisateur actuel.
+                  --verify-extension   Vérifier l’extension de système de fichiers en cours d’exécution.
+                  --enable-access      Configurer l’accès aux pools pour l’utilisateur actuel.
+                """,
+                """
+                Uso: OpenZFSInstaller [comando]
+                Si se ejecuta sin argumentos, se abre la ventana del instalador.
+
+                  --help, -h           Mostrar esta ayuda.
+                  --check [--language de|en|fr|es]
+                                       Comprobar los requisitos de instalación.
+                  --install            Instalar la app y las herramientas de línea de comandos para el usuario actual.
+                  --verify-extension   Verificar la extensión del sistema de archivos en ejecución.
+                  --enable-access      Configurar el acceso a los pools para el usuario actual.
+                """
+            )
+        case .invalidInstallerArguments:
+            (
+                "Invalid arguments:",
+                "Ungültige Argumente:",
+                "Arguments non valides :",
+                "Argumentos no válidos:"
             )
         case .ok:
             (

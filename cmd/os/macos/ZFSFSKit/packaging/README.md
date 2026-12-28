@@ -1,6 +1,6 @@
 # Packaging OpenZFS FSKit for macOS
 
-For OpenZFS FSKit 2.4.1 (development build 2453) distribution on Apple silicon with macOS 27 or
+For OpenZFS FSKit 2.4.1 (development build 2454) distribution on Apple silicon with macOS 27 or
 later, use the [installer build guide](../installer/README.md). The installer adds the
 signed menu bar app and CLI to the host bundle. Its `--install` command installs the
 app and CLI links per user without editing PATH. Setup starts the menu for the current

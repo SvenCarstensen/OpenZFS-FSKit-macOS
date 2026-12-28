@@ -20,6 +20,30 @@ enum InstallLanguage: String, CaseIterable, Sendable {
     }
 }
 
+enum MenuSetupLanguage {
+    @TaskLocal static var selected: InstallLanguage?
+
+    static var current: InstallLanguage { selected ?? .preferred }
+
+    static func arguments(_ command: [String], language: InstallLanguage) -> [String] {
+        command + ["--language", language.rawValue]
+    }
+
+    static func parse(_ arguments: [String]) -> (command: [String], language: InstallLanguage?)? {
+        // Only the installer's one-shot setup commands accept a language override.
+        let commandLength: Int
+        switch arguments.first {
+        case "--access-ready", "--enable-access", "--list-registered-pools": commandLength = 1
+        case "--enable-boot": commandLength = 2
+        default: return (arguments, nil)
+        }
+        if arguments.count == commandLength { return (arguments, nil) }
+        guard arguments.count == commandLength + 2, arguments[commandLength] == "--language",
+              let language = InstallLanguage(rawValue: arguments[commandLength + 1]) else { return nil }
+        return (Array(arguments.prefix(commandLength)), language)
+    }
+}
+
 enum EngineMessage: CaseIterable, Sendable {
     case installer, app, fileSystemExtension, poolService, deviceHelper, library
     case configuration, otherApp, copyFailed, differingChannels
@@ -38,6 +62,7 @@ enum EngineMessage: CaseIterable, Sendable {
     case publishFailed, concurrentDestinationChange
     case extensionIdentity, extensionGroup, extensionResources, extensionStop, registerExtension
     case verifyExtension, verifyPoolService, extensionVerified, extensionPending, progressExtension, registrationRollback
+    case menuHelperFailed
 
     func text(_ language: InstallLanguage, _ argument: String? = nil) -> String {
         let translations = translations
@@ -392,6 +417,11 @@ enum EngineMessage: CaseIterable, Sendable {
              "Another process changed a destination during installation.",
              "Un autre processus a modifié une destination pendant l’installation.",
              "Otro proceso cambió un destino durante la instalación.")
+        case .menuHelperFailed:
+            ("Der OpenZFS-Menühelfer konnte den Vorgang nicht ausführen.",
+             "The OpenZFS menu helper could not complete the operation.",
+             "L’utilitaire de menu OpenZFS n’a pas pu effectuer l’opération.",
+             "El asistente de menú de OpenZFS no pudo completar la operación.")
         }
     }
 }

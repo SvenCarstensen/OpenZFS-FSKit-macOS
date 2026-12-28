@@ -259,7 +259,7 @@ dist_noinst_DATA += scripts/fskit-build.sh tests/fskit/run.sh \
 	tests/fskit/test_disk_transport.c \
 	%D%/installer/Hinweise.txt %D%/installer/Readme.txt \
 	%D%/installer/Lisez-moi.txt %D%/installer/Leeme.txt \
-	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_engine.sh \
+	tests/fskit/test_installer_cli.sh tests/fskit/test_installer_dispatch.py tests/fskit/test_installer_engine.sh \
 	tests/fskit/test_installer_engine.swift tests/fskit/test_installer_process.c tests/fskit/test_installer.sh \
 	tests/fskit/test_menu.swift tests/fskit/test_menu.sh \
 	%D%/RuntimeProbe.h %D%/Info.plist %D%/ZFSFSKit.entitlements %D%/zfs-fskit-pool.entitlements

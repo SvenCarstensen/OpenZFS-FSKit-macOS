@@ -18,6 +18,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
     -target arm64-apple-macos27.0 "$work"/*.swift -o "$fixture/installer"
+python3 -B tests/fskit/test_installer_dispatch.py "$fixture/installer"
 if /usr/bin/strings "$fixture/installer" | /usr/bin/grep -Eq 'com\.apple\.Terminal|/Terminal\.app(/|$)|^\.command$'; then
     echo "The installer must launch GUI actions without Terminal or command scripts." >&2
     exit 1

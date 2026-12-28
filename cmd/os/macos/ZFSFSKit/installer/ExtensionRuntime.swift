@@ -251,6 +251,10 @@ enum ModuleRuntime {
         return try process.codeDirectoryHash() == hash
     }
 
+    static func hasExited(pid: pid_t) -> Bool {
+        pid > 1 && kill(pid, 0) == -1 && errno == ESRCH
+    }
+
     static func readIfRunning<T>(pid: pid_t, _ read: () throws -> T) throws -> T? {
         do {
             return try read()
@@ -258,7 +262,7 @@ enum ModuleRuntime {
             // A PID from ps can disappear before libproc or the code
             // signature lookup. Discard the row only if the kernel reports
             // that the PID no longer exists.
-            guard pid > 1, kill(pid, 0) == -1, errno == ESRCH else { throw error }
+            guard hasExited(pid: pid) else { throw error }
             return nil
         }
     }

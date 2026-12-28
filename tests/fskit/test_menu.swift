@@ -1918,6 +1918,57 @@ private func testGUIActivity() throws {
     try require(Catalog.creationRecoveries().isEmpty, "successful recovery should remove the matching receipt")
 }
 
+private func testSetupLanguage() throws {
+    let setupCommands = [["--access-ready"], ["--enable-access"], ["--list-registered-pools"], ["--enable-boot", pool]]
+    for command in setupCommands {
+        let legacy = MenuSetupLanguage.parse(command)
+        try require(legacy?.command == command && legacy?.language == nil, "direct setup keeps the system language")
+        for language in InstallLanguage.allCases {
+            let arguments = MenuSetupLanguage.arguments(command, language: language)
+            let invocation = MenuSetupLanguage.parse(arguments)
+            try require(invocation?.command == command && invocation?.language == language, "preserve setup command and language")
+        }
+        try require(MenuSetupLanguage.parse(command + ["--language"]) == nil &&
+                    MenuSetupLanguage.parse(command + ["--language", "it"]) == nil &&
+                    MenuSetupLanguage.parse(command + ["--language", "de", "--language", "es"]) == nil,
+                    "reject malformed language arguments")
+    }
+    let otherCommands = [[], ["--login-menu"], ["--boot-mount", "early", "--selected"],
+                         ["--boot-mount", "background", pool], ["--action", "mount", pool]]
+    for command in otherCommands {
+        let invocation = MenuSetupLanguage.parse(command)
+        try require(invocation?.command == command && invocation?.language == nil, "independent starts keep the system language")
+        let extra = command + ["--language", "de"]
+        let withFlag = MenuSetupLanguage.parse(extra)
+        try require(withFlag?.command == extra && withFlag?.language == nil, "scope the language option to setup commands")
+    }
+
+    let translations: [(InstallLanguage, String, String)] = [
+        (.de, "Installiere OpenZFS zuerst.", "Poolverwaltung für dieses Benutzerkonto einrichten."),
+        (.en, "Install OpenZFS first.", "Set up pool management for this user account."),
+        (.fr, "Installez d’abord OpenZFS.", "Configurer la gestion des pools pour ce compte."),
+        (.es, "Instala OpenZFS primero.", "Configurar la gestión de pools para esta cuenta."),
+    ]
+    for (language, diagnostic, prompt) in translations {
+        let arguments = MenuSetupLanguage.arguments(["--enable-access"], language: language)
+        let invocation = MenuSetupLanguage.parse(arguments)
+        try MenuSetupLanguage.$selected.withValue(invocation?.language) {
+            do {
+                try Tools(host: URL(fileURLWithPath: "/")).verify()
+                throw TestFailure(message: "synthetic host must fail before signing checks")
+            } catch let failure as PoolFailure {
+                try require(failure.reason == diagnostic, "verify uses the setup language on its worker thread")
+            }
+            let script = "synthetic script"
+            let authorization = BootPlan.authorizationArguments(script, prompt: .access)
+            try require(authorization.suffix(2) == [script, "OpenZFS FSKit – " + prompt],
+                        "the admin dialog receives the localized OpenZFS prompt as a separate argument")
+        }
+        try require(MenuSetupLanguage.current == .preferred, "the setup override ends with the command")
+    }
+    try require(InstallLanguage.preferred(from: ["ja-JP"]) == .en, "unsupported system languages fall back to English")
+}
+
 private func testAccessProvisioning() throws {
     let uid: uid_t = 501
     let user = "pool-owner"
@@ -2102,8 +2153,12 @@ struct MenuTests {
         try testVolumeLabels()
         try testPoolRenameJournal(record)
         try testHostAction()
-        try testBootJobs(record)
-        try testBootBackgroundJob(record)
+        try testSetupLanguage()
+        try MenuSetupLanguage.$selected.withValue(.es) {
+            try testBootJobs(record)
+            try testBootBackgroundJob(record)
+            try testAccessProvisioning()
+        }
         try testBootEligibility(record)
         try testBootRetry()
         try testBootServicePolling()
@@ -2112,7 +2167,6 @@ struct MenuTests {
         try testBootReadOnlyStatus(record)
         try testBootMarkerFile()
         try testStartupSelection(record)
-        try testAccessProvisioning()
         try testRequests(record)
         try testGUIProcess()
         try testArchiveAction()

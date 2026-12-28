@@ -1,6 +1,6 @@
 # OpenZFS FSKit installer
 
-OpenZFS FSKit 2.4.1 (development build 2453) targets Apple silicon with macOS 27 or later.
+OpenZFS FSKit 2.4.1 (development build 2454) targets Apple silicon with macOS 27 or later.
 The experimental installer uses FSKit and a user-space pool service. Keep independent
 backups and use disposable data for testing.
 
@@ -118,11 +118,18 @@ the drives before completing registration.
 ## Terminal
 
 From the directory containing the installer, run as the receiving user. `--check`
-performs read-only preflight checks. `--install` installs the default app and CLI links
-without editing PATH, then opens the menu.
+performs read-only preflight checks. Use `--check --language de` for German, or
+choose `en`, `fr` or `es`. `--install` installs the default app and CLI links without
+editing PATH, then opens the menu. `--enable-access` starts pool access setup for
+the current user.
+
+The executable opens the installer window when run without arguments. `--help`
+or `-h` prints help in the preferred language and exits with status 0. Unknown
+commands and invalid arguments print usage to standard error and exit with status 2.
 
 ```sh
 installer='./OpenZFS Installer.app/Contents/MacOS/OpenZFSInstaller'
+"$installer" --help
 "$installer" --check
 "$installer" --install
 "$installer" --verify-extension

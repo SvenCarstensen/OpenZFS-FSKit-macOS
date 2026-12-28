@@ -11,30 +11,11 @@ struct OpenZFSMenu {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if !arguments.isEmpty, arguments != ["--login-menu"], arguments[0].hasPrefix("--") {
             do {
-                switch arguments.first {
-                case "--action": try Request.run(Array(arguments.dropFirst()))
-                case "--mount-session": try Request.runManualMount(Array(arguments.dropFirst()))
-                case "--boot-mount": try BootPlan.run(Array(arguments.dropFirst()))
-                case "--access-ready" where arguments.count == 1:
-                    try Tools.installed.verify()
-                    guard AccessPlan.ready else { throw PoolFailure(AccessPlan.unavailable) }
-                case "--enable-access" where arguments.count == 1: try AccessPlan.enable()
-                case "--list-registered-pools" where arguments.count == 1:
-                    try Tools.installed.verify()
-                    let directory: [String]
-                    do { directory = try FileManager.default.contentsOfDirectory(atPath: Catalog.base.path) }
-                    catch CocoaError.fileReadNoSuchFile { directory = [] }
-                    let names = directory
-                        .filter { name in
-                            guard nameOK(name) else { return false }
-                            let path = Catalog.base.appendingPathComponent(name).appendingPathComponent("pool.json")
-                            return (try? Catalog.read(path, as: PoolRecord.self).checked(name)) != nil
-                        }.sorted()
-                    FileHandle.standardOutput.write(try JSONEncoder().encode(names) + Data([10]))
-                case "--enable-boot" where arguments.count == 2 && nameOK(arguments[1]):
-                    try Tools.installed.verify()
-                    try BootPlan(Tools.installed.record(arguments[1])).enable()
-                default: throw PoolFailure("OpenZFS – arguments")
+                guard let invocation = MenuSetupLanguage.parse(arguments) else {
+                    throw PoolFailure("OpenZFS – arguments")
+                }
+                try MenuSetupLanguage.$selected.withValue(invocation.language) {
+                    try run(invocation.command)
                 }
                 exit(0)
             } catch {
@@ -47,6 +28,34 @@ struct OpenZFSMenu {
         app.setActivationPolicy(.accessory)
         app.delegate = controller
         withExtendedLifetime(controller) { app.run() }
+    }
+
+    private static func run(_ arguments: [String]) throws {
+        switch arguments.first {
+        case "--action": try Request.run(Array(arguments.dropFirst()))
+        case "--mount-session": try Request.runManualMount(Array(arguments.dropFirst()))
+        case "--boot-mount": try BootPlan.run(Array(arguments.dropFirst()))
+        case "--access-ready":
+            try Tools.installed.verify()
+            guard AccessPlan.ready else { throw PoolFailure(AccessPlan.unavailable) }
+        case "--enable-access": try AccessPlan.enable()
+        case "--list-registered-pools":
+            try Tools.installed.verify()
+            let directory: [String]
+            do { directory = try FileManager.default.contentsOfDirectory(atPath: Catalog.base.path) }
+            catch CocoaError.fileReadNoSuchFile { directory = [] }
+            let names = directory
+                .filter { name in
+                    guard nameOK(name) else { return false }
+                    let path = Catalog.base.appendingPathComponent(name).appendingPathComponent("pool.json")
+                    return (try? Catalog.read(path, as: PoolRecord.self).checked(name)) != nil
+                }.sorted()
+            FileHandle.standardOutput.write(try JSONEncoder().encode(names) + Data([10]))
+        case "--enable-boot" where nameOK(arguments[1]):
+            try Tools.installed.verify()
+            try BootPlan(Tools.installed.record(arguments[1])).enable()
+        default: throw PoolFailure("OpenZFS – arguments")
+        }
     }
 }
 

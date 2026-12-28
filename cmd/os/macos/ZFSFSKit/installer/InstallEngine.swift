@@ -56,9 +56,9 @@ enum InstallEngine {
         FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
     }
 
-    static func verifiedMenuExecutable() throws -> URL {
+    static func verifiedMenuExecutable(language: InstallLanguage) throws -> URL {
         guard getuid() > 0, getuid() == geteuid() else { throw InstallerError(.configuration) }
-        let (id, team, channel) = try installerIdentity(language: .preferred)
+        let (id, team, channel) = try installerIdentity(language: language)
         let menu = destination.appendingPathComponent(menuRelativePath, isDirectory: true)
         let executable = menu.appendingPathComponent("Contents/MacOS/OpenZFSMenu")
         guard executable.resolvingSymlinksInPath().path == executable.path,
@@ -103,10 +103,10 @@ enum InstallEngine {
             home: home, payload: payload, language: language,
             alternateCLI: Array(Set(searchPath + usualPath)).map { URL(fileURLWithPath: $0) },
             verifyPayload: { url in
-                try verifyBundle(url, id: id, team: team, expectedChannel: channel, language: language)
+                try verifyBundle(url, id: id, team: team, expectedChannel: channel, language: language).messages
             },
             verifyExisting: { url in
-                try verifyBundle(url, id: id, team: team, expectedChannel: nil, language: language)
+                try verifyBundle(url, id: id, team: team, expectedChannel: nil, language: language).hash
             },
             prepareExtension: { previous, incoming, phase, lease in
                 try prepareReplacement(id: id, app: destination, previous: previous, incoming: incoming,
@@ -168,7 +168,7 @@ enum InstallEngine {
     }
 
     private static func verifyBundle(_ app: URL, id: String, team: String,
-                                     expectedChannel: SigningChannel?, language: InstallLanguage) throws -> [String] {
+                                     expectedChannel: SigningChannel?, language: InstallLanguage) throws -> (messages: [String], hash: Data) {
         let contents = app.appendingPathComponent("Contents")
         let extensionURL = app.appendingPathComponent(extensionRelativePath)
         let service = app.appendingPathComponent(serviceRelativePath)
@@ -186,7 +186,7 @@ enum InstallEngine {
 
         let device = expectedChannel == .development ? try provisioningDevice() : nil
         for (url, identifier, label) in roles {
-            let code = try SignedCode(url, label: label)
+            let code = try url == app ? host : SignedCode(url, label: label)
             try code.verify(team: team, channel: channel, identifier: identifier)
             guard try code.appGroup() == group else { throw InstallerError(.extensionGroup) }
             if let expectedChannel {
@@ -219,10 +219,8 @@ enum InstallEngine {
             }
         }
 
-        if expectedChannel == .development {
-            return [EngineMessage.developmentBuild.text(language)]
-        }
-        return []
+        let messages = expectedChannel == .development ? [EngineMessage.developmentBuild.text(language)] : []
+        return (messages, try host.codeDirectoryHash())
     }
 
     private static func provisioningDevice() throws -> String {
@@ -236,15 +234,23 @@ enum InstallEngine {
         return device
     }
 
+    static func checkedModuleBundle(in app: URL) throws -> URL {
+        let path = app.appendingPathComponent(extensionExecutable).path
+        guard let resolved = realpath(path, nil) else { throw InstallerError(.extensionIdentity) }
+        defer { free(resolved) }
+        let physical = String(cString: resolved)
+        // Foundation abbreviates /private/tmp and /private/var. Accept the
+        // physical path and those two system aliases, with no redirects below them.
+        let systemAlias = path.hasPrefix("/tmp/") || path.hasPrefix("/var/")
+        guard physical == path || (systemAlias && physical == "/private" + path) else {
+            throw InstallerError(.extensionIdentity)
+        }
+        let binary = URL(fileURLWithPath: physical)
+        return binary.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    }
+
     private static func moduleHash(_ app: URL) throws -> Data {
-        guard app.resolvingSymlinksInPath().path == app.path else {
-            throw InstallerError(.extensionIdentity)
-        }
-        let executable = app.appendingPathComponent(extensionExecutable)
-        guard executable.resolvingSymlinksInPath().path == executable.path else {
-            throw InstallerError(.extensionIdentity)
-        }
-        return try SignedCode(app.appendingPathComponent(extensionRelativePath), label: "FSKit").codeDirectoryHash()
+        try SignedCode(checkedModuleBundle(in: app), label: "FSKit").codeDirectoryHash()
     }
 
     private static func prepareReplacement(id: String, app: URL, previous: URL?, incoming: URL?,
@@ -263,21 +269,10 @@ enum InstallEngine {
             try checkForIncompleteExports()
             let observed = try extensionProcesses(id: id, path: path, checkWorkers: true, lease: lease,
                                                   rollbackPath: restoredPath)
-            var stop: [ExtensionProcess] = []
-            for process in observed {
-                let running = try process.codeDirectoryHash()
-                try process.checkResources()
-                // An idle previous module that restarted during the swap
-                // already matches the bundle we are about to restore.
-                if phase == .rollback, running == incomingHash { continue }
-                guard let previousHash, running == previousHash, process.path == path else {
-                    throw InstallerError(.extensionIdentity)
-                }
-                guard previousHash != incomingHash else { throw InstallerError(.runningApp) }
-                stop.append(process)
-            }
+            let stop = try stoppableProcesses(observed, path: path, previousHash: previousHash,
+                                              incomingHash: incomingHash, phase: phase)
             try checkMounts()
-            return stop
+            return stop.filter { !ModuleRuntime.hasExited(pid: $0.pid) }
         }
         let processes = try idlePrevious()
         guard phase != .preview else { return }
@@ -294,15 +289,41 @@ enum InstallEngine {
         guard try idlePrevious().isEmpty else { throw InstallerError(.extensionStop) }
     }
 
+    static func stoppableProcesses(_ observed: [ExtensionProcess], path: String, previousHash: Data?,
+                                   incomingHash: Data?, phase: ExtensionReplacement) throws -> [ExtensionProcess] {
+        try observed.filter { process in
+            try ModuleRuntime.readIfRunning(pid: process.pid) {
+                let running = try process.codeDirectoryHash()
+                try process.checkResources()
+                // An idle previous module that restarted during the swap
+                // already matches the bundle we are about to restore.
+                if phase == .rollback, running == incomingHash { return false }
+                guard let previousHash, running == previousHash, process.path == path else {
+                    throw InstallerError(.extensionIdentity)
+                }
+                guard previousHash != incomingHash else { throw InstallerError(.runningApp) }
+                return true
+            } == true
+        }
+    }
+
     private static func verifyRunningExtension(id: String, app: URL, expected: URL) throws -> Bool {
         let hash = try moduleHash(expected)
         guard try moduleHash(app) == hash else { throw InstallerError(.verifyExtension) }
         let path = app.appendingPathComponent(extensionExecutable).path
         let processes = try extensionProcesses(id: id, path: path, checkWorkers: false)
+        return try verifyRunningProcesses(processes, hash: hash)
+    }
+
+    static func verifyRunningProcesses(_ processes: [ExtensionProcess], hash: Data) throws -> Bool {
+        var verified = false
         for process in processes {
-            guard try process.codeDirectoryHash() == hash else { throw InstallerError(.verifyExtension) }
+            let liveCheck: Void? = try ModuleRuntime.readIfRunning(pid: process.pid) {
+                guard try process.codeDirectoryHash() == hash else { throw InstallerError(.verifyExtension) }
+            }
+            if liveCheck != nil { verified = true }
         }
-        return !processes.isEmpty
+        return verified
     }
 
     private static func extensionProcesses(id: String, path: String, checkWorkers: Bool,
@@ -315,7 +336,8 @@ enum InstallEngine {
                 listedExtensionPIDs.insert(app.processIdentifier)
             } else if checkWorkers, app.bundleIdentifier == "\(id).pool" {
                 listedPoolPIDs.insert(app.processIdentifier)
-            } else if checkWorkers, let runningID = app.bundleIdentifier, [id, "\(id).menu"].contains(runningID) {
+            } else if checkWorkers, let runningID = app.bundleIdentifier, [id, "\(id).menu"].contains(runningID),
+                      !ModuleRuntime.hasExited(pid: app.processIdentifier) {
                 throw InstallerError(.runningApp)
             }
         }
@@ -323,9 +345,19 @@ enum InstallEngine {
         guard let tasks = String(data: data, encoding: .utf8), !tasks.isEmpty else {
             throw InstallerError(.checkProcesses)
         }
+        return try scanExtensionProcesses(tasks, id: id, path: path, checkWorkers: checkWorkers, lease: lease,
+                                          rollbackPath: rollbackPath, listedExtensionPIDs: listedExtensionPIDs,
+                                          listedPoolPIDs: listedPoolPIDs)
+    }
+
+    static func scanExtensionProcesses(_ tasks: String, id: String, path: String, checkWorkers: Bool,
+                                       lease: ExtensionProcess? = nil, rollbackPath: String? = nil,
+                                       listedExtensionPIDs: Set<pid_t> = [],
+                                       listedPoolPIDs: Set<pid_t> = []) throws -> [ExtensionProcess] {
         let workers = Set(["ZFSFSKitActivator", "OpenZFSMenu", "zfs-fskit-pool",
                            "zfs-fskit-disks", "zfs-fskit", "zfs-fskit-files", "mount_zfs"])
         var result: [ExtensionProcess] = []
+        var pendingPoolPIDs = listedPoolPIDs
         var hasLease = lease == nil
         for task in tasks.split(separator: "\n") {
             let fields = task.split(maxSplits: 2, whereSeparator: \.isWhitespace)
@@ -342,27 +374,34 @@ enum InstallEngine {
                 hasLease = true
             } else if name == "ZFSFSKit" || listedExtensionPIDs.contains(pid) {
                 let expectedPath = executable == path || executable == rollbackPath
-                if !expectedPath, !listedExtensionPIDs.contains(pid),
-                   try ModuleRuntime.isDifferentModule(pid: pid, executable: executable, expectedID: id + ".fsext") {
-                    continue
+                if !expectedPath, !listedExtensionPIDs.contains(pid) {
+                    let different = try ModuleRuntime.readIfRunning(pid: pid) {
+                        try ModuleRuntime.isDifferentModule(pid: pid, executable: executable, expectedID: id + ".fsext")
+                    }
+                    guard different == false else { continue }
                 }
-                guard uid == getuid(), expectedPath else { throw InstallerError(.extensionIdentity) }
-                result.append(try ExtensionProcess(pid: pid, path: executable))
+                if let process = try ModuleRuntime.readIfRunning(pid: pid, {
+                    guard uid == getuid(), expectedPath else { throw InstallerError(.extensionIdentity) }
+                    return try ExtensionProcess(pid: pid, path: executable)
+                }) {
+                    result.append(process)
+                }
             } else if checkWorkers, workers.contains(name) || listedPoolPIDs.contains(pid) {
                 // Both listener jobs can run from a separate protected install.
                 // Any child using the same executable is still a worker.
                 if uid == 0, pid > 1, let job = listenerJob(for: executable),
                    let listing = try? run("/bin/launchctl", ["print", "system/" + job.label], message: .checkProcesses),
                    isProtectedListener(listing, pid: pid, path: executable, label: job.label, mode: job.mode) {
-                    listedPoolPIDs.remove(pid)
+                    pendingPoolPIDs.remove(pid)
                     continue
                 }
-                throw InstallerError(.runningApp)
+                guard ModuleRuntime.hasExited(pid: pid) else { throw InstallerError(.runningApp) }
             }
         }
         guard hasLease else { throw InstallerError(.extensionResources) }
-        guard listedPoolPIDs.isEmpty else { throw InstallerError(.runningApp) }
-        guard listedExtensionPIDs.isSubset(of: Set(result.map(\.pid))) else {
+        guard pendingPoolPIDs.allSatisfy(ModuleRuntime.hasExited) else { throw InstallerError(.runningApp) }
+        let pendingExtensionPIDs = listedExtensionPIDs.subtracting(result.map(\.pid))
+        guard pendingExtensionPIDs.allSatisfy(ModuleRuntime.hasExited) else {
             throw InstallerError(.extensionIdentity)
         }
         return result
@@ -569,7 +608,7 @@ struct InstallTransaction {
     var language: InstallLanguage = .preferred
     let alternateCLI: [URL]
     let verifyPayload: (URL) throws -> [String]
-    let verifyExisting: (URL) throws -> [String]
+    let verifyExisting: (URL) throws -> Data
     let prepareExtension: (_ previous: URL?, _ incoming: URL?, _ phase: ExtensionReplacement, _ lease: ExtensionProcess?) throws -> Void
     let checkOtherApps: (URL) throws -> Void
     let copy: (URL, URL) throws -> Void
@@ -607,8 +646,14 @@ struct InstallTransaction {
         let target: URL
     }
 
+    private struct PreviousApp {
+        let entry: FileEntry
+        let metadata: AppDirectoryMetadata
+        let hash: Data
+    }
+
     private struct Plan {
-        let app: FileEntry?
+        let app: PreviousApp?
         let profile: FileEntry?
         let appendPath: Bool
         let links: [Link]
@@ -625,12 +670,13 @@ struct InstallTransaction {
         var messages = try verifyPayload(payload)
         try checkOtherApps(destination)
         try validateDirectory(applications)
-        let previous = try FileEntry.at(destination)
-        if let previous {
-            guard previous.type == S_IFDIR, previous.owner == geteuid() else {
+        var previous: PreviousApp?
+        if let entry = try FileEntry.at(destination) {
+            guard entry.type == S_IFDIR, entry.owner == geteuid() else {
                 throw InstallerError(.destinationOccupied)
             }
-            do { _ = try verifyExisting(destination) }
+            let metadata = try AppDirectoryMetadata(at: destination, expected: entry)
+            do { previous = try PreviousApp(entry: entry, metadata: metadata, hash: verifyExisting(destination)) }
             catch {
                 throw InstallerError(.existingUntrusted)
             }
@@ -765,17 +811,30 @@ struct InstallTransaction {
             progress(0.56, EngineMessage.progressApp.text(language))
             try validateDirectory(applications)
             try checkOtherApps(destination)
-            if plan.app != nil {
-                guard try FileEntry.at(destination) == plan.app else {
-                    throw InstallerError(.previousAppChanged)
+            // macOS may refresh com.apple.macl on the bundle directory while the
+            // installer is open. Recheck its identity, permissions and other
+            // metadata before accepting an otherwise incidental ctime change.
+            func verifyPreviousApp(at url: URL, observed: FileEntry?) throws -> Bool {
+                guard let original = plan.app else { return observed == nil }
+                guard let observed else { return false }
+                func matches(_ entry: FileEntry) throws -> Bool {
+                    if entry == original.entry { return true }
+                    guard original.entry.sameMetadata(as: entry) else { return false }
+                    return try AppDirectoryMetadata(at: url, expected: entry) == original.metadata
                 }
-                _ = try verifyExisting(destination)
+                guard try matches(observed), try verifyExisting(url) == original.hash,
+                      let refreshed = try FileEntry.at(url) else { return false }
+                return try refreshed == observed || matches(refreshed)
+            }
+            guard try verifyPreviousApp(at: destination, observed: FileEntry.at(destination)) else {
+                throw InstallerError(.previousAppChanged)
             }
             // The signed payload helper leases the real App Group until
             // verification and any rollback have finished.
             lease = try openEndpoint()
             try prepareExtension(plan.app == nil ? nil : destination, incoming, .publish, lease?.identity)
-            try publish(incoming, to: destination, replacing: plan.app, changes: &changes)
+            try publish(incoming, to: destination, replacing: plan.app?.entry, changes: &changes,
+                        verifyDestination: verifyPreviousApp)
 
             if includeCLI {
                 progress(0.72, EngineMessage.progressTools.text(language))
@@ -953,6 +1012,8 @@ private struct FileEntry: Equatable {
     let inode: ino_t
     let mode: mode_t
     let owner: uid_t
+    let group: gid_t
+    let flags: UInt32
     let links: nlink_t
     let size: off_t
     let modification: timespec
@@ -965,6 +1026,8 @@ private struct FileEntry: Equatable {
         inode = info.st_ino
         mode = info.st_mode
         owner = info.st_uid
+        group = info.st_gid
+        flags = info.st_flags
         links = info.st_nlink
         size = info.st_size
         modification = info.st_mtimespec
@@ -997,12 +1060,58 @@ private struct FileEntry: Equatable {
         device == other?.device && inode == other?.inode
     }
 
+    func sameMetadata(as other: Self) -> Bool {
+        sameFile(as: other) && mode == other.mode && owner == other.owner && group == other.group &&
+            flags == other.flags && links == other.links && size == other.size &&
+            modification.tv_sec == other.modification.tv_sec && modification.tv_nsec == other.modification.tv_nsec
+    }
+
     static func == (left: Self, right: Self) -> Bool {
-        left.sameFile(as: right) && left.mode == right.mode && left.owner == right.owner &&
-            left.links == right.links && left.size == right.size &&
-            left.modification.tv_sec == right.modification.tv_sec &&
-            left.modification.tv_nsec == right.modification.tv_nsec &&
-            left.change.tv_sec == right.change.tv_sec && left.change.tv_nsec == right.change.tv_nsec
+        left.sameMetadata(as: right) && left.change.tv_sec == right.change.tv_sec &&
+            left.change.tv_nsec == right.change.tv_nsec
+    }
+}
+
+// Snapshot only the root directory. The code signature seals the bundle contents.
+private struct AppDirectoryMetadata: Equatable {
+    let acl: Data?
+    var attributes: [Data: Data] = [:]
+
+    init(at url: URL, expected: FileEntry) throws {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw InstallerError(.inspectPath) }
+        defer { close(fd) }
+        guard try expected.sameMetadata(as: FileEntry.at(fd)) else { throw InstallerError(.previousAppChanged) }
+        if let list = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+            defer { acl_free(UnsafeMutableRawPointer(list)) }
+            let count = acl_size(list)
+            guard count > 0 else { throw InstallerError(.inspectPath) }
+            var data = Data(count: count)
+            let copied = data.withUnsafeMutableBytes { acl_copy_ext($0.baseAddress!, list, count) }
+            guard copied == count else { throw InstallerError(.inspectPath) }
+            acl = data
+        } else {
+            guard errno == ENOENT else { throw InstallerError(.inspectPath) }
+            acl = nil
+        }
+
+        let count = flistxattr(fd, nil, 0, 0)
+        guard count >= 0 else { throw InstallerError(.inspectPath) }
+        // Allow macOS to add its access marker between the size query and the read.
+        var names = [CChar](repeating: 0, count: count + Int(XATTR_MAXNAMELEN) + 1)
+        let used = flistxattr(fd, &names, names.count, 0)
+        guard used >= 0 else { throw InstallerError(.inspectPath) }
+        for raw in names.prefix(used).split(separator: 0) {
+            let name = Array(raw) + [0]
+            let key = Data(raw.map { UInt8(bitPattern: $0) })
+            if key == Data("com.apple.macl".utf8) { continue }
+            let size = fgetxattr(fd, name, nil, 0, 0, 0)
+            guard size >= 0 else { throw InstallerError(.inspectPath) }
+            var data = Data(count: size)
+            let read = data.withUnsafeMutableBytes { fgetxattr(fd, name, $0.baseAddress, $0.count, 0, 0) }
+            guard read == size else { throw InstallerError(.previousAppChanged) }
+            attributes[key] = data
+        }
     }
 }
 
@@ -1026,10 +1135,10 @@ private struct Change {
 }
 
 private func publish(_ stage: URL, to destination: URL, replacing previous: FileEntry?,
-                     changes: inout [Change]) throws {
-    guard try FileEntry.at(destination) == previous, let staged = try FileEntry.at(stage) else {
-        throw InstallerError(.destinationChanged)
-    }
+                     changes: inout [Change], verifyDestination: ((URL, FileEntry?) throws -> Bool)? = nil) throws {
+    let current = try FileEntry.at(destination)
+    guard try verifyDestination?(destination, current) ?? (current == previous) else { throw InstallerError(.destinationChanged) }
+    guard let staged = try FileEntry.at(stage) else { throw InstallerError(.publishFailed) }
     let flags = UInt32((previous == nil ? RENAME_EXCL : RENAME_SWAP) | RENAME_NOFOLLOW_ANY)
     guard renamex_np(stage.path, destination.path, flags) == 0 else {
         throw InstallerError(.publishFailed)
@@ -1038,7 +1147,10 @@ private func publish(_ stage: URL, to destination: URL, replacing previous: File
     // intact if the destination changed between the check and the swap.
     let displaced = previous == nil ? nil : try? FileEntry.at(stage)
     changes.append(Change(stage: stage, destination: destination, installed: staged, backup: displaced))
-    if let previous, !previous.sameFile(as: displaced) {
-        throw InstallerError(.concurrentDestinationChange)
+    if let previous {
+        guard previous.sameFile(as: displaced),
+              try verifyDestination?(stage, displaced) ?? true else {
+            throw InstallerError(.concurrentDestinationChange)
+        }
     }
 }

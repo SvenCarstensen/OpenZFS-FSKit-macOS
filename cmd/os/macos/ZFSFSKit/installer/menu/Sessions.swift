@@ -47,8 +47,11 @@ struct Tools: Sendable {
         // Headless commands keep their calling thread for terminal and signal
         // handling. The code-signing checks run on an explicitly queued worker.
         let result = Mutex<Result<String, Error>>(.failure(PoolFailure("OpenZFS Menu – signature")))
+        let language = MenuSetupLanguage.selected
         let work = DispatchWorkItem {
-            let checked = Result { try checkSignature() }
+            let checked = Result {
+                try MenuSetupLanguage.$selected.withValue(language) { try checkSignature() }
+            }
             result.withLock { $0 = checked }
         }
         DispatchQueue.global(qos: .userInitiated).async(execute: work)
